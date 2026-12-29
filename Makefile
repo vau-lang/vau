@@ -15,27 +15,11 @@ test: build
 conformance: build
 	bin/vau conformance
 
-# The preview shows the Kernel Report beside this one.  An open page loads itself
-# again when stamp.js changes, so stamp.js is copied last.
-PREVIEW ?= /tmp/vau-preview
+PREFIX ?= $(HOME)/.local
 
-report: build
-	@mkdir -p build
-	@awk -f r1rk/report/sources.awk core-lines=src/kernel/core-self.vau self-lines=src/kernel/self.vau > build/sources.vau
-	@date '+($$define! report-date "%-d %B %Y")%n($$define! report-stamp "%s")' >> build/sources.vau
-	bin/vau --steps=2000000000 r1rk/report/build-vau-report.vau
-	@if [ -d $(PREVIEW) ]; then cp r1rk/VAU-REPORT.html $(PREVIEW)/index.html && \
-	  sed -n 's/.*report-stamp \(".*"\)).*/vauStamp(\1)/p' build/sources.vau > $(PREVIEW)/stamp.js; fi
-
-# Build again after each change to a source of the report.
-report-watch:
-	@while :; do $(MAKE) report || true; touch build/watched; \
-	  until [ -n "$$(find r1rk src/kernel -newer build/watched \( -name '*.vau' -o -name '*.awk' \))" ]; do sleep 1; done; done
-
-# The turns taken on the Kernel Report, as a page: build/turns.html.
-turns: build
-	@mkdir -p build
-	bin/vau r1rk/turn-page.vau
+install: build
+	@mkdir -p $(PREFIX)/bin
+	ln -sf $(CURDIR)/bin/vau $(PREFIX)/bin/vau
 
 # The history of FILE on this branch as changes to its definitions, kept as commits
 # under refs/vau/FILE.  It writes no other ref, and each run makes the same commits.
@@ -51,4 +35,4 @@ changes: build
 	git fast-import --quiet --done < build/changes/stream
 	@git for-each-ref --format='%(objectname:short) %(refname)' refs/vau/$(FILE)
 
-.PHONY: build test conformance report report-watch turns changes
+.PHONY: build test conformance install changes

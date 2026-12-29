@@ -33,10 +33,6 @@ repo of its own, `vau-editor`, which carries the vau it stands on.
 - `r1rk/` — R-1RK evidence: `KERNEL-REPORT.vau`, `conformance/` (inventory,
   probes, baselines, klisp corpus), `kernel-conformance.txt` (generated),
   `kernel-parse.nu` (report-example parser).
-- `r1rk/report/` — pure-vau report typesetting: `layout.vau`,
-  `font-measure.vau`, `hyphen.vau`, `hyphenate.vau`, `pdf-write.vau`,
-  `html-write.vau`, `fonts/metrics.vau`, `vau-report.vau`; `make report`
-  builds `r1rk/VAU-REPORT.pdf` and the side-by-side `r1rk/VAU-REPORT.html`.
 - `examples/` — small runnable programs.
 
 No node, npm, or `package.json`: `make` builds the Go host and everything else
@@ -50,7 +46,6 @@ bin/vau eval '(+ 1 2)'
 bin/vau test    # all test/*.vau
 make test       # go vet + go test + bin/vau test
 make conformance
-make report    # typeset r1rk/report/vau-report.vau as r1rk/VAU-REPORT.pdf
 ```
 
 `bin/vau` with no words launches the whole desk in Rex: the editor, the desk, and the
@@ -118,6 +113,6 @@ why a function is turned away. `test/open.vau` shows each one at work.
 
 ## Siblings
 
-- `~/projects/vau/vau-reports` — pure-vau report layout, PDF writer, fonts, `VAU-REPORT.pdf`.
+- `../press` — report typesetting (PDF/HTML), web pages, and the Vau Report.
 - `~/projects/vau/vau-research` — notes, literature, prototypes, archive and the parked wasm floor.
 - `~/projects/shelf/crdt` — parked CRDT / binding-map prototype (JS reference).

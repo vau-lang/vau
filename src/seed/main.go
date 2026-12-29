@@ -341,6 +341,7 @@ func main() {
 	debug.SetGCPercent(400)
 	debug.SetMaxStack(8 << 30)
 	commands := map[string]func([]string){
+		"root": func([]string) { fmt.Println(findRoot()) },
 		"serve": sessionMain, "eval": evalMain,
 		"entry":  func([]string) { entryMain() },
 		"status": func([]string) { statusMain() },
