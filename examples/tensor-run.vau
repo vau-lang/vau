@@ -1,0 +1,104 @@
+; Relook: the machine step flow (src/kernel/eval.vau) answers the free-variable
+; question directly. This lane checks the flow's names, the boundary formula,
+; the measure, and holonomy on a small run without long rank computations.
+; Run: bin/vau src/ext/tensor.vau examples/tensor-run.vau
+($let ()
+  ($define! all-true?
+    ($lambda (rows)
+      ($if (null? rows) #t
+        ($if (cadr (car rows)) (all-true? (cdr rows)) #f))))
+  ($define! c2 ($lambda (n) (div (* n (- n 1)) 2)))
+  ($define! free-dof
+    ($lambda (m s)
+      ($let ((raw (- (+ (c2 (+ m 1)) (c2 s)) (* m s))))
+        ($if (< raw 0) 0 raw))))
+  ($define! symbols-of
+    ($lambda (t)
+      ($if (symbol? t) (list t)
+        ($if (pair? t)
+          (append (symbols-of (car t)) (symbols-of (cdr t)))
+          ()))))
+
+  ($define! xv (list 3 7 2))
+  ($define! yv (list 11 5 13))
+  ($define! zv (list 2 17 7))
+  ($define! wv (list 19 3 11))
+  ($define! uv (list 5 23 29))
+  ($define! vv (list 31 2 17))
+  ; binding-name lists beside the opaque environments.
+  ($define! namesA (list ($quote x) ($quote y) ($quote z) ($quote w)))
+  ($define! namesB (list ($quote x) ($quote y) ($quote u) ($quote v)))
+  ($define! envA ($let ((x xv) (y yv) (z zv) (w wv)) (get-current-environment)))
+  ($define! envB ($let ((x xv) (y yv) (u uv) (v vv)) (get-current-environment)))
+  ; term (dot x y): a real evaluation in each environment.
+  ($define! term (list ($quote dot) ($quote x) ($quote y)))
+  ($define! rA (eval term envA))
+  ($define! rB (eval term envB))
+  ; free names = term symbols that the local system's binding-name list supplies.
+  ($define! free-of
+    ($lambda (t names)
+      (filter ($lambda (s) (member? s names)) (symbols-of t))))
+  ($define! freeA (free-of term namesA))
+  ($define! freeB (free-of term namesB))
+  ($define! shared (filter ($lambda (s) (member? s freeB)) freeA))
+  ($define! s (length shared))
+
+  ($define! bindings-test
+    (list
+      (list ($quote freeA-count) (= (length freeA) 2))
+      (list ($quote freeB-count) (= (length freeB) 2))
+      (list ($quote shared-s) (= s 2))
+      (list ($quote shared-names)
+            (and? (member? ($quote x) shared) (member? ($quote y) shared)))
+      (list ($quote eval-A) (equal? rA (dot xv yv)))
+      (list ($quote eval-agree) (equal? rA rB))
+      (list ($quote gap-formula) (= (free-dof 3 s) 1))))
+
+  ; measure: guard admits three values (x, y, z); only the shared boundary
+  ; values are admitted boundary cases -> extent 2 = s.
+  ($define! guard-values (list xv yv zv))
+  ($define! admitted
+    (filter ($lambda (v) (member? v guard-values))
+            (map ($lambda (nm) (eval nm envA)) shared)))
+  ($define! guard-total (length guard-values))
+  ($define! gate
+    (make-actor ($quote a0)
+      ($lambda () ($let ((v (wait inbox))) (list ($quote got) v)))
+      (get-current-environment)
+      ($quote v1)))
+  ($define! wait-state (run-actor gate))
+  ($define! port (cadr wait-state))
+  ($define! port-before (not? (actor-port-used? port)))
+  ($define! sent (send port 41))
+  ($define! port-after (actor-port-used? port))
+  ($define! second (with-error-handler
+    ($lambda () (send port 42))
+    ($lambda (e) e)))
+  ($define! measure-test
+    (list
+      (list ($quote boundary-extent-equals-s) (= (length admitted) s))
+      (list ($quote guard-total-bigger) (> guard-total s))
+      (list ($quote port-unused) port-before)
+      (list ($quote port-used) port-after)
+      (list ($quote port-single-use)
+            (and? (eq? (car second) ($quote problem))
+                  (eq? (cadr second) ($quote port-used))))))
+
+  ; holonomy: two local systems agree on the shared run; changed end moves.
+  ($define! hol-zero
+    (section-closed-holonomy
+      (list (make-trace ($quote eval) term rA)
+            (make-trace ($quote eval) term rB))))
+  ($define! hol-moved
+    (section-closed-holonomy
+      (list (make-trace ($quote eval) term rA)
+            (make-trace ($quote eval) term (+ rB 1)))))
+  ($define! holonomy-test
+    (list
+      (list ($quote zero-across-systems) (eq? hol-zero ($quote zero)))
+      (list ($quote moved) (eq? hol-moved ($quote moved)))))
+
+  (list
+    (list ($quote bindings) (all-true? bindings-test))
+    (list ($quote measure) (all-true? measure-test))
+    (list ($quote holonomy) (all-true? holonomy-test))))

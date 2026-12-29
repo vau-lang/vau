@@ -1,0 +1,711 @@
+; peval.vau -- conservative partial evaluation with guarded residual terms.
+; Beta-substitution is the only co-hygienic reduction.  Calls whose head
+; denotes control, environment, query, or port behavior gate and stay as
+; residual terms carrying the matching category guard value.  Pure core
+; primitives fold only when their binding identity is unchanged.  A residual
+; is ordinary sealed data: (term, env, guard, awaits); residual-eval runs the
+; existing evaluator on it, so outside the guard nothing changes.  awaits is
+; the ordered set of free names in the term that are unbound in env.
+
+($provide!
+ (peval residual residual? residual-term residual-env residual-guard residual-awaits
+  residual-guarded? residual-eval residual-blocked? residual-resume
+    placeholder? residual->placeholder placeholder-term placeholder-env
+    placeholder-guard placeholder-awaits placeholder-kind
+    placeholder-blocked? placeholder-resume placeholder-fill
+  peval-category
+  peval-control-guard peval-env-guard peval-query-guard peval-port-guard
+  peval-memo-clear! peval-memo-size
+  peval-reference peval-fast-guard peval-fast-rule peval-exact?
+  residual-fast-guard residual-fast-rule residual-fast residual-exact?)
+
+  ($import! lists-module every?)
+
+  ($define! %member-symbol?
+    ($lambda (s xs)
+      ($if (null? xs) #f
+        ($if (eq? s (car xs)) #t
+          (%member-symbol? s (cdr xs))))))
+
+  ($define! %bad ($lambda () (car 1)))
+
+  ($define! %sys-env (get-current-environment))
+
+  ($define! %bound?
+    ($lambda (sym env)
+      (eval (list $binds? (list $quote env) sym) env)))
+
+  ($define! %missing (list ($quote missing)))
+  ($define! %lookup
+    ($lambda (sym env)
+      ($if (%bound? sym env) (eval sym env) %missing)))
+
+  ($define! %control-names
+    ($quote
+      ($if $vau $define! $set! $let $let* $letrec $letrec* $let-redirect
+       $let-safe $remote-eval $bindings->environment $sequence $cond $and $or
+       $and? $or? $when $unless $provide! $import! $quote $lambda $let/cc
+       call/cc apply-continuation extend-continuation guard-continuation
+       guard-dynamic-extent continuation->applicative with-error-handler
+       dynamic-wind exit signal-error $traced $measure $lazy $delay)))
+
+  ($define! %env-names
+    ($quote
+      (get-current-environment make-environment
+       make-keyed-dynamic-variable make-keyed-static-variable
+       make-kernel-standard-environment)))
+
+  ($define! %query-names
+    ($quote (eval $binds? $selftest)))
+
+  ($define! %port-names
+    ($quote
+      (read write display newline write-char read-char peek-char char-ready?
+       open-input-string open-output-string get-output-string
+       open-input-file open-output-file close-input-file close-output-file
+       close-input-port close-output-port get-current-input-port
+       get-current-output-port flush-output-port with-input-from-file
+       with-output-to-file call-with-input-file call-with-output-file
+       read-u8 peek-u8 write-u8 open-input-bytevector open-output-bytevector
+       get-output-bytevector load get-module
+       file-write file-bytes file-exists? delete-file rename-file)))
+
+  ($define! %head-symbol
+    ($lambda (x)
+      ($cond
+        ((symbol? x) x)
+        ((pair? x) ($if (symbol? (car x)) (car x) #f))
+        (#t #f))))
+
+  ($define! %make-category-guard
+    ($lambda (name names)
+      (make-guard name
+        ($lambda (x)
+          ($let ((s (%head-symbol x)))
+            ($if (symbol? s) (%member-symbol? s names) #f))))))
+
+  ($define! peval-control-guard
+    (%make-category-guard ($quote control) %control-names))
+  ($define! peval-env-guard
+    (%make-category-guard ($quote env) %env-names))
+  ($define! peval-query-guard
+    (%make-category-guard ($quote query) %query-names))
+  ($define! peval-port-guard
+    (%make-category-guard ($quote port) %port-names))
+
+  ($define! %cat-guard
+    ($lambda (cat)
+      ($cond
+        ((eq? cat ($quote control)) peval-control-guard)
+        ((eq? cat ($quote env)) peval-env-guard)
+        ((eq? cat ($quote query)) peval-query-guard)
+        ((eq? cat ($quote port)) peval-port-guard)
+        (#t guard-none))))
+
+  ($define! %gather-refs
+    ($lambda (names cat acc env)
+      ($if (null? names)
+        acc
+        (%gather-refs (cdr names) cat
+          ($if (%bound? (car names) env)
+            (cons (cons (eval (car names) env) cat) acc)
+            acc)
+          env))))
+
+  ($define! %gated-refs
+    (append
+      (%gather-refs %control-names ($quote control) () %sys-env)
+      (%gather-refs %env-names ($quote env) () %sys-env)
+      (%gather-refs %query-names ($quote query) () %sys-env)
+      (%gather-refs %port-names ($quote port) () %sys-env)))
+
+  ($define! %cat-in
+    ($lambda (pairs v)
+      ($if (null? pairs) #f
+        ($if (eq? v (car (car pairs)))
+          (cdr (car pairs))
+          (%cat-in (cdr pairs) v)))))
+
+  ($define! %cat-of-symbol
+    ($lambda (s)
+      ($cond
+        ((%member-symbol? s %control-names) ($quote control))
+        ((%member-symbol? s %env-names) ($quote env))
+        ((%member-symbol? s %query-names) ($quote query))
+        ((%member-symbol? s %port-names) ($quote port))
+        (#t #f))))
+
+  ($define! %category-of-symbol
+    ($lambda (sym env)
+      ($let ((v (%lookup sym env)))
+        ($if (eq? v %missing)
+          (%cat-of-symbol sym)
+          (%cat-in %gated-refs v)))))
+
+  ($define! peval-category
+    ($lambda (term env)
+      ($if (symbol? term)
+        (%category-of-symbol term env)
+        ($if (pair? term)
+          ($if (symbol? (car term))
+            (%category-of-symbol (car term) env)
+            #f)
+          #f))))
+
+  ($define! %pure-names
+    ($quote
+      (+ - * / = < <= > >= cons car cdr list list* length list-ref append
+       equal? eq? pair? null? symbol? boolean? number? string? char?
+       exact? inexact? not? string-append symbol->string
+       string->symbol number->string string-length substring string=?
+       string<?)))
+
+  ($define! %gather-values
+    ($lambda (names acc env)
+      ($if (null? names)
+        acc
+        (%gather-values (cdr names)
+          ($if (%bound? (car names) env)
+            (cons (eval (car names) env) acc)
+            acc)
+          env))))
+
+  ($define! %pure-refs (%gather-values %pure-names () %sys-env))
+
+  ($define! %pure-ref-in?
+    ($lambda (v refs)
+      ($if (null? refs) #f
+        ($if (eq? v (car refs)) #t
+          (%pure-ref-in? v (cdr refs))))))
+  ($define! %pure-ref?
+    ($lambda (v) (%pure-ref-in? v %pure-refs)))
+
+  ($define! %ref-$lambda $lambda)
+
+  ($define! %residual-tools (make-encapsulation-type))
+  ($define! %residual-seal (car %residual-tools))
+  ($define! %residual1? (cadr %residual-tools))
+  ($define! %residual-open (caddr %residual-tools))
+
+  ($define! residual
+    ($lambda (term env guard)
+      ($if (guard? guard)
+        (%residual-seal (list term env guard (%awaits-of term env)))
+        (%bad))))
+
+  ($define! residual?
+    ($lambda xs (every? %residual1? xs)))
+
+  ($define! residual-term
+    ($lambda (r)
+      ($if (%residual1? r) (list-ref (%residual-open r) 0) #f)))
+  ($define! residual-env
+    ($lambda (r)
+      ($if (%residual1? r) (list-ref (%residual-open r) 1) #f)))
+  ($define! residual-guard
+    ($lambda (r)
+      ($if (%residual1? r) (list-ref (%residual-open r) 2) #f)))
+  ($define! residual-awaits
+    ($lambda (r)
+      ($if (%residual1? r) (list-ref (%residual-open r) 3) #f)))
+  ; ---- awaits: free names a residual needs bound ---------------------------
+($define! %pattern-names
+  ($lambda (pat)
+    ($cond
+      ((eq? pat #ignore) ())
+      ((symbol? pat) (list pat))
+      ((pair? pat) (append (%pattern-names (car pat)) (%pattern-names (cdr pat))))
+      (#t ()))))
+
+($define! %await-add
+  ($lambda (name acc)
+    ($if (%member-symbol? name acc) acc (append acc (list name)))))
+
+($define! %binding-names
+  ($lambda (bs)
+    ($if (null? bs) ()
+      ($if (pair? bs)
+        (append (%pattern-names (car (car bs))) (%binding-names (cdr bs)))
+        ()))))
+
+($define! %pending-exprs
+  ($lambda (bs env bound acc)
+    ($if (null? bs) acc
+      ($if (pair? bs)
+        (%pending-exprs (cdr bs) env bound
+          (%awaits-go (car (cdr (car bs))) env bound acc))
+        acc))))
+
+($define! %pending-exprs-seq
+  ($lambda (bs env bound acc)
+    ($if (null? bs) (cons bound acc)
+      ($if (pair? bs)
+        ($let ((b (car bs)))
+          ($let ((acc2 (%awaits-go (car (cdr b)) env bound acc)))
+            (%pending-exprs-seq (cdr bs) env
+              (append (%pattern-names (car b)) bound) acc2)))
+        (cons bound acc)))))
+
+($define! %awaits-go
+  ($lambda (term env bound acc)
+    ($cond
+      ((symbol? term)
+        ($if (%member-symbol? term bound)
+          acc
+          ($if (%bound? term env) acc (%await-add term acc))))
+      ((pair? term)
+        ($let ((head (car term)))
+          ($if ($and? (symbol? head) (eq? head ($quote $quote)))
+            acc
+            ($cond
+              (($and? (symbol? head) (eq? head ($quote $lambda)))
+                ($let ((formals (car (cdr term)))
+                      (body (cdr (cdr term))))
+                  (%awaits-go body env
+                    (append (%pattern-names formals) bound) acc)))
+              (($and? (symbol? head) (eq? head ($quote $vau)))
+                ($let ((formals (car (cdr term)))
+                      (tail (cdr (cdr term))))
+                  ($if (pair? tail)
+                    (%awaits-go (cdr tail) env
+                      (append (%pattern-names formals)
+                        (append (%pattern-names (car tail)) bound))
+                      acc)
+                    acc)))
+              (($and? (symbol? head) (eq? head ($quote $let)))
+                ($let ((bs (car (cdr term)))
+                      (body (cdr (cdr term))))
+                  (%awaits-go body env
+                    (append (%binding-names bs) bound)
+                    (%pending-exprs bs env bound acc))))
+              (($and? (symbol? head) (eq? head ($quote $let*)))
+                ($let ((bs (car (cdr term)))
+                      (body (cdr (cdr term)))
+                      (r (%pending-exprs-seq bs env bound acc)))
+                  (%awaits-go body env (car r) (cdr r))))
+              (#t
+                (%awaits-go (cdr term) env bound
+                  (%awaits-go head env bound acc)))))))
+      (#t acc))))
+
+($define! %awaits-of
+  ($lambda (term env)
+    (%awaits-go term env () ())))
+
+($define! residual-guarded?
+    ($lambda (r)
+      ($if (%residual1? r)
+        (not? (guard-empty? (residual-guard r)))
+        #f)))
+  ($define! residual-eval
+    ($lambda (r)
+      ($if (%residual1? r)
+        (eval (residual-term r) (residual-env r))
+        (%bad))))
+
+  ($define! %awaits-bound?
+  ($lambda (names env)
+    ($if (null? names) #t
+      ($if (%bound? (car names) env)
+        (%awaits-bound? (cdr names) env)
+        #f))))
+
+($define! residual-blocked?
+  ($lambda (r)
+    ($if (%residual1? r)
+      (not? (%awaits-bound? (residual-awaits r) (residual-env r)))
+      #f)))
+
+($define! residual-resume
+  ($lambda (r)
+    ($if (%residual1? r)
+      ($if (%awaits-bound? (residual-awaits r) (residual-env r))
+        (peval (residual-term r) (residual-env r))
+        r)
+      (%bad))))
+
+; ---- placeholder: guard + awaits as one record -----------------------------
+($define! placeholder?
+  ($lambda (x)
+    ($if (pair? x)
+      ($if (eq? (car x) ($quote placeholder))
+        ($if (finite-list? x)
+          ($if (equal? (length x) 5)
+            ($if (guard? (list-ref x 3))
+              (environment? (list-ref x 2))
+              #f)
+            #f)
+          #f)
+        #f)
+      #f)))
+
+($define! residual->placeholder
+  ($lambda (r)
+    ($if (%residual1? r)
+      (list ($quote placeholder)
+        (residual-term r) (residual-env r) (residual-guard r) (residual-awaits r))
+      (%bad))))
+
+($define! placeholder-term
+  ($lambda (p) ($if (placeholder? p) (list-ref p 1) #f)))
+($define! placeholder-env
+  ($lambda (p) ($if (placeholder? p) (list-ref p 2) #f)))
+($define! placeholder-guard
+  ($lambda (p) ($if (placeholder? p) (list-ref p 3) #f)))
+($define! placeholder-awaits
+  ($lambda (p) ($if (placeholder? p) (list-ref p 4) #f)))
+($define! placeholder-kind
+  ($lambda (p)
+    ($if (placeholder? p) (guard-name (placeholder-guard p)) #f)))
+
+($define! placeholder-blocked?
+  ($lambda (p)
+    ($if (placeholder? p)
+      (not? (%awaits-bound? (placeholder-awaits p) (placeholder-env p)))
+      #f)))
+
+($define! placeholder-resume
+  ($lambda (p)
+    ($if (placeholder? p)
+      ($if (%awaits-bound? (placeholder-awaits p) (placeholder-env p))
+        (peval (placeholder-term p) (placeholder-env p))
+        p)
+      (%bad))))
+
+($define! placeholder-fill
+  ($lambda (p name value)
+    ($if (placeholder? p)
+      ($let ((child (make-environment (placeholder-env p))))
+        (eval (list $define! name (list $quote value)) child)
+        ($let ((p2 (residual->placeholder
+                     (residual (placeholder-term p) child (placeholder-guard p)))))
+          (placeholder-resume p2)))
+      (%bad))))
+
+($define! %lambda-form?
+    ($lambda (form env)
+      ($if ($and? (pair? form)
+                  (symbol? (car form))
+                  (eq? (car form) ($quote $lambda)))
+        ($let ((v (%lookup (car form) env)))
+          ($if (eq? v %missing) #f (eq? v %ref-$lambda)))
+        #f)))
+
+  ($define! %bind-one!
+    ($lambda (child sym val)
+      (eval (list $define! sym (list $quote val)) child)
+      #t))
+
+  ($define! %bind-pattern!
+    ($lambda (child pat val)
+      ($cond
+        ((eq? pat #ignore) #t)
+        ((symbol? pat) (%bind-one! child pat val))
+        ((null? pat) (null? val))
+        ((pair? pat)
+          ($if (pair? val)
+            ($if (%bind-pattern! child (car pat) (car val))
+              (%bind-pattern! child (cdr pat) (cdr val))
+              #f)
+            #f))
+        (#t #f))))
+
+  ($define! %bind-formals
+    ($lambda (env formals vals)
+      ($let ((child (make-environment env)))
+        ($if (%bind-pattern! child formals vals) child #f))))
+
+  ($define! %pe-list
+    ($lambda (xs env)
+      ($if (null? xs) ()
+        (cons (%pe (car xs) env) (%pe-list (cdr xs) env)))))
+
+  ($define! %all-values?
+    ($lambda (outs)
+      ($if (null? outs) #t
+        ($if (residual? (car outs)) #f
+          (%all-values? (cdr outs))))))
+
+  ($define! %value-list
+    ($lambda (outs)
+      ($if (null? outs) ()
+        (cons (car outs) (%value-list (cdr outs))))))
+
+  ($define! %term-of
+    ($lambda (v)
+      ($if (symbol? v)
+        (list $quote v)
+        ($if (pair? v) (list $quote v) v))))
+
+  ($define! %terms-of
+    ($lambda (outs)
+      ($if (null? outs) ()
+        ($if (residual? (car outs))
+          (cons (residual-term (car outs)) (%terms-of (cdr outs)))
+          (cons (%term-of (car outs)) (%terms-of (cdr outs)))))))
+
+  ($define! %out-list-guard
+    ($lambda (outs)
+      ($if (null? outs) guard-none
+        ($if (residual? (car outs))
+          (guard-union (residual-guard (car outs))
+            (%out-list-guard (cdr outs)))
+          (%out-list-guard (cdr outs))))))
+
+  ($define! %scan-guard
+    ($lambda (term env)
+      ($cond
+        ((pair? term)
+          ($if ($and? (symbol? (car term))
+                      (eq? (car term) ($quote $quote)))
+            guard-none
+            ($let ((cat ($if (symbol? (car term))
+                           (%category-of-symbol (car term) env)
+                           #f)))
+              ($if (not? (eq? cat #f))
+                (%cat-guard cat)
+                (guard-union (%scan-guard (car term) env)
+                  (%scan-guard (cdr term) env))))))
+        ((symbol? term)
+          ($let ((cat (%category-of-symbol term env)))
+            ($if (not? (eq? cat #f)) (%cat-guard cat) guard-none)))
+        (#t guard-none))))
+
+  ($define! %scan-guard-list
+    ($lambda (forms env)
+      ($if (null? forms) guard-none
+        (guard-union (%scan-guard (car forms) env)
+          (%scan-guard-list (cdr forms) env)))))
+
+  ($define! %try-apply
+    ($lambda (f args env)
+      (with-error-handler
+        ($lambda () (list #t (apply f args env)))
+        ($lambda (e) (list #f e)))))
+
+  ($define! %pe-body
+    ($lambda (body env)
+      ($cond
+        ((null? body) #inert)
+        ((null? (cdr body)) (%pe (car body) env))
+        (#t
+          ($let ((first (%pe (car body) env)))
+            ($if (residual? first)
+              (residual
+                (cons ($quote $sequence)
+                  (cons (residual-term first) (cdr body)))
+                env
+                (guard-union (residual-guard first)
+                  (%scan-guard-list (cdr body) env)))
+              (%pe-body (cdr body) env)))))))
+
+  ($define! %pe-beta
+    ($lambda (term op env)
+      ($let ((formals (car (cdr op)))
+            (body (cddr op))
+            (args (cdr term)))
+        ($if (finite-list? args)
+          ($let ((outs (%pe-list args env)))
+            ($if (%all-values? outs)
+              ($let ((child (%bind-formals env formals (%value-list outs))))
+                ($if (eq? child #f)
+                  (residual term env (%scan-guard term env))
+                  ($let ((r (%pe-body body child)))
+                    ($if (residual? r)
+                      (residual term env
+                        (guard-union (residual-guard r)
+                          (%scan-guard term env)))
+                      r))))
+              (residual term env
+                (guard-union (%out-list-guard outs)
+                  (%scan-guard term env)))))
+          (residual term env (%scan-guard term env))))))
+
+  ($define! %pe-pure-call
+    ($lambda (term env op)
+      ($let ((args (cdr term)))
+        ($if (finite-list? args)
+          ($let ((outs (%pe-list args env)))
+            ($if (%all-values? outs)
+              ($let ((tr (%try-apply op (%value-list outs) env)))
+                ($if (car tr)
+                  (cadr tr)
+                  (residual term env (%scan-guard term env))))
+              (residual
+                (cons (car term) (%terms-of outs))
+                env
+                (%out-list-guard outs))))
+          (residual term env (%scan-guard term env))))))
+
+  ($define! %pe-pair
+    ($lambda (term env)
+      ($let ((head (car term)))
+        ($cond
+          ((symbol? head)
+            ($let ((fused (fusion-peval term env)))
+              ($if (pair? fused)
+                (cadr fused)
+                ($let ((cat (%category-of-symbol head env)))
+                  ($if (not? (eq? cat #f))
+                    (residual term env (%cat-guard cat))
+                    ($let ((v (%lookup head env)))
+                      ; A program's own function, if it is open and pure; see open.vau.
+                      ($if ($or? (%pure-ref? v) ($and? (open? v) (null? (open-why v))))
+                        (%pe-pure-call term env v)
+                        (residual term env (%scan-guard term env)))))))))
+          (($and? (pair? head) (%lambda-form? head env))
+            (%pe-beta term head env))
+          (#t
+            (residual term env (%scan-guard term env)))))))
+
+  ($define! %pe
+    ($lambda (term env)
+      ($cond
+        ((pair? term) (%pe-pair term env))
+        ((symbol? term)
+          ($let ((cat (%category-of-symbol term env)))
+            ($if (not? (eq? cat #f))
+              (residual term env (%cat-guard cat))
+              ($let ((v (%lookup term env)))
+                ($if (eq? v %missing)
+                  (residual term env guard-none)
+                  v)))))
+        (#t term))))
+
+  ($define! %peval-memo (list ()))
+
+  ($define! peval-memo-clear!
+    ($lambda ()
+      (set-car! %peval-memo ())
+      #inert))
+
+  ($define! peval-memo-size
+    ($lambda ()
+      (length (car %peval-memo))))
+
+  ($define! %memo-match?
+    ($lambda (entry term env ver)
+      ($if (equal? (list-ref entry 0) term)
+        ($if (eq? (list-ref entry 1) env)
+          (equal? (list-ref entry 2) ver)
+          #f)
+        #f)))
+
+  ($define! %memo-find
+    ($lambda (entries term env ver)
+      ($if (null? entries)
+        #f
+        ($if (%memo-match? (car entries) term env ver)
+          (cons #t (list-ref (car entries) 3))
+          (%memo-find (cdr entries) term env ver)))))
+
+  ($define! peval-reference
+    ($lambda (term env)
+      ($let ((ver (env-version env)))
+        ($let ((hit (%memo-find (car %peval-memo) term env ver)))
+          ($if (pair? hit)
+            (cdr hit)
+            ($let ((r (%pe term env)))
+              (set-car! %peval-memo
+                (cons (list term env ver r) (car %peval-memo)))
+              r))))))
+
+  ; ---- guarded fast path inside the peval scheme ------------------------
+  ; The reference is peval-reference.  A guard admits the closed pure
+  ; fragment whose evaluation by the existing `eval` is the same answer;
+  ; outside it the reference runs unchanged.  residual-fast does the same
+  ; for a pure residual.  The predicate is plain vau over public bindings.
+
+  ($define! %fast-num-list?
+    ($lambda (xs env)
+      ($if (null? xs) #t
+        ($if (pair? xs)
+          ($if (%fast-num? (car xs) env)
+            (%fast-num-list? (cdr xs) env)
+            #f)
+          #f))))
+
+  ($define! %fast-num?
+    ($lambda (term env)
+      ($if (number? term) #t
+        ($if (symbol? term) #f
+          ($if (pair? term)
+            ($if (symbol? (car term))
+              ($if (%member-symbol? (car term) ($quote (+ - *)))
+                (%fast-num-list? (cdr term) env)
+                #f)
+              #f)
+            #f)))))
+
+  ; Admitted fragment: closed arithmetic on numbers and comparisons on
+  ; numbers.  Forms that may fault or depend on a local binding stay with
+  ; peval-reference.
+  ($define! %fast-pure?
+    ($lambda (term env)
+      ($if (number? term) #t
+        ($if (symbol? term) #f
+          ($if (pair? term)
+            ($if (symbol? (car term))
+              ($if (%bound? (car term) env)
+                ($if (%pure-ref? (%lookup (car term) env))
+                  ($if (%member-symbol? (car term) ($quote (+ - * = < <= > >=)))
+                    (%fast-num-list? (cdr term) env)
+                    #f)
+                  #f)
+                #f)
+              #f)
+            #f)))))
+
+  ($define! peval-fast-guard
+    (make-guard ($quote fast-peval)
+      ($lambda (operands)
+        ($and? (pair? operands)
+               (pair? (cdr operands))
+               (null? (cddr operands))
+               (environment? (cadr operands))
+               (%fast-pure? (car operands) (cadr operands))))))
+
+  ($define! %peval-go
+    ($lambda (term env) (eval term env)))
+  ($define! %peval-ref
+    ($lambda (term env) (peval-reference term env)))
+
+  ($define! peval-fast-rule
+    (make-rule ($quote peval-fast) peval-fast-guard %peval-go %peval-ref))
+
+  ($define! peval
+    ($lambda (term env)
+      (rule-apply peval-fast-rule (list term env)
+                  (get-current-environment))))
+
+  ($define! peval-exact?
+    ($lambda (term env)
+      (equal? (peval term env) (peval-reference term env))))
+
+  ($define! residual-fast-guard
+    (make-guard ($quote fast-residual)
+      ($lambda (operands)
+        ($and? (pair? operands)
+               (null? (cdr operands))
+               (residual? (car operands))
+               (not? (residual-blocked? (car operands)))
+               (guard-empty? (residual-guard (car operands)))
+               (%fast-pure? (residual-term (car operands))
+                            (residual-env (car operands)))))))
+
+  ($define! %residual-go
+    ($lambda (r) (residual-eval r)))
+  ($define! %residual-ref
+    ($lambda (r) (residual-resume r)))
+
+  ($define! residual-fast-rule
+    (make-rule ($quote residual-fast) residual-fast-guard
+               %residual-go %residual-ref))
+
+  ($define! residual-fast
+    ($lambda (r)
+      (rule-apply residual-fast-rule (list r) (get-current-environment))))
+
+  ($define! residual-exact?
+    ($lambda (r)
+      (equal? (residual-fast r) (residual-resume r)))))

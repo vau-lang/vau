@@ -1,0 +1,1905 @@
+; vau self-host evaluator.
+; Written only with R-1RK names. Target environments, operatives, and
+; applicatives are ordinary sealed records, not host objects.
+; Evaluation is in continuation-passing style so continuations are first class.
+
+($define! $quote ($vau (x) #ignore x))
+
+; Interned symbol constants keep hot comparisons from re-applying $quote.
+($define! %p-problem ($quote problem))
+($define! %p-type ($quote type))
+($define! %p-unbound ($quote unbound))
+($define! %p-nofit ($quote nofit))
+($define! %p-shape ($quote shape))
+($define! %p-notcomb ($quote notcomb))
+($define! %p-continuation ($quote continuation))
+($define! %p-evar ($quote evar))
+($define! %p-host ($quote host))
+($define! %k-op ($quote op))
+($define! %k-ap ($quote ap))
+($define! %k-primop ($quote primop))
+($define! %k-prim ($quote prim))
+($define! %k-happ ($quote happ))
+($define! %k-contop ($quote contop))
+($define! %k-ksv-bind ($quote ksv-bind))
+($define! %k-ksv-get ($quote ksv-get))
+($define! %k-kdv-bind ($quote kdv-bind))
+($define! %k-kdv-get ($quote kdv-get))
+($define! %k-plain ($quote plain))
+($define! %k-kdv ($quote kdv))
+($define! %k-guard-inner ($quote guard-inner))
+($define! %k-guard-outer ($quote guard-outer))
+($define! %k-error ($quote error))
+($define! %k-pure ($quote pure))
+($define! %k-if ($quote $if))
+($define! %k-vau ($quote $vau))
+($define! %k-define ($quote $define!))
+($define! %k-lambda-op ($quote %lambda-op))
+($define! %k-let1 ($quote %let1))
+($define! %k-sequence-op ($quote %sequence-op))
+($define! %k-cond-op ($quote %cond-op))
+($define! %k-and-op ($quote %and?-op))
+($define! %k-or-op ($quote %or?-op))
+($define! %k-let-op ($quote %let-op))
+($define! %k-let*-op ($quote %let*-op))
+($define! %k-letrec-op ($quote %letrec-op))
+($define! %k-letrec*-op ($quote %letrec*-op))
+($define! %k-let-redirect-op ($quote %let-redirect-op))
+
+($define! $lambda %lambda-op)
+
+($define! list (wrap ($vau x #ignore x)))
+($define! %cadr ($lambda (x) (car (cdr x))))
+($define! %cddr ($lambda (x) (cdr (cdr x))))
+($define! %caddr ($lambda (x) (car (cdr (cdr x)))))
+($define! %cadddr ($lambda (x) (car (cdr (cdr (cdr x))))))
+($define! %nth
+  ($lambda (x n)
+    ($if (eq? n 0) (car x) (%nth (cdr x) (- n 1)))))
+($define! %reverse-go
+  ($lambda (xs acc)
+    ($if (null? xs) acc (%reverse-go (cdr xs) (cons (car xs) acc)))))
+($define! %reverse
+  ($lambda (xs) (%reverse-go xs ())))
+($define! %memq-node?
+  ($lambda (x xs)
+    ($if (null? xs) #f
+      ($if (eq? x (car xs)) #t (%memq-node? x (cdr xs))))))
+($define! %all?-go
+  ($lambda (p xs seen)
+    ($if (null? xs) #t
+      ($if (pair? xs)
+        ($if (%memq-node? xs seen) #t
+          ($if (p (car xs)) (%all?-go p (cdr xs) (cons xs seen)) #f))
+        #f))))
+($define! %all?
+  ($lambda (p xs) (%all?-go p xs ())))
+($define! %any?-go
+  ($lambda (p xs seen)
+    ($if (null? xs) #f
+      ($if (pair? xs)
+        ($if (%memq-node? xs seen) #f
+          ($if (p (car xs)) #t (%any?-go p (cdr xs) (cons xs seen))))
+        #f))))
+($define! %any?
+  ($lambda (p xs) (%any?-go p xs ())))
+($define! %assoc
+  ($lambda (key bs)
+    ($if (null? bs) ()
+      ($if (eq? key (car (car bs)))
+        (car bs)
+        (%assoc key (cdr bs))))))
+($define! %list-length-go
+  ($lambda (xs seen n)
+    ($if (null? xs) n
+      ($if (pair? xs)
+        ($if (%memq-node? xs seen) #f
+          (%list-length-go (cdr xs) (cons xs seen) (+ n 1)))
+        #f))))
+($define! %list-length
+  ($lambda (xs) (%list-length-go xs () 0)))
+; List shape without counting (3.9): fast takes two cdrs for each one of slow,
+; so they meet exactly when the list is cyclic.
+($define! %finite-go
+  ($lambda (slow fast)
+    ($if (null? fast) #t
+      ($if (pair? fast)
+        ($if (null? (cdr fast)) #t
+          ($if (pair? (cdr fast))
+            ($if (eq? (cdr slow) (%cddr fast)) #f
+              (%finite-go (cdr slow) (%cddr fast)))
+            #f))
+        #f))))
+($define! %finite-list? ($lambda (x) (%finite-go x x)))
+($define! %countable-go
+  ($lambda (slow fast)
+    ($if (null? fast) #t
+      ($if (pair? fast)
+        ($if (null? (cdr fast)) #t
+          ($if (pair? (cdr fast))
+            ($if (eq? (cdr slow) (%cddr fast)) #t
+              (%countable-go (cdr slow) (%cddr fast)))
+            #f))
+        #f))))
+($define! %reverse-onto
+  ($lambda (xs tail)
+    ($if (null? xs) tail (%reverse-onto (cdr xs) (cons (car xs) tail)))))
+($define! %countable-list1?
+  ($lambda (x) (%countable-go x x)))
+($define! %argc-is?
+  ($lambda (xs n)
+    ($if (eq? n 0)
+      (null? xs)
+      ($if (pair? xs) (%argc-is? (cdr xs) (- n 1)) #f))))
+($define! %ptree-check-go
+  ($lambda (t path syms)
+    ($if (eq? t #ignore)
+      (cons #t syms)
+      ($if (symbol? t)
+        ($if (%memq-node? t syms) #f (cons #t (cons t syms)))
+        ($if (null? t)
+          (cons #t syms)
+          ($if (pair? t)
+            ($if (%memq-node? t path) #f
+              (%let1 r1 (%ptree-check-go (car t) (cons t path) syms)
+                ($if (eq? r1 #f)
+                  #f
+                  (%ptree-check-go (cdr t) (cons t path) (cdr r1)))))
+            #f))))))
+($define! %ptree-symbols
+  ($lambda (t)
+    (%let1 r (%ptree-check-go t () ())
+      ($if (eq? r #f) #f (cdr r)))))
+($define! %snapshot-go
+  ($lambda (y seen)
+    ($if (pair? y)
+      (%let1 hit (%assoc y (car seen))
+        ($if (null? hit)
+          (%let1 cell (cons (car y) ())
+            (set-car! seen (cons (cons y cell) (car seen)))
+            (set-cdr! cell (%snapshot-go (cdr y) seen))
+            cell)
+          (cdr hit)))
+      y)))
+($define! %snapshot
+  ($lambda (x)
+    (%let1 seen (cons () ())
+      (%snapshot-go x seen))))
+($define! %problem
+  ($lambda (kind detail)
+    (list %p-problem kind detail)))
+($define! %problem?
+  ($lambda (x)
+    ($if (pair? x)
+      ($if (eq? (car x) %p-problem)
+        ($if (pair? (cdr x))
+          ($if (pair? (cdr (cdr x))) #t #f)
+          #f)
+        #f)
+      #f)))
+($define! %throw-problem
+  ($lambda (kind detail)
+    (%seed-throw (%problem kind detail))))
+($define! %raise-type ($lambda (x) (%throw-problem %p-type (list x))))
+
+; ---- sealed target records ---------------------------------------------
+
+($define! %env-tools (make-encapsulation-type))
+($define! %env-seal (car %env-tools))
+($define! %env1? (%cadr %env-tools))
+($define! %env-open (%caddr %env-tools))
+
+($define! %comb-tools (make-encapsulation-type))
+($define! %comb-seal (car %comb-tools))
+($define! %comb1? (%cadr %comb-tools))
+($define! %comb-open (%caddr %comb-tools))
+
+($define! %cont-tools (make-encapsulation-type))
+($define! %cont-seal (car %cont-tools))
+($define! %cont1? (%cadr %cont-tools))
+($define! %cont-open (%caddr %cont-tools))
+
+($define! %kdv-cell (cons () ()))
+($define! %new-key
+  ($lambda ()
+    (($lambda (tools) ((car tools) ($quote key)))
+     (make-encapsulation-type))))
+($define! %make-ksv
+  ($lambda ()
+    (($lambda (key)
+       (cons (%make-ap (%comb-seal (cons ($quote ksv-bind) (cons key ()))))
+         (cons (%make-ap (%comb-seal (cons ($quote ksv-get) (cons key ())))) ())))
+     (%new-key))))
+($define! %make-kdv-key
+  ($lambda (key)
+    (cons (%make-ap (%comb-seal (cons ($quote kdv-bind) (cons key ()))))
+      (cons (%make-ap (%comb-seal (cons ($quote kdv-get) (cons key ())))) ()))))
+($define! %make-kdv
+  ($lambda () (%make-kdv-key (%new-key))))
+; The strict-arithmetic key is owned here so the numeric primitives can read it
+; without a vau wrapper around every call.
+($define! %strict-arith-key (%new-key))
+
+; target environment: sealed (bindings . parents); bindings is an alist of
+; mutable (key . value) pairs; parents is a list of target environments.
+; The seed keeps an identity index per frame for constant-time lookup.
+($define! %env-version-key
+  (($lambda (tools) ((car tools) ($quote env-version)))
+   (make-encapsulation-type)))
+
+($define! %env-new
+  ($lambda (parents)
+    (%let1 env (%env-seal (cons () parents))
+      (%let1 cell (cons 0 ())
+        (%seed-env-register! env)
+        (%seed-env-bind! env %env-version-key cell)
+        env))))
+
+($define! %env-bind!
+  ($lambda (env key value)
+    (%let1 ignored (%seed-env-bind! env key value)
+      (%let1 cell (%seed-env-find env %env-version-key)
+        ($if (null? cell)
+          #inert
+          (set-car! (cdr cell) (+ (car (cdr cell)) 1))))
+      #inert)))
+
+($define! %env-find
+  ($lambda (env key)
+    (%seed-env-find env key)))
+
+($define! %env-find-parents
+  ($lambda (ps key)
+    ($if (null? ps) ()
+      (($lambda (r)
+         ($if (null? r)
+           (%env-find-parents (cdr ps) key)
+           r))
+       (%env-find (car ps) key)))))
+
+($define! %env-lookup
+  ($lambda (env key)
+    (($lambda (cell)
+       ($if (null? cell)
+         (%throw-problem %p-unbound (list key))
+         (cdr cell)))
+     (%env-find env key))))
+
+($define! %env-own-version
+  ($lambda (env)
+    (%let1 cell (%seed-env-find env %env-version-key)
+      ($if (null? cell) 0 (car (cdr cell))))))
+
+($define! %env-version-go
+  ($lambda (env seen out)
+    ($if (%memq-node? env (car seen))
+      #inert
+      (%let1 ignored (set-car! seen (cons env (car seen)))
+        (%let1 ignored2 (set-car! out (cons (%env-own-version env) (car out)))
+          (%env-version-parents (cdr (%env-open env)) seen out))))))
+
+($define! %env-version-parents
+  ($lambda (ps seen out)
+    ($if (null? ps) #inert
+      (%let1 ignored (%env-version-go (car ps) seen out)
+        (%env-version-parents (cdr ps) seen out)))))
+
+($define! %env-version-snapshot
+  ($lambda (env)
+    (%let1 seen (cons () ())
+      (%let1 out (cons () ())
+        (%let1 ignored (%env-version-go env seen out)
+          (%reverse (car out)))))))
+
+; combiner records:
+;   (op formals eformal body senv)
+;   (ap inner)
+;   (primop name)
+;   (prim name)
+;   (happ host-combiner)
+;   (contop node)
+;   (ksv-bind key) (ksv-get key) (kdv-bind key) (kdv-get key)
+($define! %make-op
+  ($lambda (formals eformal body senv)
+    (%comb-seal (list %k-op formals eformal body senv))))
+($define! %make-ap
+  ($lambda (inner)
+    (%comb-seal (list %k-ap inner))))
+($define! %make-primop
+  ($lambda (name)
+    (%comb-seal (list %k-primop name))))
+($define! %make-prim
+  ($lambda (name)
+    (%comb-seal (list %k-prim name))))
+($define! %make-happ
+  ($lambda (h)
+    (%comb-seal (list %k-happ h))))
+($define! %make-contop
+  ($lambda (node)
+    (%comb-seal (list %k-contop node))))
+($define! %comb-kind ($lambda (c) (car (%comb-open c))))
+($define! %strict-arith (%make-kdv-key %strict-arith-key))
+
+($define! %bind-ptree
+  ($lambda (pat val env)
+    ($if (eq? pat #ignore) #t
+      ($if (symbol? pat)
+        (%let1 ignored (%env-bind! env pat val) #t)
+        ($if (null? pat)
+          ($if (null? val) #t (%problem ($quote nofit) (list pat val)))
+          ($if (pair? pat)
+            ($if (pair? val)
+              (($lambda (r)
+                 ($if (eq? r #t)
+                   (%bind-ptree (cdr pat) (cdr val) env)
+                   r))
+               (%bind-ptree (car pat) (car val) env))
+              (%problem ($quote nofit) (list pat val)))
+            (%problem ($quote nofit) (list pat val))))))))
+
+($define! %evar-clash?
+  ($lambda (formals eformal)
+    ($if (eq? eformal #ignore) #f
+      ($if (symbol? eformal)
+        (%contains-sym? formals eformal)
+        #f))))
+($define! %contains-sym?
+  ($lambda (tree s)
+    ($if (eq? tree s) #t
+      ($if (pair? tree)
+        ($if (%contains-sym? (car tree) s)
+          #t
+          (%contains-sym? (cdr tree) s))
+        #f))))
+
+; ---- continuations ------------------------------------------------------
+; A node is (kind fn parent above env outer entry exit depth).
+; kind: plain, kdv, guard-inner, guard-outer, error.
+; All but the plain ones are marks.  above is the nearest mark over the node, and depth
+; counts the marks, so a search or a jump goes from mark to mark and not by every frame.
+
+($define! %make-mark
+  ($lambda (kind parent fn entry exit env outer)
+    (%let1 above ($if (null? parent) () (%mark-of parent))
+      (list kind fn parent above env outer entry exit
+        ($if (null? above) 1 (+ 1 (%mark-depth above)))))))
+($define! %node-kind ($lambda (n) (car n)))
+($define! %node-fn ($lambda (n) (car (cdr n))))
+($define! %node-parent ($lambda (n) (car (cdr (cdr n)))))
+($define! %node-above ($lambda (n) (car (cdr (cdr (cdr n))))))
+($define! %node-env ($lambda (n) (car (cdr (cdr (cdr (cdr n)))))))
+($define! %node-outer ($lambda (n) (%nth n 5)))
+($define! %node-entry ($lambda (n) (%nth n 6)))
+($define! %node-exit ($lambda (n) (%nth n 7)))
+($define! %mark-depth ($lambda (n) (%nth n 8)))
+; the nearest mark at or over n, or ()
+($define! %mark-of
+  ($lambda (n) ($if (eq? (car n) %k-plain) (car (cdr (cdr (cdr n)))) n)))
+($define! %no-env (list ()))
+($define! %make-plain
+  ($lambda (parent fn)
+    (cons %k-plain
+      (cons fn
+        (cons parent
+          (cons ($if (eq? (car parent) %k-plain) (car (cdr (cdr (cdr parent)))) parent)
+            %no-env))))))
+; a plain node with nothing over it
+($define! %make-root
+  ($lambda (fn) (cons %k-plain (cons fn (cons () (cons () %no-env))))))
+($define! %cont-cache (list ()))
+($define! %wrap-cont
+  ($lambda (node)
+    (%let1 hit (%assoc node (car %cont-cache))
+      ($if (null? hit)
+        (%let1 c (%cont-seal node)
+          (set-car! %cont-cache (cons (cons node c) (car %cont-cache)))
+          c)
+        (cdr hit)))))
+($define! %unwrap-cont ($lambda (c) (%cont-open c)))
+
+($define! %top-error
+  ($lambda (v)
+    (%seed-throw v)))
+
+($define! %k
+  ($lambda (k v)
+    ($if (eq? (car k) %k-plain)
+      ((car (cdr k)) v)
+      ($if (eq? (car k) %k-guard-inner)
+        (%k (car (cdr (cdr k))) v)
+        ($if (eq? (car k) %k-guard-outer)
+          (%k (car (cdr (cdr k))) v)
+          ($if (eq? (car k) %k-kdv)
+            (%k (car (cdr (cdr k))) v)
+            ($if (eq? (car k) %k-error)
+              (%top-error v)
+              (%abnormal-error k (%problem %p-continuation (list k))))))))))
+
+($define! %desc?
+  ($lambda (node ancestor)
+    ($if (eq? (car ancestor) %k-plain)
+      (%under? node ancestor %node-parent)
+      (%under? (%mark-of node) ancestor %node-above))))
+($define! %under?
+  ($lambda (node ancestor up)
+    ($if (eq? node ancestor) #t
+      ($if (null? node) #f
+        (%under? (up node) ancestor up)))))
+
+; The guards between two marks and the nearest one that both are under: those to leave,
+; the inner first, and those to enter, the outer first.
+($define! %guards-between
+  ($lambda (from to exits entries)
+    ($if (eq? from to) (cons (%reverse exits) entries)
+      ($if ($if (null? to) #t
+             ($if (null? from) #f
+               ($if (< (%mark-depth from) (%mark-depth to)) #f #t)))
+        (%guards-between (%node-above from) to
+          ($if (eq? (car from) %k-guard-inner)
+            (cons (list (%node-exit from) (%node-outer from) (%node-env from)) exits)
+            exits)
+          entries)
+        (%guards-between from (%node-above to) exits
+          ($if (eq? (car to) %k-guard-outer)
+            (cons (list (%node-entry to) to (%node-env to)) entries)
+            entries))))))
+($define! %select-clause
+  ($lambda (clauses target-node)
+    ($if (null? clauses) #f
+      ($if (pair? (car clauses))
+        (($lambda (clause)
+           ($if (pair? clause)
+             ($if (pair? (cdr clause))
+               ($if (%cont1? (car clause))
+                 ($if (%desc? target-node (%unwrap-cont (car clause)))
+                   clause
+                   (%select-clause (cdr clauses) target-node))
+                 (%select-clause (cdr clauses) target-node))
+               (%select-clause (cdr clauses) target-node))
+             (%select-clause (cdr clauses) target-node)))
+         (car clauses))
+        (%select-clause (cdr clauses) target-node)))))
+($define! %select-exits-go
+  ($lambda (rs dest acc)
+    ($if (null? rs) (%reverse acc)
+      (($lambda (rec)
+         (($lambda (clause)
+            ($if (eq? clause #f)
+              (%select-exits-go (cdr rs) dest acc)
+              (%select-exits-go (cdr rs) dest
+                (cons (list (%cadr clause) (%nth rec 1) (%nth rec 2)) acc))))
+          (%select-clause (%nth rec 0) dest)))
+       (car rs)))))
+($define! %select-exits
+  ($lambda (records dest)
+    (%select-exits-go records dest ())))
+($define! %select-entries-go
+  ($lambda (rs source acc)
+    ($if (null? rs) (%reverse acc)
+      (($lambda (rec)
+         (($lambda (clause)
+            ($if (eq? clause #f)
+              (%select-entries-go (cdr rs) source acc)
+              (%select-entries-go (cdr rs) source
+                (cons (list (%cadr clause) (%nth rec 1) (%nth rec 2)) acc))))
+          (%select-clause (%nth rec 0) source)))
+       (car rs)))))
+($define! %select-entries
+  ($lambda (records source)
+    (%select-entries-go records source ())))
+($define! %unwrap-comb
+  ($lambda (c)
+    ($if (%comb1? c)
+      ($if (eq? (%comb-kind c) ($quote ap))
+        (%nth (%comb-open c) 1)
+        c)
+      c)))
+($define! %run-interceptors
+  ($lambda (sels v d)
+    ($if (null? sels)
+      (%k d v)
+      (($lambda (sel)
+         (($lambda (inter outer env)
+            (($lambda (divert)
+               (($lambda (cont-node)
+                  (%apply-c (%unwrap-comb inter) (list v divert) env cont-node))
+                (%make-plain outer
+                  ($lambda (w) (%run-interceptors (cdr sels) w d)))))
+             (%make-ap (%make-contop outer))))
+          (%nth sel 0) (%nth sel 1) (%nth sel 2)))
+       (car sels)))))
+($define! %join
+  ($lambda (xs ys)
+    ($if (null? xs) ys (cons (car xs) (%join (cdr xs) ys)))))
+($define! %abnormal
+  ($lambda (source dest value)
+    (%let1 guards (%guards-between (%mark-of source) (%mark-of dest) () ())
+      ($if ($if (null? (car guards)) (null? (cdr guards)) #f)
+        (%k dest value)
+        (%run-interceptors
+          (%join (%select-exits (car guards) dest)
+            (%select-entries (cdr guards) source))
+          value dest)))))
+
+($define! %root-node
+  (%make-root ($lambda (v) v)))
+($define! %error-node
+  (%make-mark %k-error () () () () () ()))
+($define! root-continuation (%wrap-cont %root-node))
+($define! error-continuation (%wrap-cont %error-node))
+($define! %system-error-node
+  (%make-mark %k-error () () () () () ()))
+($define! system-error-continuation (%wrap-cont %system-error-node))
+($define! %abnormal-error
+  ($lambda (k payload)
+    (%abnormal k %error-node payload)))
+
+; ---- target evaluator ---------------------------------------------------
+
+($define! ev
+  ($lambda (term env)
+    (%ev term env %root-node)))
+
+($define! %ev
+  ($lambda (term env k)
+    ($if (pair? term)
+      (%ev (%seed-head term) env
+        (cons %k-plain
+          (cons ($lambda (c) (%apply-c c (cdr term) env k))
+            (cons k
+              (cons ($if (eq? (car k) %k-plain) (car (cdr (cdr (cdr k)))) k) %no-env)))))
+      ($if (symbol? term)
+        (%let1 cell (%seed-env-find env term)
+          ($if (null? cell)
+            (%abnormal-error k (%problem %p-unbound (list term)))
+            (%k k (cdr cell))))
+        (%k k term)))))
+
+($define! %eval-list-go
+  ($lambda (xs env k seen)
+    ($if (null? xs)
+      (%k k ())
+      ($if (pair? xs)
+        (%let1 hit (%assoc xs seen)
+          ($if (null? hit)
+            (%let1 cell (cons #f #f)
+              (%let1 seen2 (cons (cons xs cell) seen)
+                (%ev (car xs) env
+                  (%make-plain k
+                    ($lambda (v)
+                      (set-car! cell v)
+                      (%eval-list-go (cdr xs) env
+                        (%make-plain k
+                          ($lambda (tail)
+                            (set-cdr! cell tail)
+                            (%k k cell)))
+                        seen2))))))
+            (%k k (cdr hit))))
+        (%abnormal-error k (%problem ($quote shape) (list xs)))))))
+($define! %eval-list-2
+  ($lambda (xs env k)
+    (%let1 x1 (car xs)
+      (%let1 rest (cdr xs)
+        ($if (null? rest)
+          (%ev x1 env
+            (%make-plain k ($lambda (a) (%k k (cons a ())))))
+          (%let1 x2 (car rest)
+            (%ev x1 env
+              (%make-plain k
+                ($lambda (a)
+                  (%ev x2 env
+                    (%make-plain k
+                      ($lambda (b) (%k k (cons a (cons b ())))))))))))))))
+($define! %eval-list
+  ($lambda (xs env k)
+    ($if (null? xs)
+      (%k k ())
+      ($if (pair? xs)
+        (%let1 rest (cdr xs)
+          ($if (null? rest)
+            (%ev (car xs) env
+              (%make-plain k ($lambda (a) (%k k (cons a ())))))
+            ($if (pair? rest)
+              ($if (null? (cdr rest))
+                (%eval-list-2 xs env k)
+                (%eval-list-go xs env k ()))
+              (%eval-list-go xs env k ()))))
+        (%abnormal-error k (%problem ($quote shape) (list xs)))))))
+
+($define! %eval-seq
+  ($lambda (body env k)
+    ($if (null? body) (%k k #inert)
+      ($if (pair? body)
+        ($if (null? (cdr body))
+          (%ev (car body) env k)
+          (%ev (car body) env
+            (%make-plain k
+              ($lambda (ignored) (%eval-seq (cdr body) env k)))))
+        (%abnormal-error k (%problem ($quote shape) (list body)))))))
+
+($define! %apply-c
+  ($lambda (c ops env k)
+    ($if (%comb1? c)
+      (%let1 r (%comb-open c)
+        ($if (eq? (car r) %k-op)
+          (%apply-op r ops env k)
+          ($if (eq? (car r) %k-ap)
+            (%apply-ap r ops env k)
+            ($if (eq? (car r) %k-primop)
+              (%apply-primop r ops env k)
+              ($if (eq? (car r) %k-prim)
+                (%apply-prim r ops env k)
+                ($if (eq? (car r) %k-happ)
+                  (%apply-happ r ops env k)
+                  ($if (eq? (car r) %k-contop)
+                    (%abnormal k (car (cdr r)) ops)
+                    ($if (eq? (car r) %k-ksv-bind)
+                      (%apply-ksv-bind r ops env k)
+                      ($if (eq? (car r) %k-ksv-get)
+                        (%apply-ksv-get r ops env k)
+                        ($if (eq? (car r) %k-kdv-bind)
+                          (%apply-kdv-bind r ops env k)
+                          ($if (eq? (car r) %k-kdv-get)
+                            (%apply-kdv-get r ops env k)
+                            (%abnormal-error k
+                              (%problem %p-notcomb
+                                (list c))))))))))))))
+      (%abnormal-error k (%problem %p-notcomb (list c))))))
+
+($define! %apply-ksv-bind
+  ($lambda (r ops env k)
+    ($if (%argc-is? ops 2)
+      (%let1 value (car ops)
+        (%let1 parent (%cadr ops)
+          ($if (%env1? parent)
+            (%let1 child (%env-new (cons parent ()))
+              (%env-bind! child (%nth r 1) value)
+              (%k k child))
+            (%abnormal-error k (%problem %p-type (list parent))))))
+      (%abnormal-error k (%problem %p-shape (list r ops))))))
+
+($define! %apply-ksv-get
+  ($lambda (r ops env k)
+    ($if (%argc-is? ops 0)
+      (%let1 cell (%env-find env (%nth r 1))
+        ($if (null? cell)
+          (%abnormal-error k
+            (%problem %p-unbound (list ($quote keyed-static-variable))))
+          (%k k (cdr cell))))
+      (%abnormal-error k (%problem %p-shape (list r ops))))))
+
+($define! %apply-kdv-bind
+  ($lambda (r ops env k)
+    ($if (%argc-is? ops 2)
+      (%let1 value (car ops)
+        (%let1 combiner (%cadr ops)
+          ($if (%comb1? combiner)
+            (%let1 node
+              (%make-mark %k-kdv k (cons (%nth r 1) value) () () () ())
+              (%apply-c combiner () (%env-new ()) node))
+            (%abnormal-error k (%problem %p-type (list combiner))))))
+      (%abnormal-error k (%problem %p-shape (list r ops))))))
+
+; from a mark, or ()
+($define! %kdv-search
+  ($lambda (n key)
+    ($if (null? n) #f
+      ($if ($if (eq? (car n) %k-kdv) (eq? (car (car (cdr n))) key) #f)
+        (cons #t (cdr (car (cdr n))))
+        (%kdv-search (%node-above n) key)))))
+
+($define! %apply-kdv-get
+  ($lambda (r ops env k)
+    ($if (%argc-is? ops 0)
+      (%let1 found (%kdv-search (%mark-of k) (%nth r 1))
+        ($if (eq? found #f)
+          (%abnormal-error k
+            (%problem %p-unbound (list ($quote keyed-dynamic-variable))))
+          (%k k (cdr found))))
+      (%abnormal-error k (%problem %p-shape (list r ops))))))
+($define! %strict-on?
+  ($lambda (k)
+    (%let1 found (%kdv-search (%mark-of k) %strict-arith-key)
+      ($if (eq? found #f) #f (cdr found)))))
+
+($define! %apply-op
+  ($lambda (r ops env k)
+    (%let1 formals (car (cdr r))
+      (%let1 eformal (car (cdr (cdr r)))
+        (%let1 body (car (cdr (cdr (cdr r))))
+          (%let1 senv (car (cdr (cdr (cdr (cdr r)))))
+            (%let1 child (%env-new (cons senv ()))
+              (%let1 br (%bind-ptree formals ops child)
+                ($if (eq? br #t)
+                  ($if (eq? eformal #ignore)
+                    (%eval-seq (copy-es-immutable body) child k)
+                    (%let1 er (%bind-ptree eformal env child)
+                      ($if (eq? er #t)
+                        (%eval-seq (copy-es-immutable body) child k)
+                        (%abnormal-error k er))))
+                  (%abnormal-error k br))))))))))
+
+($define! %apply-ap
+  ($lambda (r ops env k)
+    (%eval-list ops env
+      (cons %k-plain
+        (cons ($lambda (vals) (%apply-c (car (cdr r)) vals env k))
+          (cons k
+            (cons ($if (eq? (car k) %k-plain) (car (cdr (cdr (cdr k)))) k) %no-env)))))))
+
+($define! %apply-happ
+  ($lambda (r ops env k)
+    (%let1 tr
+      (%seed-try ($lambda () (%seed-call-combiner (car (cdr r)) ops)))
+      ($if (car tr)
+        (%k k (%cadr tr))
+        (%abnormal-error k (($lambda (p)
+          ($if (%problem? p) p (%problem %p-host (list p))))
+          (%cadr tr)))))))
+
+; ---- derived core operatives, directly in the evaluator ------------------
+
+($define! %any-in?
+  ($lambda (xs ys)
+    ($if (null? xs) #f
+      ($if (%memq-node? (car xs) ys) #t (%any-in? (cdr xs) ys)))))
+($define! %append-syms
+  ($lambda (xs ys)
+    ($if (null? xs) ys (cons (car xs) (%append-syms (cdr xs) ys)))))
+($define! %let-check-go
+  ($lambda (bs seen)
+    ($if (null? bs) seen
+      ($if (pair? bs)
+        (%let1 b (car bs)
+          ($if (pair? b)
+            ($if (pair? (cdr b))
+              ($if (null? (%cddr b))
+                (%let1 ss (%ptree-symbols (car b))
+                  ($if (eq? ss #f)
+                    #f
+                    ($if (%any-in? ss seen)
+                      #f
+                      (%let-check-go (cdr bs) (%append-syms ss seen)))))
+                #f)
+              #f)
+            #f))
+        #f))))
+($define! %let-ok?
+  ($lambda (bs)
+    ($if (eq? (%let-check-go bs ()) #f) #f #t)))
+($define! %let*-check-go
+  ($lambda (bs)
+    ($if (null? bs) #t
+      ($if (pair? bs)
+        (%let1 b (car bs)
+          ($if (pair? b)
+            ($if (pair? (cdr b))
+              ($if (null? (%cddr b))
+                ($if (eq? (%ptree-symbols (car b)) #f)
+                  #f
+                  (%let*-check-go (cdr bs)))
+                #f)
+              #f)
+            #f))
+        #f))))
+($define! %binding-forms
+  ($lambda (bs)
+    ($if (null? bs) ()
+      (cons (car (car bs)) (%binding-forms (cdr bs))))))
+($define! %binding-exprs
+  ($lambda (bs)
+    ($if (null? bs) ()
+      (cons (car (cdr (car bs))) (%binding-exprs (cdr bs))))))
+
+($define! %let-op-go
+  ($lambda (ops env k)
+    ($if (pair? ops)
+      (%let1 bindings (car ops)
+        (%let1 body (cdr ops)
+          ($if (%finite-list? bindings)
+            ($if (%finite-list? body)
+              ($if (%let-ok? bindings)
+                (%eval-list (%binding-exprs bindings) env
+                  (%make-plain k
+                    ($lambda (vals)
+                      (%let1 child (%env-new (cons env ()))
+                        (%let1 br
+                          (%bind-ptree (%binding-forms bindings) vals child)
+                          ($if (eq? br #t)
+                            (%eval-seq (copy-es-immutable body) child k)
+                            (%abnormal-error k br))))))) 
+                (%abnormal-error k (%problem %p-evar (list bindings))))
+              (%abnormal-error k (%problem %p-shape (list ($quote $let) ops))))
+            (%abnormal-error k (%problem %p-shape (list ($quote $let) ops))))))
+      (%abnormal-error k (%problem %p-shape (list ($quote $let) ops))))))
+
+($define! %let*-op-go
+  ($lambda (bindings body env k)
+    ($if (null? bindings)
+      (%let1 child (%env-new (cons env ()))
+        (%eval-seq (copy-es-immutable body) child k))
+      (%let1 b (car bindings)
+        (%let1 formals (car b)
+          (%ev (car (cdr b)) env
+            (%make-plain k
+              ($lambda (val)
+                (%let1 child (%env-new (cons env ()))
+                  (%let1 br (%bind-ptree formals val child)
+                    ($if (eq? br #t)
+                      (%let*-op-go (cdr bindings) body child k)
+                      (%abnormal-error k br))))))))))))
+($define! %apply-let*-op
+  ($lambda (ops env k)
+    ($if (pair? ops)
+      (%let1 bindings (car ops)
+        (%let1 body (cdr ops)
+          ($if (%finite-list? bindings)
+            ($if (%finite-list? body)
+              ($if (%let*-check-go bindings)
+                (%let*-op-go bindings body env k)
+                (%abnormal-error k (%problem %p-evar (list bindings))))
+              (%abnormal-error k (%problem %p-shape (list ($quote $let*) ops))))
+            (%abnormal-error k (%problem %p-shape (list ($quote $let*) ops))))))
+      (%abnormal-error k (%problem %p-shape (list ($quote $let*) ops))))))
+
+($define! %apply-letrec-op
+  ($lambda (ops env k)
+    ($if (pair? ops)
+      (%let1 bindings (car ops)
+        (%let1 body (cdr ops)
+          ($if (%finite-list? bindings)
+            ($if (%finite-list? body)
+              ($if (%let-ok? bindings)
+                (%let1 child (%env-new (cons env ()))
+                  (%eval-list (%binding-exprs bindings) child
+                    (%make-plain k
+                      ($lambda (vals)
+                        (%let1 br
+                          (%bind-ptree (%binding-forms bindings) vals child)
+                          ($if (eq? br #t)
+                            (%eval-seq (copy-es-immutable body) child k)
+                            (%abnormal-error k br)))))))
+                (%abnormal-error k (%problem %p-evar (list bindings))))
+              (%abnormal-error k (%problem %p-shape (list ($quote $letrec) ops))))
+            (%abnormal-error k (%problem %p-shape (list ($quote $letrec) ops))))))
+      (%abnormal-error k (%problem %p-shape (list ($quote $letrec) ops))))))
+
+($define! %letrec*-op-go
+  ($lambda (bindings body env k)
+    ($if (null? bindings)
+      (%let1 child (%env-new (cons env ()))
+        (%eval-seq (copy-es-immutable body) child k))
+      (%let1 b (car bindings)
+        (%let1 child (%env-new (cons env ()))
+          (%ev (car (cdr b)) child
+            (%make-plain k
+              ($lambda (val)
+                (%let1 br (%bind-ptree (car b) val child)
+                  ($if (eq? br #t)
+                    (%letrec*-op-go (cdr bindings) body child k)
+                    (%abnormal-error k br)))))))))))
+($define! %apply-letrec*-op
+  ($lambda (ops env k)
+    ($if (pair? ops)
+      (%let1 bindings (car ops)
+        (%let1 body (cdr ops)
+          ($if (%finite-list? bindings)
+            ($if (%finite-list? body)
+              ($if (%let*-check-go bindings)
+                (%letrec*-op-go bindings body env k)
+                (%abnormal-error k (%problem %p-evar (list bindings))))
+              (%abnormal-error k (%problem %p-shape (list ($quote $letrec*) ops))))
+            (%abnormal-error k (%problem %p-shape (list ($quote $letrec*) ops))))))
+      (%abnormal-error k (%problem %p-shape (list ($quote $letrec*) ops))))))
+
+($define! %apply-let-redirect-op
+  ($lambda (ops env k)
+    ($if (pair? ops)
+      ($if (pair? (cdr ops))
+        (%let1 exp (car ops)
+          (%let1 bindings (car (cdr ops))
+            (%let1 body (cdr (cdr ops))
+              ($if (%finite-list? bindings)
+                ($if (%finite-list? body)
+                  ($if (%let-ok? bindings)
+                    (%ev exp env
+                      (%make-plain k
+                        ($lambda (dest)
+                          ($if (%env1? dest)
+                            (%eval-list (%binding-exprs bindings) env
+                              (%make-plain k
+                                ($lambda (vals)
+                                  (%let1 child (%env-new (cons dest ()))
+                                    (%let1 br
+                                      (%bind-ptree (%binding-forms bindings) vals child)
+                                      ($if (eq? br #t)
+                                        (%eval-seq (copy-es-immutable body) child k)
+                                        (%abnormal-error k br)))))))
+                            (%abnormal-error k (%problem %p-type (list dest)))))))
+                    (%abnormal-error k (%problem %p-evar (list bindings))))
+                  (%abnormal-error k
+                    (%problem %p-shape (list ($quote $let-redirect) ops))))
+                (%abnormal-error k
+                  (%problem %p-shape (list ($quote $let-redirect) ops)))))))
+        (%abnormal-error k
+          (%problem %p-shape (list ($quote $let-redirect) ops))))
+      (%abnormal-error k
+        (%problem %p-shape (list ($quote $let-redirect) ops))))))
+
+($define! %cond-clause-ok?
+  ($lambda (c) ($if (pair? c) (%finite-list? c) #f)))
+($define! %cond-clauses-ok?
+  ($lambda (clauses)
+    ($if (%countable-list1? clauses)
+      (%all? %cond-clause-ok? clauses)
+      #f)))
+($define! %cond-op-go
+  ($lambda (clauses env k)
+    ($if (null? clauses) (%k k #inert)
+      (%let1 clause (car clauses)
+        (%ev (car clause) env
+          (%make-plain k
+            ($lambda (v)
+              ($if (eq? v #t)
+                (%eval-seq (cdr clause) env k)
+                ($if (eq? v #f)
+                  (%cond-op-go (cdr clauses) env k)
+                  (%abnormal-error k (%problem %p-type (list v))))))))))))
+
+; The last operand of $and? and $or? is a tail context (6.1.4, 6.1.5), and its
+; type is still checked.  A check that already waits is used again, so a loop
+; through the last operand runs in constant space.
+($define! %k-boolean ($quote boolean))
+($define! %boolean-k
+  ($lambda (k)
+    ($if ($if (eq? (%node-kind k) %k-plain) (eq? (%node-env k) %k-boolean) #f) k
+      (cons %k-plain
+        (cons ($lambda (v)
+                ($if (eq? v #t) (%k k #t)
+                  ($if (eq? v #f) (%k k #f)
+                    (%abnormal-error k (%problem %p-type (list v))))))
+          (cons k (cons (%mark-of k) %boolean-env)))))))
+($define! %boolean-env (list %k-boolean))
+($define! %and-op-go
+  ($lambda (ops env k)
+    ($if (null? ops) (%k k #t)
+      ($if (pair? ops)
+        (%let1 rest (cdr ops)
+          ($if (null? rest)
+            (%ev (car ops) env k)
+            (%ev (car ops) env
+              (%make-plain k
+                ($lambda (v)
+                  ($if (eq? v #t)
+                    ($if (pair? rest)
+                      ($if (null? (cdr rest))
+                        (%ev (car rest) env (%boolean-k k))
+                        (%and-op-go rest env k))
+                      (%abnormal-error k
+                        (%problem %p-shape (list ($quote $and?) ops))))
+                    ($if (eq? v #f) (%k k #f)
+                      (%abnormal-error k (%problem %p-type (list v))))))))))
+        (%abnormal-error k (%problem %p-shape (list ($quote $and?) ops)))))))
+($define! %or-op-go
+  ($lambda (ops env k)
+    ($if (null? ops) (%k k #f)
+      ($if (pair? ops)
+        (%let1 rest (cdr ops)
+          ($if (null? rest)
+            (%ev (car ops) env k)
+            (%ev (car ops) env
+              (%make-plain k
+                ($lambda (v)
+                  ($if (eq? v #f)
+                    ($if (pair? rest)
+                      ($if (null? (cdr rest))
+                        (%ev (car rest) env (%boolean-k k))
+                        (%or-op-go rest env k))
+                      (%abnormal-error k
+                        (%problem %p-shape (list ($quote $or?) ops))))
+                    ($if (eq? v #t) (%k k #t)
+                      (%abnormal-error k (%problem %p-type (list v))))))))))
+        (%abnormal-error k (%problem %p-shape (list ($quote $or?) ops)))))))
+
+($define! %apply-derived-primop
+  ($lambda (name ops env k)
+    ($if (eq? name %k-sequence-op)
+      (%eval-seq ops env k)
+      ($if (eq? name %k-cond-op)
+        ($if (%cond-clauses-ok? ops)
+          (%cond-op-go ops env k)
+          (%abnormal-error k (%problem %p-shape (list ($quote $cond) ops))))
+        ($if (eq? name %k-and-op)
+          (%and-op-go ops env k)
+          ($if (eq? name %k-or-op)
+            (%or-op-go ops env k)
+            ($if (eq? name %k-let-op)
+              (%let-op-go ops env k)
+              ($if (eq? name %k-let*-op)
+                (%apply-let*-op ops env k)
+                ($if (eq? name %k-letrec-op)
+                  (%apply-letrec-op ops env k)
+                  ($if (eq? name %k-letrec*-op)
+                    (%apply-letrec*-op ops env k)
+                    ($if (eq? name %k-let-redirect-op)
+                      (%apply-let-redirect-op ops env k)
+                      (%abnormal-error k
+                        (%problem %p-notcomb (list name))))))))))))))
+
+($define! %apply-primop
+  ($lambda (r ops env k)
+    (%let1 name (car (cdr r))
+      ($if (eq? name %k-lambda-op)
+        ($if (pair? ops)
+          (%let1 body (cdr ops)
+            ($if (%finite-list? body)
+              (%let1 syms (%ptree-symbols (car ops))
+                ($if (eq? syms #f)
+                  (%abnormal-error k
+                    (%problem %p-evar (list (car ops))))
+                  (%k k (%make-ap (%make-op (copy-es-immutable (car ops))
+                                            #ignore (copy-es-immutable body) env)))))
+              (%abnormal-error k
+                (%problem %p-shape (list (car ops) body)))))
+          (%abnormal-error k (%problem ($quote shape) (list name ops))))
+        ($if (eq? name %k-let1)
+          ($if (pair? ops)
+            ($if (pair? (cdr ops))
+              (%ev (car (cdr ops)) env
+                (%make-plain k
+                  ($lambda (v)
+                    (%let1 child (%env-new (cons env ()))
+                      (%let1 br (%bind-ptree (car ops) v child)
+                        ($if (eq? br #t)
+                          (%eval-seq (cdr (cdr ops)) child k)
+                          (%abnormal-error k br)))))))
+              (%abnormal-error k (%problem ($quote shape) (list name ops))))
+            (%abnormal-error k (%problem ($quote shape) (list name ops))))
+          ($if (eq? name %k-if)
+            ($if (pair? ops)
+              ($if (pair? (cdr ops))
+                ($if (pair? (cdr (cdr ops)))
+                  ($if (null? (cdr (cdr (cdr ops))))
+                    (%ev (car ops) env
+                      (%make-plain k
+                        ($lambda (v)
+                          ($if (eq? v #t)
+                            (%ev (car (cdr ops)) env k)
+                            ($if (eq? v #f)
+                              (%ev (car (cdr (cdr ops))) env k)
+                              (%abnormal-error k
+                                (%problem %p-type (list v))))))))
+                    (%abnormal-error k (%problem ($quote shape) (list name ops))))
+                  (%abnormal-error k (%problem ($quote shape) (list name ops))))
+                (%abnormal-error k (%problem ($quote shape) (list name ops))))
+              (%abnormal-error k (%problem ($quote shape) (list name ops))))
+            ($if (eq? name %k-vau)
+              ($if (pair? ops)
+                ($if (pair? (cdr ops))
+                  (%let1 formals (car ops)
+                    (%let1 eformal (car (cdr ops))
+                      (%let1 body (cdr (cdr ops))
+                        ($if (%finite-list? body)
+                          (%let1 syms (%ptree-symbols formals)
+                            ($if (eq? syms #f)
+                              (%abnormal-error k
+                                (%problem %p-evar (list formals)))
+                              ($if (eq? eformal #ignore)
+                                (%k k (%make-op (copy-es-immutable formals) eformal (copy-es-immutable body) env))
+                                ($if (symbol? eformal)
+                                  ($if (%memq-node? eformal syms)
+                                    (%abnormal-error k
+                                      (%problem %p-evar (list formals eformal)))
+                                    (%k k (%make-op (copy-es-immutable formals) eformal (copy-es-immutable body) env)))
+                                  (%abnormal-error k
+                                    (%problem %p-evar (list formals eformal)))))))
+                          (%abnormal-error k
+                            (%problem %p-shape (list formals eformal body)))))))
+                  (%abnormal-error k (%problem ($quote shape) (list name ops))))
+                (%abnormal-error k (%problem ($quote shape) (list name ops))))
+              ($if (eq? name %k-define)
+                ($if (pair? ops)
+                  ($if (pair? (cdr ops))
+                    ($if (null? (cdr (cdr ops)))
+                      ($if (eq? (%ptree-symbols (car ops)) #f)
+                        (%abnormal-error k (%problem %p-evar (list (car ops))))
+                        (%ev (car (cdr ops)) env
+                          (%make-plain k
+                            ($lambda (v)
+                              (%let1 br (%bind-ptree (car ops) v env)
+                                ($if (eq? br #t)
+                                  (%k k #inert)
+                                  (%abnormal-error k br)))))))
+                      (%abnormal-error k (%problem ($quote shape) (list name ops))))
+                    (%abnormal-error k (%problem ($quote shape) (list name ops))))
+                  (%abnormal-error k (%problem ($quote shape) (list name ops))))
+                (%apply-derived-primop name ops env k)))))))))
+
+; ---- target primitives --------------------------------------------------
+
+($define! %pred? ($lambda (p xs) (%all? p xs)))
+
+($define! %all-env? ($lambda (xs) (%all? %env1? xs)))
+
+($define! %comb? ($lambda (x) (%comb1? x)))
+($define! %oper?
+  ($lambda (x)
+    ($if (%comb1? x)
+      (($lambda (k)
+         ($if (eq? k %k-op) #t
+           ($if (eq? k %k-primop) #t
+             ($if (eq? k %k-prim) #t #f))))
+       (%comb-kind x))
+      #f)))
+($define! %app?
+  ($lambda (x)
+    ($if (%comb1? x)
+      (eq? (%comb-kind x) %k-ap)
+      #f)))
+
+($define! %eq-list-go
+  ($lambda (a xs seen)
+    ($if (null? xs) #t
+      ($if (pair? xs)
+        ($if (%memq-node? xs seen) #t
+          ($if (eq? a (car xs))
+            (%eq-list-go a (cdr xs) (cons xs seen))
+            #f))
+        #f))))
+($define! %eq-list
+  ($lambda (a xs) (%eq-list-go a xs ())))
+
+($define! %cmp-chain
+  ($lambda (op xs)
+    ($if (null? xs) #t
+      ($if (null? (cdr xs)) #t
+        ($if (op (car xs) (%cadr xs))
+          (%cmp-chain op (cdr xs))
+          #f)))))
+
+($define! %sum-list
+  ($lambda (xs) (%number-sum-list xs)))
+($define! %mul-list
+  ($lambda (xs) (%number-mul-list xs)))
+($define! %sub-list
+  ($lambda (xs)
+    ($if (null? xs) (%throw-problem ($quote shape) (list ($quote -)))
+      ($if (null? (cdr xs)) (%throw-problem ($quote shape) (list ($quote -)))
+        (- (car xs) (%sum-list (cdr xs)))))))
+
+($define! %copy-es
+  ($lambda (x)
+    ($if (pair? x)
+      (cons (%copy-es (car x)) (%copy-es (cdr x)))
+      x)))
+
+($define! %make-target-enctype
+  ($lambda ()
+    (($lambda (tools)
+       (($lambda (hs hp ho)
+          (cons (%make-ap (%make-happ hs))
+            (cons (%make-ap (%make-happ hp))
+              (cons (%make-ap (%make-happ ho)) ()))))
+        (car tools) (%cadr tools) (%caddr tools)))
+     (make-encapsulation-type))))
+
+($define! %prim-eq
+  ($lambda (args)
+    ($if (null? args)
+      #t
+      ($if (null? (cdr args)) #t (%eq-list (car args) (cdr args))))))
+
+($define! %prim-div
+  ($lambda (args)
+    ($if (null? args)
+      (%throw-problem ($quote shape) (list ($quote /)))
+      ($if (null? (cdr args))
+        (/ 1 (car args))
+        (/ (car args) (%mul-list (cdr args)))))))
+
+($define! %pure ($lambda (fn) (list ($quote pure) fn)))
+($define! %cps ($lambda (fn) (list ($quote cps) fn)))
+
+; A pure number primitive whose result has no primary value signals under the
+; strict-arithmetic keyed dynamic variable.  The primitive itself checks the
+; continuation chain, so no vau wrapper re-enters eval on every call.
+($define! %no-primary-value
+  (%number-sum-list (cons #e+infinity (cons #e-infinity ()))))
+($define! %no-primary?
+  ($lambda (x)
+    ($if (eq? x %no-primary-value) #t
+      ($if (eq? x #undefined) #t #f))))
+($define! %strict-cps
+  ($lambda (fn)
+    ($lambda (args env k)
+      (%let1 tr (%seed-try ($lambda () (fn args env)))
+        ($if (car tr)
+          (%let1 r (%cadr tr)
+            ($if (%no-primary? r)
+              ($if (%strict-on? k)
+                (%abnormal-error k (%problem %p-type (list r)))
+                (%k k r))
+              (%k k r)))
+          (%let1 p (%cadr tr)
+            (%abnormal-error k
+              ($if (%problem? p) p (%problem %p-host (list p))))))))))
+
+; ---- continuation primitives (CPS) --------------------------------------
+
+($define! %prim-call/cc
+  ($lambda (args env k)
+    ($if (pair? args)
+      ($if (null? (cdr args))
+        (%apply-c (car args) (list (%wrap-cont k)) env k)
+        (%abnormal-error k (%problem ($quote shape) (list ($quote call/cc)))))
+      (%abnormal-error k (%problem ($quote shape) (list ($quote call/cc)))))))
+
+($define! %prim-apply-cont
+  ($lambda (args env k)
+    ($if (pair? args)
+      ($if (pair? (cdr args))
+        ($if (null? (%cddr args))
+          (($lambda (c v)
+             ($if (%cont1? c)
+               (%abnormal k (%unwrap-cont c) v)
+               (%abnormal-error k (%problem ($quote type) (list c)))))
+           (car args) (%cadr args))
+          (%abnormal-error k (%problem ($quote shape) (list ($quote apply-continuation)))))
+        (%abnormal-error k (%problem ($quote shape) (list ($quote apply-continuation)))))
+      (%abnormal-error k (%problem ($quote shape) (list ($quote apply-continuation)))))))
+
+($define! %make-extended-cont
+  ($lambda (c app denv k)
+    ($if (%cont1? c)
+      ($if (%comb1? app)
+        ($if (eq? (%comb-kind app) ($quote ap))
+          (($lambda (inner)
+             ($if (%env1? denv)
+               (($lambda (dest)
+                  (%k k (%wrap-cont
+                    (%make-plain dest
+                      ($lambda (v) (%apply-c inner v denv dest))))))
+                (%unwrap-cont c))
+               (%abnormal-error k (%problem ($quote type) (list denv)))))
+           (%nth (%comb-open app) 1))
+          (%abnormal-error k (%problem ($quote type) (list app))))
+        (%abnormal-error k (%problem ($quote type) (list app))))
+      (%abnormal-error k (%problem ($quote type) (list c))))))
+
+($define! %prim-extend-cont
+  ($lambda (args env k)
+    ($if (pair? args)
+      ($if (pair? (cdr args))
+        ($if (pair? (%cddr args))
+          ($if (null? (cdr (%cddr args)))
+            (($lambda (c app)
+               (%make-extended-cont c app (%nth args 2) k))
+             (car args) (%cadr args))
+            (%abnormal-error k (%problem ($quote shape) (list ($quote extend-continuation)))))
+          (($lambda (c app)
+             (%make-extended-cont c app (%env-new ()) k))
+           (car args) (%cadr args)))
+        (%abnormal-error k (%problem ($quote shape) (list ($quote extend-continuation)))))
+      (%abnormal-error k (%problem ($quote shape) (list ($quote extend-continuation)))))))
+
+($define! %make-guard-nodes
+  ($lambda (parent entry exit env)
+    (($lambda (outer)
+       (list outer (%make-mark ($quote guard-inner) outer () () exit env outer)))
+     (%make-mark ($quote guard-outer) parent () entry () env ()))))
+
+($define! %guard-clause-ok?
+  ($lambda (c)
+    ($if (pair? c)
+      ($if (pair? (cdr c))
+        ($if (null? (%cddr c))
+          ($if (%cont1? (car c))
+            ($if (%comb1? (%cadr c))
+              ($if (eq? (%comb-kind (%cadr c)) %k-ap)
+                (%let1 inner (%nth (%comb-open (%cadr c)) 1)
+                  ($if (%comb1? inner)
+                    (eq? (%comb-kind inner) %k-op)
+                    #f))
+                #f)
+              #f)
+            #f)
+          #f)
+        #f)
+      #f)))
+($define! %guard-clauses-ok?
+  ($lambda (cls)
+    ($if (eq? (%list-length cls) #f)
+      #f
+      (%all? %guard-clause-ok? cls))))
+
+($define! %prim-guard-cont
+  ($lambda (args env k)
+    ($if (%argc-is? args 3)
+      (%let1 entry (copy-es-immutable (car args))
+        (%let1 dest (%cadr args)
+          (%let1 exit (copy-es-immutable (%caddr args))
+            ($if (%cont1? dest)
+              ($if (%guard-clauses-ok? entry)
+                ($if (%guard-clauses-ok? exit)
+                  (%let1 nodes (%make-guard-nodes (%unwrap-cont dest) entry exit env)
+                    (%k k (%wrap-cont (%cadr nodes))))
+                  (%abnormal-error k (%problem %p-type (list exit))))
+                (%abnormal-error k (%problem %p-type (list entry))))
+              (%abnormal-error k (%problem %p-type (list dest)))))))
+      (%abnormal-error k (%problem %p-shape (list ($quote guard-continuation) args))))))
+
+($define! %prim-guard-dyn
+  ($lambda (args env k)
+    ($if (%argc-is? args 3)
+      (%let1 entry (copy-es-immutable (car args))
+        (%let1 combiner (%cadr args)
+          (%let1 exit (copy-es-immutable (%caddr args))
+            ($if (%comb1? combiner)
+              ($if (%guard-clauses-ok? entry)
+                ($if (%guard-clauses-ok? exit)
+                  (%let1 nodes (%make-guard-nodes k entry exit env)
+                    (%apply-c combiner () env (%cadr nodes)))
+                  (%abnormal-error k (%problem %p-type (list exit))))
+                (%abnormal-error k (%problem %p-type (list entry))))
+              (%abnormal-error k (%problem %p-type (list combiner)))))))
+      (%abnormal-error k (%problem %p-shape (list ($quote guard-dynamic-extent) args))))))
+
+($define! %prim-cps-eval
+  ($lambda (args env k)
+    ($if (pair? args)
+      ($if (pair? (cdr args))
+        ($if (null? (%cddr args))
+          (($lambda (term denv)
+             ($if (%env1? denv)
+               (%ev term denv k)
+               (%abnormal-error k (%problem ($quote type) (list denv)))))
+           (car args) (%cadr args))
+          (%abnormal-error k (%problem ($quote shape) (list ($quote eval)))))
+        (%abnormal-error k (%problem ($quote shape) (list ($quote eval)))))
+      (%abnormal-error k (%problem ($quote shape) (list ($quote eval)))))))
+
+; Seed boundary: run a thunk and return (ok . value-or-problem).
+; CPS so the same source works at tower depth 2, where the thunk is a target combiner.
+($define! %seed-try-prim
+  ($lambda (args env k)
+    ($if (pair? args)
+      ($if (null? (cdr args))
+        (%k k (%seed-try
+                ($lambda ()
+                  (%apply-c (car args) () env
+                    (%make-root ($lambda (v) v))))))
+        (%abnormal-error k (%problem ($quote shape) (list ($quote %seed-try)))))
+      (%abnormal-error k (%problem ($quote shape) (list ($quote %seed-try)))))))
+
+($define! %prim-list
+  (list
+    (cons ($quote cons)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 2)
+          (cons (car args) (%cadr args))
+          (%throw-problem %p-shape (list ($quote cons)))))))
+    (cons ($quote car)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 1)
+          (($lambda (x) ($if (pair? x) (car x) (%raise-type x))) (car args))
+          (%throw-problem %p-shape (list ($quote car)))))))
+    (cons ($quote cdr)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 1)
+          (($lambda (x) ($if (pair? x) (cdr x) (%raise-type x))) (car args))
+          (%throw-problem %p-shape (list ($quote cdr)))))))
+    (cons ($quote set-car!)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 2)
+          (($lambda (x v)
+             ($if (pair? x) (set-car! x v) (%raise-type x)))
+           (car args) (%cadr args))
+          (%throw-problem %p-shape (list ($quote set-car!)))))))
+    (cons ($quote set-cdr!)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 2)
+          (($lambda (x v)
+             ($if (pair? x) (set-cdr! x v) (%raise-type x)))
+           (car args) (%cadr args))
+          (%throw-problem %p-shape (list ($quote set-cdr!)))))))
+    (cons ($quote eq?) (%pure ($lambda (args env) (%prim-eq args))))
+    (cons ($quote pair?) (%pure ($lambda (args env) (%all? pair? args))))
+    (cons ($quote null?) (%pure ($lambda (args env) (%all? null? args))))
+    (cons ($quote symbol?) (%pure ($lambda (args env) (%all? symbol? args))))
+    (cons ($quote boolean?) (%pure ($lambda (args env) (%all? boolean? args))))
+    (cons ($quote inert?) (%pure ($lambda (args env) (%all? inert? args))))
+    (cons ($quote ignore?) (%pure ($lambda (args env) (%all? ignore? args))))
+    (cons ($quote environment?) (%pure ($lambda (args env) (%all? %env1? args))))
+    (cons ($quote number?) (%pure ($lambda (args env) (%all? number? args))))
+    (cons ($quote exact?) (%pure ($lambda (args env) (%all? exact? args))))
+    (cons ($quote inexact?) (%pure ($lambda (args env) (%all? inexact? args))))
+    (cons ($quote string?) (%pure ($lambda (args env) (%all? string? args))))
+    (cons ($quote operative?) (%pure ($lambda (args env) (%all? %oper? args))))
+    (cons ($quote applicative?) (%pure ($lambda (args env) (%all? %app? args))))
+    (cons ($quote continuation?) (%pure ($lambda (args env) (%all? %cont1? args))))
+    (cons ($quote encapsulation?) (%pure ($lambda (args env) (%all? %encapsulation? args))))
+    (cons ($quote copy-es-immutable)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 1)
+          (copy-es-immutable (car args))
+          (%throw-problem %p-shape (list ($quote copy-es-immutable)))))))
+    (cons ($quote make-environment)
+      (%pure ($lambda (args env)
+        ($if (%all-env? args) (%env-new args) (%raise-type args)))))
+    (cons ($quote eval) (%cps %prim-cps-eval))
+    (cons ($quote wrap)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 1)
+          ($if (%comb1? (car args)) (%make-ap (car args)) (%raise-type (car args)))
+          (%throw-problem %p-shape (list ($quote wrap)))))))
+    (cons ($quote unwrap)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 1)
+          ($if (%comb1? (car args))
+            ($if (eq? (%comb-kind (car args)) ($quote ap))
+              (%nth (%comb-open (car args)) 1)
+              (%raise-type (car args)))
+            (%raise-type (car args)))
+          (%throw-problem %p-shape (list ($quote unwrap)))))))
+    (cons ($quote make-encapsulation-type)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 0)
+          (%make-target-enctype)
+          (%throw-problem %p-shape (list ($quote make-encapsulation-type)))))))
+    (cons ($quote make-keyed-static-variable)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 0)
+          (%make-ksv)
+          (%throw-problem %p-shape (list ($quote make-keyed-static-variable)))))))
+    (cons ($quote make-keyed-dynamic-variable)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 0)
+          (%make-kdv)
+          (%throw-problem %p-shape (list ($quote make-keyed-dynamic-variable)))))))
+    (cons ($quote string->symbol)
+      (%pure ($lambda (args env)
+        (($lambda (s) ($if (string? s) (string->symbol s) (%raise-type s))) (car args)))))
+    (cons ($quote symbol->string)
+      (%pure ($lambda (args env) (symbol->string (car args)))))
+    (cons ($quote string-append)
+      (%pure ($lambda (args env) (%seed-string-append args))))
+    (cons ($quote string-length)
+      (%pure ($lambda (args env) (string-length (car args)))))
+    (cons ($quote substring)
+      (%pure ($lambda (args env) (substring (car args) (%cadr args) (%caddr args)))))
+    (cons ($quote string=?)
+      (%pure ($lambda (args env) (%cmp-chain string=? args))))
+    (cons ($quote string<?)
+      (%pure ($lambda (args env) (string<? (car args) (%cadr args)))))
+    (cons ($quote string<=?)
+      (%pure ($lambda (args env) (string<=? (car args) (%cadr args)))))
+    (cons ($quote string>?)
+      (%pure ($lambda (args env) (string>? (car args) (%cadr args)))))
+    (cons ($quote string>=?)
+      (%pure ($lambda (args env) (string>=? (car args) (%cadr args)))))
+    (cons ($quote string-ci=?)
+      (%pure ($lambda (args env) (string-ci=? (car args) (%cadr args)))))
+    (cons ($quote string-ci<?)
+      (%pure ($lambda (args env) (string-ci<? (car args) (%cadr args)))))
+    (cons ($quote string-ci<=?)
+      (%pure ($lambda (args env) (string-ci<=? (car args) (%cadr args)))))
+    (cons ($quote string-ci>?)
+      (%pure ($lambda (args env) (string-ci>? (car args) (%cadr args)))))
+    (cons ($quote string-ci>=?)
+      (%pure ($lambda (args env) (string-ci>=? (car args) (%cadr args)))))
+    (cons ($quote make-string)
+      (%pure ($lambda (args env)
+        ($if (null? (cdr args))
+          (make-string (car args))
+          (make-string (car args) (%cadr args))))))
+    (cons ($quote string-upcase)
+      (%pure ($lambda (args env) (string-upcase (car args)))))
+    (cons ($quote string-downcase)
+      (%pure ($lambda (args env) (string-downcase (car args)))))
+    (cons ($quote string-foldcase)
+      (%pure ($lambda (args env) (string-foldcase (car args)))))
+    (cons ($quote string-titlecase)
+      (%pure ($lambda (args env) (string-titlecase (car args)))))
+    (cons ($quote string-ref)
+      (%pure ($lambda (args env) (string-ref (car args) (%cadr args)))))
+    (cons ($quote string-set!)
+      (%pure ($lambda (args env)
+        (string-set! (car args) (%cadr args) (%caddr args)))))
+    (cons ($quote string-fill!)
+      (%pure ($lambda (args env) (string-fill! (car args) (%cadr args)))))
+    (cons ($quote string-copy)
+      (%pure ($lambda (args env) (string-copy (car args)))))
+    (cons ($quote string->immutable-string)
+      (%pure ($lambda (args env) (string->immutable-string (car args)))))
+    (cons ($quote string->list)
+      (%pure ($lambda (args env) (string->list (car args)))))
+    (cons ($quote list->string)
+      (%pure ($lambda (args env) (list->string (car args)))))
+    (cons ($quote char?)
+      (%pure ($lambda (args env) (%all? char? args))))
+    (cons ($quote char->integer)
+      (%pure ($lambda (args env) (char->integer (car args)))))
+    (cons ($quote integer->char)
+      (%pure ($lambda (args env) (integer->char (car args)))))
+    (cons ($quote char=?)
+      (%pure ($lambda (args env) (char=? (car args) (%cadr args)))))
+    (cons ($quote char<?)
+      (%pure ($lambda (args env) (char<? (car args) (%cadr args)))))
+    (cons ($quote char<=?)
+      (%pure ($lambda (args env) (char<=? (car args) (%cadr args)))))
+    (cons ($quote char>?)
+      (%pure ($lambda (args env) (char>? (car args) (%cadr args)))))
+    (cons ($quote char>=?)
+      (%pure ($lambda (args env) (char>=? (car args) (%cadr args)))))
+    (cons ($quote char-ci=?)
+      (%pure ($lambda (args env) (char-ci=? (car args) (%cadr args)))))
+    (cons ($quote char-ci<?)
+      (%pure ($lambda (args env) (char-ci<? (car args) (%cadr args)))))
+    (cons ($quote char-ci<=?)
+      (%pure ($lambda (args env) (char-ci<=? (car args) (%cadr args)))))
+    (cons ($quote char-ci>?)
+      (%pure ($lambda (args env) (char-ci>? (car args) (%cadr args)))))
+    (cons ($quote char-ci>=?)
+      (%pure ($lambda (args env) (char-ci>=? (car args) (%cadr args)))))
+    (cons ($quote %seed-string-append)
+      (%pure ($lambda (args env) (%seed-string-append (car args)))))
+    (cons ($quote %seed-cell-read-char)
+      (%pure ($lambda (args env) (%seed-cell-read-char (car args)))))
+    (cons ($quote %seed-cell-peek-char)
+      (%pure ($lambda (args env) (%seed-cell-peek-char (car args)))))
+    (cons ($quote %seed-mutable-string?)
+      (%pure ($lambda (args env) (%seed-mutable-string? (car args)))))
+    (cons ($quote %seed-immutable-string?)
+      (%pure ($lambda (args env) (%seed-immutable-string? (car args)))))
+    (cons ($quote %write-to-string)
+      (%pure ($lambda (args env) (%seed-object->string (car args)))))
+    (cons ($quote %read-from-string)
+      (%pure ($lambda (args env) (%seed-string->object (car args)))))
+    (cons ($quote %seed-read-one)
+      (%pure ($lambda (args env) (%seed-read-one (car args)))))
+    (cons ($quote %ptree-symbols)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 1)
+          (%let1 ss (%ptree-symbols (car args))
+            ($if (eq? ss #f)
+              (%throw-problem %p-evar (list (car args)))
+              ss))
+          (%throw-problem %p-shape (list ($quote %ptree-symbols)))))))
+    ; List walks that the core library makes all the time, one level down.
+    (cons ($quote %finite-list1?)
+      (%pure ($lambda (args env) (%finite-list? (car args)))))
+    (cons ($quote %countable-list1?)
+      (%pure ($lambda (args env) (%countable-list1? (car args)))))
+    (cons ($quote %copy-onto)
+      (%pure ($lambda (args env)
+        (%reverse-onto (%reverse-onto (car args) ()) (%cadr args)))))
+    (cons ($quote %env-bind-pattern!)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 3)
+          (%let1 pat (%cadr args)
+            ($if (eq? (%ptree-symbols pat) #f)
+              (%throw-problem %p-evar (list pat))
+              (($lambda (r)
+                 ($if (eq? r #t) #inert (%seed-throw r)))
+               (%bind-ptree pat (%caddr args) (car args)))))
+          (%throw-problem %p-shape (list ($quote %env-bind-pattern!)))))))
+    (cons ($quote +) (%cps (%strict-cps ($lambda (args env) (%sum-list args)))))
+    (cons ($quote *) (%cps (%strict-cps ($lambda (args env) (%mul-list args)))))
+    (cons ($quote -) (%cps (%strict-cps ($lambda (args env) (%sub-list args)))))
+    (cons ($quote /) (%cps (%strict-cps ($lambda (args env) (%prim-div args)))))
+    (cons ($quote =) (%pure ($lambda (args env) (%number-cmp-chain "=" args))))
+    (cons ($quote <) (%pure ($lambda (args env) (%number-cmp-chain "<" args))))
+    (cons ($quote <=) (%pure ($lambda (args env) (%number-cmp-chain "<=" args))))
+    (cons ($quote >) (%pure ($lambda (args env) (%number-cmp-chain ">" args))))
+    (cons ($quote >=) (%pure ($lambda (args env) (%number-cmp-chain ">=" args))))
+    (cons ($quote floor) (%pure ($lambda (args env) (%num-floor (car args)))))
+    (cons ($quote ceiling) (%pure ($lambda (args env) (%num-ceiling (car args)))))
+    (cons ($quote truncate) (%pure ($lambda (args env) (%num-truncate (car args)))))
+    (cons ($quote round) (%pure ($lambda (args env) (%num-round (car args)))))
+    (cons ($quote rationalize) (%pure ($lambda (args env) (%num-rationalize (car args) (%cadr args)))))
+    (cons ($quote simplest-rational) (%pure ($lambda (args env) (%num-simplest-rational (car args) (%cadr args)))))
+    (cons ($quote real->inexact) (%pure ($lambda (args env) (%num-real->inexact (car args)))))
+    (cons ($quote real->exact) (%pure ($lambda (args env) (%num-real->exact (car args)))))
+    (cons ($quote make-inexact) (%pure ($lambda (args env) (%num-make-inexact (car args) (%cadr args) (%caddr args)))))
+    (cons ($quote get-real-internal-bounds) (%pure ($lambda (args env) (%num-get-real-internal-bounds (car args)))))
+    (cons ($quote get-real-exact-bounds) (%pure ($lambda (args env) (%num-get-real-exact-bounds (car args)))))
+    (cons ($quote get-real-internal-primary) (%pure ($lambda (args env) (%num-get-real-internal-primary (car args)))))
+    (cons ($quote get-real-exact-primary) (%pure ($lambda (args env) (%num-get-real-exact-primary (car args)))))
+    (cons ($quote exp) (%pure ($lambda (args env) (%num-exp (car args)))))
+    (cons ($quote log) (%pure ($lambda (args env) (%num-log (car args)))))
+    (cons ($quote sin) (%pure ($lambda (args env) (%num-sin (car args)))))
+    (cons ($quote cos) (%pure ($lambda (args env) (%num-cos (car args)))))
+    (cons ($quote tan) (%pure ($lambda (args env) (%num-tan (car args)))))
+    (cons ($quote asin) (%pure ($lambda (args env) (%num-asin (car args)))))
+    (cons ($quote acos) (%pure ($lambda (args env) (%num-acos (car args)))))
+    (cons ($quote atan)
+      (%pure ($lambda (args env)
+        ($if (null? (cdr args))
+          (%num-atan (car args))
+          (%num-atan (car args) (%cadr args))))))
+    (cons ($quote sqrt) (%pure ($lambda (args env) (%num-sqrt (car args)))))
+    (cons ($quote expt) (%pure ($lambda (args env) (%num-expt (car args) (%cadr args)))))
+    (cons ($quote number->string)
+      (%pure ($lambda (args env)
+        ($if (null? (cdr args))
+          (%num-number->string (car args))
+          (%num-number->string (car args) (%cadr args))))))
+    (cons ($quote string->number)
+      (%pure ($lambda (args env)
+        ($if (null? (cdr args))
+          (%num-string->number (car args))
+          (%num-string->number (car args) (%cadr args))))))
+    (cons ($quote quotient)
+      (%pure ($lambda (args env) (quotient (car args) (%cadr args)))))
+    (cons ($quote numerator)
+      (%pure ($lambda (args env) (numerator (car args)))))
+    (cons ($quote denominator)
+      (%pure ($lambda (args env) (denominator (car args)))))
+    (cons ($quote remainder)
+      (%pure ($lambda (args env) (remainder (car args) (%cadr args)))))
+    (cons ($quote call/cc) (%cps %prim-call/cc))
+    (cons ($quote apply-continuation) (%cps %prim-apply-cont))
+    (cons ($quote extend-continuation) (%cps %prim-extend-cont))
+    (cons ($quote guard-continuation) (%cps %prim-guard-cont))
+    (cons ($quote guard-dynamic-extent) (%cps %prim-guard-dyn))
+    (cons ($quote %seed-try) (%cps %seed-try-prim))
+    (cons ($quote %seed-throw)
+      (%pure ($lambda (args env) (%seed-throw (car args)))))
+    (cons ($quote %seed-object->string)
+      (%pure ($lambda (args env) (%seed-object->string (car args)))))
+    (cons ($quote %seed-string->object)
+      (%pure ($lambda (args env) (%seed-string->object (car args)))))
+    (cons ($quote %seed-steps)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 0) (%seed-steps)
+          (%throw-problem %p-shape (list ($quote %seed-steps)))))))
+    (cons ($quote %seed-head)
+      (%pure ($lambda (args env) (%seed-head (car args)))))
+    (cons ($quote %seed-line)
+      (%pure ($lambda (args env) ($if (null? args) (%seed-line) (%seed-line (car args))))))
+    (cons ($quote %seed-file-read)
+      (%pure ($lambda (args env) (%seed-file-read (car args)))))
+    (cons ($quote %seed-file-write)
+      (%pure ($lambda (args env) (%seed-file-write (car args) (%cadr args)))))
+    (cons ($quote %seed-file-delete)
+      (%pure ($lambda (args env) (%seed-file-delete (car args)))))
+    (cons ($quote %seed-env-register!)
+      (%pure ($lambda (args env) (%seed-env-register! (car args)))))
+    (cons ($quote %seed-env-find)
+      (%pure ($lambda (args env)
+        (%seed-env-find (car args) (%cadr args)))))
+    (cons ($quote %seed-env-bind!)
+      (%pure ($lambda (args env)
+        (%seed-env-bind! (car args) (%cadr args) (%caddr args)))))
+    (cons ($quote %env-version)
+      (%pure ($lambda (args env)
+        ($if (%argc-is? args 1)
+          ($if (%env1? (car args))
+            (%env-version-snapshot (car args))
+            (%raise-type (car args)))
+          (%throw-problem %p-shape (list ($quote %env-version)))))))
+    (cons ($quote %llm-host)
+      (%pure ($lambda (args env) (%llm-host args))))
+    (cons ($quote %act-host)
+      (%pure ($lambda (args env) (%act-host args))))
+    (cons ($quote %garden-host)
+      (%pure ($lambda (args env) (%garden-host args))))
+    (cons ($quote %number-sum-list)
+      (%pure ($lambda (args env) (%number-sum-list (car args)))))
+    (cons ($quote %number-mul-list)
+      (%pure ($lambda (args env) (%number-mul-list (car args)))))
+    (cons ($quote %number-cmp-chain)
+      (%pure ($lambda (args env) (%number-cmp-chain (car args) (%cadr args)))))
+    (cons ($quote %num-floor)
+      (%pure ($lambda (args env) (%num-floor (car args)))))
+    (cons ($quote %num-ceiling)
+      (%pure ($lambda (args env) (%num-ceiling (car args)))))
+    (cons ($quote %num-truncate)
+      (%pure ($lambda (args env) (%num-truncate (car args)))))
+    (cons ($quote %num-round)
+      (%pure ($lambda (args env) (%num-round (car args)))))
+    (cons ($quote %num-rationalize)
+      (%pure ($lambda (args env) (%num-rationalize (car args) (%cadr args)))))
+    (cons ($quote %num-simplest-rational)
+      (%pure ($lambda (args env) (%num-simplest-rational (car args) (%cadr args)))))
+    (cons ($quote %num-real->inexact)
+      (%pure ($lambda (args env) (%num-real->inexact (car args)))))
+    (cons ($quote %num-real->exact)
+      (%pure ($lambda (args env) (%num-real->exact (car args)))))
+    (cons ($quote %num-make-inexact)
+      (%pure ($lambda (args env) (%num-make-inexact (car args) (%cadr args) (%caddr args)))))
+    (cons ($quote %num-get-real-internal-bounds)
+      (%pure ($lambda (args env) (%num-get-real-internal-bounds (car args)))))
+    (cons ($quote %num-get-real-exact-bounds)
+      (%pure ($lambda (args env) (%num-get-real-exact-bounds (car args)))))
+    (cons ($quote %num-get-real-internal-primary)
+      (%pure ($lambda (args env) (%num-get-real-internal-primary (car args)))))
+    (cons ($quote %num-get-real-exact-primary)
+      (%pure ($lambda (args env) (%num-get-real-exact-primary (car args)))))
+    (cons ($quote %num-exp)
+      (%pure ($lambda (args env) (%num-exp (car args)))))
+    (cons ($quote %num-log)
+      (%pure ($lambda (args env) (%num-log (car args)))))
+    (cons ($quote %num-sin)
+      (%pure ($lambda (args env) (%num-sin (car args)))))
+    (cons ($quote %num-cos)
+      (%pure ($lambda (args env) (%num-cos (car args)))))
+    (cons ($quote %num-tan)
+      (%pure ($lambda (args env) (%num-tan (car args)))))
+    (cons ($quote %num-asin)
+      (%pure ($lambda (args env) (%num-asin (car args)))))
+    (cons ($quote %num-acos)
+      (%pure ($lambda (args env) (%num-acos (car args)))))
+    (cons ($quote %num-atan)
+      (%pure ($lambda (args env)
+        ($if (null? (cdr args))
+          (%num-atan (car args))
+          (%num-atan (car args) (%cadr args))))))
+    (cons ($quote %num-sqrt)
+      (%pure ($lambda (args env) (%num-sqrt (car args)))))
+    (cons ($quote %num-expt)
+      (%pure ($lambda (args env) (%num-expt (car args) (%cadr args)))))
+    (cons ($quote %num-number->string)
+      (%pure ($lambda (args env)
+        ($if (null? (cdr args))
+          (%num-number->string (car args))
+          (%num-number->string (car args) (%cadr args))))))
+    (cons ($quote %num-string->number)
+      (%pure ($lambda (args env)
+        ($if (null? (cdr args))
+          (%num-string->number (car args))
+          (%num-string->number (car args) (%cadr args))))))))
+
+; Primitive lookup table as a hidden environment (name -> (name . entry)).
+($define! %prim-env (%env-new ()))
+($define! %prim-table-init
+  ($lambda (xs)
+    ($if (null? xs) #inert
+      (($lambda (ignored) (%prim-table-init (cdr xs)))
+       (%env-bind! %prim-env (car (car xs)) (car xs))))))
+(%prim-table-init %prim-list)
+($define! %prim-lookup
+  ($lambda (name)
+    (%let1 cell (%env-find %prim-env name)
+      ($if (null? cell) #f (cdr cell)))))
+
+($define! %apply-prim
+  ($lambda (r args env k)
+    (%let1 entry (%prim-lookup (car (cdr r)))
+      ($if (eq? entry #f)
+        (%abnormal-error k (%problem %p-notcomb (list (car (cdr r)))))
+        (%let1 kind (car (cdr entry))
+          (%let1 fn (car (cdr (cdr entry)))
+            ($if (eq? kind %k-pure)
+              (%let1 tr (%seed-try ($lambda () (fn args env)))
+                ($if (car tr)
+                  (%k k (%cadr tr))
+                  (%let1 p (%cadr tr)
+                    (%abnormal-error k
+                      ($if (%problem? p) p (%problem %p-host (list p)))))))
+              (fn args env k))))))))
+
+; ---- target ground ------------------------------------------------------
+
+($define! %ground (%env-new ()))
+; Private load environment: seed and internal names live here. core load
+; binds its public names here and the host copies them to %ground after each file.
+($define! %load-env (%env-new (list %ground)))
+; Public standard environment, visible privately to the core loader.
+(%env-bind! %load-env ($quote %std-env) %ground)
+; The numeric primitives and with-strict-arithmetic share this one key.
+(%env-bind! %load-env ($quote %strict-arith) %strict-arith)
+
+($define! %bind-primop-in
+  ($lambda (env name)
+    (%env-bind! env name (%make-primop name))))
+($define! %bind-prim-in
+  ($lambda (env name)
+    (%env-bind! env name (%make-ap (%make-prim name)))))
+($define! %bind-primop
+  ($lambda (name) (%bind-primop-in %ground name)))
+($define! %bind-prim
+  ($lambda (name) (%bind-prim-in %ground name)))
+($define! %bind-private-primop
+  ($lambda (name) (%bind-primop-in %load-env name)))
+($define! %bind-private-prim
+  ($lambda (name) (%bind-prim-in %load-env name)))
+
+(%bind-primop ($quote $if))
+(%bind-primop ($quote $vau))
+(%bind-primop ($quote $define!))
+(%bind-private-primop %k-lambda-op)
+(%bind-private-primop %k-let1)
+(%bind-private-primop %k-sequence-op)
+(%bind-private-primop %k-cond-op)
+(%bind-private-primop %k-and-op)
+(%bind-private-primop %k-or-op)
+(%bind-private-primop %k-let-op)
+(%bind-private-primop %k-let*-op)
+(%bind-private-primop %k-letrec-op)
+(%bind-private-primop %k-letrec*-op)
+(%bind-private-primop %k-let-redirect-op)
+
+($define! %bind-eager
+  ($lambda (names)
+    ($if (null? names) #inert
+      (($lambda (ignored) (%bind-eager (cdr names)))
+       (%bind-prim (car names))))))
+
+(%bind-eager (list
+  ($quote cons) ($quote car) ($quote cdr)
+  ($quote set-car!) ($quote set-cdr!)
+  ($quote eq?) ($quote pair?) ($quote null?) ($quote symbol?)
+  ($quote boolean?) ($quote inert?) ($quote ignore?) ($quote environment?)
+  ($quote number?) ($quote exact?) ($quote inexact?)
+  ($quote string?) ($quote operative?) ($quote applicative?)
+  ($quote continuation?) ($quote encapsulation?)
+  ($quote copy-es-immutable) ($quote make-environment) ($quote eval)
+  ($quote wrap) ($quote unwrap) ($quote make-encapsulation-type)
+  ($quote make-keyed-static-variable) ($quote make-keyed-dynamic-variable)
+  ($quote string->symbol) ($quote symbol->string)
+  ($quote string-append) ($quote string-length) ($quote substring) ($quote string=?)
+  ($quote string<?) ($quote string<=?) ($quote string>?) ($quote string>=?)
+  ($quote string-ci=?) ($quote string-ci<?) ($quote string-ci<=?)
+  ($quote string-ci>?) ($quote string-ci>=?)
+  ($quote make-string) ($quote string-upcase) ($quote string-downcase)
+  ($quote string-foldcase) ($quote string-titlecase)
+  ($quote string-ref) ($quote string-set!) ($quote string-fill!)
+  ($quote string-copy) ($quote string->immutable-string)
+  ($quote string->list) ($quote list->string)
+  ($quote char?) ($quote char->integer) ($quote integer->char)
+  ($quote char=?) ($quote char<?) ($quote char<=?) ($quote char>?) ($quote char>=?)
+  ($quote char-ci=?) ($quote char-ci<?) ($quote char-ci<=?)
+  ($quote char-ci>?) ($quote char-ci>=?)
+  ($quote +) ($quote -) ($quote *) ($quote /)
+  ($quote =) ($quote <) ($quote <=) ($quote >) ($quote >=)
+  ($quote floor) ($quote ceiling) ($quote truncate) ($quote round)
+  ($quote rationalize) ($quote simplest-rational)
+  ($quote real->inexact) ($quote real->exact) ($quote make-inexact)
+  ($quote get-real-internal-bounds) ($quote get-real-exact-bounds)
+  ($quote get-real-internal-primary) ($quote get-real-exact-primary)
+  ($quote exp) ($quote log) ($quote sin) ($quote cos) ($quote tan)
+  ($quote asin) ($quote acos) ($quote atan) ($quote sqrt) ($quote expt)
+  ($quote number->string) ($quote string->number)
+  ($quote quotient) ($quote numerator) ($quote denominator) ($quote remainder)
+  ($quote call/cc) ($quote apply-continuation)
+  ($quote extend-continuation) ($quote guard-continuation)
+  ($quote guard-dynamic-extent)
+  ($quote %llm-host) ($quote %garden-host) ($quote %act-host)))
+
+; Private load environment only: seed and internal primitives.
+($define! %bind-private-eager
+  ($lambda (names)
+    ($if (null? names) #inert
+      (($lambda (ignored) (%bind-private-eager (cdr names)))
+       (%bind-private-prim (car names))))))
+
+(%bind-private-eager (list
+  ($quote %write-to-string) ($quote %read-from-string) ($quote %seed-read-one)
+  ($quote %seed-steps) ($quote %seed-head) ($quote %seed-line)
+  ($quote %seed-string-append) ($quote %seed-cell-read-char) ($quote %seed-cell-peek-char)
+  ($quote %seed-mutable-string?) ($quote %seed-immutable-string?)
+  ($quote %env-bind-pattern!)
+  ($quote %ptree-symbols)
+  ($quote %finite-list1?) ($quote %countable-list1?) ($quote %copy-onto)
+  ($quote %number-sum-list) ($quote %number-mul-list) ($quote %number-cmp-chain)
+  ($quote %num-floor) ($quote %num-ceiling) ($quote %num-truncate) ($quote %num-round)
+  ($quote %num-rationalize) ($quote %num-simplest-rational)
+  ($quote %num-real->inexact) ($quote %num-real->exact) ($quote %num-make-inexact)
+  ($quote %num-get-real-internal-bounds) ($quote %num-get-real-exact-bounds)
+  ($quote %num-get-real-internal-primary) ($quote %num-get-real-exact-primary)
+  ($quote %num-exp) ($quote %num-log) ($quote %num-sin) ($quote %num-cos)
+  ($quote %num-tan) ($quote %num-asin) ($quote %num-acos) ($quote %num-atan)
+  ($quote %num-sqrt) ($quote %num-expt)
+  ($quote %num-number->string) ($quote %num-string->number)
+  ($quote %seed-try) ($quote %seed-throw)
+  ($quote %seed-object->string) ($quote %seed-string->object)
+  ($quote %seed-file-read) ($quote %seed-file-write) ($quote %seed-file-delete)
+  ($quote %seed-env-register!) ($quote %seed-env-find) ($quote %seed-env-bind!)
+  ($quote %env-version)))
+
+(%env-bind! %ground ($quote root-continuation) root-continuation)
+(%env-bind! %ground ($quote error-continuation) error-continuation)
+(%env-bind! %ground ($quote system-error-continuation) system-error-continuation)
+
+%ground

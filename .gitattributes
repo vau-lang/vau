@@ -1,0 +1,3 @@
+# Two edits to two definitions are not a conflict; see src/modules/changes.vau.  make
+# tells git what merge=vau is, and until then git merges these as text.
+*.vau merge=vau

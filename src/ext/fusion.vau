@@ -1,0 +1,613 @@
+; fusion.vau -- guarded stream fusion for list pipelines.
+; One extension layer: binds names in an environment, adds no evaluator case,
+; adds no primitive.  Nested map/filter forms and a terminal fold expose their
+; stages; admission is a guard over (stages base env), and guard membership is
+; set-theoretic subtype matching against the configured operator table, not a
+; separate type system.  Admitted pipelines become one stream traversal (no
+; intermediate lists).  Outside the guard the reference combiners run.
+;
+; Config: (fusion-add-op! name value arity in-guards out-guard)
+;   arity is a number or 'many; in-guards is a list of guard values (one entry
+;   for 'many); out-guard is a guard value.  Operators are admitted when every
+;   argument guard is within the expected guard (guard-within? answers #t).
+
+($provide!
+ (fusion-steps fusion-reset compose-stages fused-loop guarded-fold
+  $map $filter $fold
+  fusion-config fusion-add-op! fusion-reset-ops!
+  fusion-guard fusion-admits? fusion-peval
+  stream unstream stream-map stream-filter stream-fold)
+
+($define! %ref-map map)
+($define! %ref-filter filter)
+($define! %ref-lambda $lambda)
+($define! %ref-list list)
+($define! %ref-cons cons)
+
+; ---- a library counter held in a pair, no host cell
+($define! %fusion-box (list 0))
+($define! fusion-steps ($lambda () (car %fusion-box)))
+($define! fusion-reset
+  ($lambda () ($sequence (set-car! %fusion-box 0) (car %fusion-box))))
+($define! %fusion-add!
+  ($lambda (n)
+    ($sequence (set-car! %fusion-box (+ (car %fusion-box) n))
+               (car %fusion-box))))
+
+; ---- small list helpers
+; proper list: Floyd tortoise and hare, O(n) time and O(1) space
+($define! %floyd
+  ($lambda (slow fast)
+    ($cond
+      ((null? fast) #t)
+      ((not? (pair? fast)) #f)
+      ((null? (cdr fast)) #t)
+      ((not? (pair? (cdr fast))) #f)
+      ((eq? slow (cdr fast)) #f)
+      (#t (%floyd (cdr slow) (cdr (cdr fast)))))))
+($define! %proper-list? ($lambda (x) (%floyd x x)))
+($define! %rev-onto
+  ($lambda (xs acc)
+    ($if (null? xs) acc (%rev-onto (cdr xs) (cons (car xs) acc)))))
+($define! %rev ($lambda (xs) (%rev-onto xs ())))
+
+; ---- safe binding query: $binds? is an operative, so build its form
+($define! %bound?
+  ($lambda (sym env)
+    (eval (list $binds? (list $quote env) sym) env)))
+($define! %binding-is?
+  ($lambda (sym val env)
+    ($and? (%bound? sym env) (eq? (eval sym env) val))))
+
+; ---- guards as the configured operator table -------------------------------
+($define! %number-guard (guard-of ($quote number)))
+($define! %boolean-guard (guard-of ($quote boolean)))
+($define! %string-guard (guard-of ($quote string)))
+($define! %pair-guard (guard-of ($quote pair)))
+($define! %char-guard (guard-of ($quote char)))
+
+($define! %default-domain-ops
+  (list
+    (list ($quote +) + ($quote many) (list %number-guard) %number-guard)
+    (list ($quote -) - ($quote many) (list %number-guard) %number-guard)
+    (list ($quote *) * ($quote many) (list %number-guard) %number-guard)
+    (list ($quote <) < 2 (list %number-guard %number-guard) %boolean-guard)
+    (list ($quote >) > 2 (list %number-guard %number-guard) %boolean-guard)
+    (list ($quote <=) <= 2 (list %number-guard %number-guard) %boolean-guard)
+    (list ($quote >=) >= 2 (list %number-guard %number-guard) %boolean-guard)
+    (list ($quote =) = 2 (list %number-guard %number-guard) %boolean-guard)
+    (list ($quote not?) not? 1 (list guard-all) %boolean-guard)
+    (list ($quote null?) null? 1 (list guard-all) %boolean-guard)
+    (list ($quote pair?) pair? 1 (list guard-all) %boolean-guard)
+    (list ($quote symbol?) symbol? 1 (list guard-all) %boolean-guard)
+    (list ($quote boolean?) boolean? 1 (list guard-all) %boolean-guard)
+    (list ($quote eq?) eq? 2 (list guard-all guard-all) %boolean-guard)
+    (list ($quote equal?) equal? 2 (list guard-all guard-all) %boolean-guard)
+    (list ($quote cons) cons 2 (list guard-all guard-all) %pair-guard)
+    (list ($quote list) list ($quote many) (list guard-all) guard-all)
+    (list ($quote car) car 1 (list %pair-guard) guard-all)
+    (list ($quote cdr) cdr 1 (list %pair-guard) guard-all)))
+
+($define! %ops-box (list %default-domain-ops))
+($define! fusion-config ($lambda () (car %ops-box)))
+
+($define! %ops-without
+  ($lambda (k al)
+    ($if (null? al) ()
+      ($if (eq? k (car (car al)))
+        (%ops-without k (cdr al))
+        (cons (car al) (%ops-without k (cdr al)))))))
+($define! fusion-add-op!
+  ($lambda (name val arity in-guards out-guard)
+    ($sequence
+      (set-car! %ops-box
+        (cons (list name val arity in-guards out-guard)
+              (%ops-without name (car %ops-box))))
+      #t)))
+($define! fusion-reset-ops!
+  ($lambda ()
+    ($sequence (set-car! %ops-box %default-domain-ops) #t)))
+
+; ---- set-theoretic subtype matching and stage guard inference --------------
+($define! %within?
+  ($lambda (a b)
+    (eq? (guard-within? a b) #t)))
+
+($define! %domain-lookup
+  ($lambda (k al)
+    ($if (null? al) #f
+      ($if (eq? k (car (car al))) (car al) (%domain-lookup k (cdr al))))))
+
+($define! %formal-lookup
+  ($lambda (s fs)
+    ($if (null? fs) #f
+      ($if (eq? s (car (car fs))) (cdr (car fs))
+        (%formal-lookup s (cdr fs))))))
+
+($define! %formal-bound?
+  ($lambda (s fs)
+    ($if (null? fs) #f
+      ($if (eq? s (car (car fs))) #t (%formal-bound? s (cdr fs))))))
+
+($define! %literal-guard
+  ($lambda (expr)
+    ($cond
+      ((number? expr) %number-guard)
+      ((boolean? expr) %boolean-guard)
+      ((string? expr) %string-guard)
+      ((char? expr) %char-guard)
+      ((null? expr) (guard-cases ()))
+      (#t #f))))
+
+($define! %arity-ok?
+  ($lambda (arity argc)
+    ($if (eq? arity ($quote many)) #t
+      ($if (number? arity) (= arity argc) #f))))
+
+($define! %in-guard
+  ($lambda (ins arity idx)
+    ($if (eq? arity ($quote many))
+      (car ins)
+      (list-ref ins idx))))
+
+($define! %match-arg-guards
+  ($lambda (ins arity args idx formals env)
+    ($if (null? args) #t
+      ($let ((a (%expr-guard (car args) formals env)))
+        ($if (guard? a)
+          ($if (%within? a (%in-guard ins arity idx))
+            (%match-arg-guards ins arity (cdr args) (+ idx 1) formals env)
+            #f)
+          #f)))))
+
+($define! %expr-guard
+  ($lambda (expr formals env)
+    ($cond
+      ((symbol? expr)
+       ($let ((hit (%formal-lookup expr formals)))
+         ($if (guard? hit) hit #f)))
+      ((number? expr) %number-guard)
+      ((boolean? expr) %boolean-guard)
+      ((string? expr) %string-guard)
+      ((char? expr) %char-guard)
+      ((null? expr) (guard-cases ()))
+      ((pair? expr)
+       ($if ($and? (symbol? (car expr))
+                   (not? (%formal-bound? (car expr) formals)))
+         ($let ((hit (%domain-lookup (car expr) (fusion-config))))
+           ($if ($and? (pair? hit)
+                       (%binding-is? (car expr) (cadr hit) env)
+                       (%arity-ok? (caddr hit) (length (cdr expr)))
+                       (%match-arg-guards (cadddr hit) (caddr hit)
+                         (cdr expr) 0 formals env))
+             (list-ref hit 4)
+             #f))
+         #f))
+      (#t #f))))
+
+($define! %symbol-list?
+  ($lambda (x)
+    ($if (null? x) #t
+      ($if ($and? (pair? x) (symbol? (car x)))
+        (%symbol-list? (cdr x))
+        #f))))
+
+($define! %lambda-parts
+  ($lambda (form env)
+    ($if ($and? (pair? form) (symbol? (car form))
+                (eq? (car form) ($quote $lambda))
+                (%binding-is? ($quote $lambda) %ref-lambda env)
+                (pair? (cdr form)) (pair? (cddr form))
+                (null? (cdddr form)))
+      ($let ((formals (cadr form))
+             (body (caddr form)))
+        ($if (%symbol-list? formals)
+          (cons formals body)
+          #f))
+      #f)))
+
+($define! %stage-out-guard
+  ($lambda (stage env in-guard)
+    ($let ((lp (%lambda-parts (cadr stage) env)))
+      ($if (pair? lp)
+        ($let ((fs (car lp))
+              (body (cdr lp))
+              (tag (car stage)))
+          ($if ($and? (pair? fs) (null? (cdr fs)))
+            ($let ((out (%expr-guard body
+                          (list (cons (car fs) in-guard)) env)))
+              ($cond
+                ((eq? tag ($quote map))
+                 ($if (guard? out) out #f))
+                ((eq? tag ($quote filter))
+                 ($if ($and? (guard? out) (%within? out %boolean-guard))
+                   in-guard
+                   #f))
+                (#t #f)))
+            #f))
+        #f))))
+
+($define! %stages-guard-rev
+  ($lambda (stages env dom)
+    ($if (null? stages) dom
+      ($let ((next (%stage-out-guard (car stages) env dom)))
+        ($if (guard? next)
+          (%stages-guard-rev (cdr stages) env next)
+          #f)))))
+
+; stages are outer-to-inner; check from the base outward
+($define! %stages-guard
+  ($lambda (stages env dom)
+    (%stages-guard-rev (%rev stages) env dom)))
+
+($define! %value-guard
+  ($lambda (x) (guard-cases x)))
+
+($define! %element-guard
+  ($lambda (xs acc)
+    ($if (null? xs) acc
+      (%element-guard (cdr xs)
+        (guard-union acc (%value-guard (car xs)))))))
+
+($define! %base-guard
+  ($lambda (xs)
+    ($if (%proper-list? xs)
+      ($if (null? xs) guard-all
+        (%element-guard xs guard-none))
+      #f)))
+
+($define! %admit?
+  ($lambda (stages base env)
+    ($let ((bg (%base-guard base)))
+      ($if (guard? bg)
+        ($if (guard? (%stages-guard stages env bg)) #t #f)
+        #f))))
+
+($define! fusion-guard
+  (make-guard ($quote fusion)
+    ($lambda (args)
+      ($if ($and? (pair? args) (pair? (cdr args)) (pair? (cddr args))
+                  (null? (cdddr args)))
+        (%admit? (car args) (cadr args) (caddr args))
+        #f))))
+
+($define! fusion-admits?
+  ($lambda (stages base env)
+    (guard-admits? fusion-guard (list stages base env))))
+
+; ---- pipeline shape, peel, and stage values --------------------------------
+($define! %pipe-form-parts
+  ($lambda (form env)
+    ($if ($and? (pair? form) (symbol? (car form))
+                (pair? (cdr form)) (pair? (cddr form))
+                (null? (cdddr form)))
+      ($let ((h (car form))
+             (arg (cadr form))
+             (tail (caddr form)))
+        ($cond
+          ((eq? h ($quote map))
+           ($if (%binding-is? ($quote map) %ref-map env)
+             (list ($quote map) arg tail) #f))
+          ((eq? h ($quote $map))
+           ($if (%binding-is? ($quote $map) %ref-map-op env)
+             (list ($quote map) arg tail) #f))
+          ((eq? h ($quote filter))
+           ($if (%binding-is? ($quote filter) %ref-filter env)
+             (list ($quote filter) arg tail) #f))
+          ((eq? h ($quote $filter))
+           ($if (%binding-is? ($quote $filter) %ref-filter-op env)
+             (list ($quote filter) arg tail) #f))
+          (#t #f)))
+      #f)))
+
+($define! %peel
+  ($lambda (acc form env)
+    ($let ((p (%pipe-form-parts form env)))
+      ($if (pair? p)
+        (%peel (cons (list (car p) (cadr p)) acc) (caddr p) env)
+        (cons (%rev acc) form)))))
+
+($define! %stage-value
+  ($lambda (stage env)
+    ($if (eq? (car stage) ($quote map))
+      (list ($quote stage-map) (eval (cadr stage) env))
+      (list ($quote stage-filter) (eval (cadr stage) env)))))
+
+($define! %eval-stages
+  ($lambda (stages env)
+    ($if (null? stages) ()
+      (cons (%stage-value (car stages) env)
+            (%eval-stages (cdr stages) env)))))
+
+; ---- streams: Step = (done) | (skip state) | (yield value state) ----------
+($define! %base-step
+  ($lambda (state)
+    ($if (null? state)
+      (list ($quote done))
+      ($sequence (%fusion-add! 1)
+                 (list ($quote yield) (car state) (cdr state))))))
+
+($define! stream
+  ($lambda (xs)
+    (list ($quote stream) %base-step xs)))
+
+($define! %stream-step-of ($lambda (st) (cadr st)))
+($define! %stream-state-of ($lambda (st) (caddr st)))
+($define! %stream-wrap
+  ($lambda (step state) (list ($quote stream) step state)))
+
+($define! %unstream-go
+  ($lambda (step state acc)
+    ($let ((s (step state)))
+      ($cond
+        ((eq? (car s) ($quote done)) (%rev acc))
+        ((eq? (car s) ($quote skip))
+         (%unstream-go step (cadr s) acc))
+        ((eq? (car s) ($quote yield))
+         (%unstream-go step (caddr s) (cons (cadr s) acc)))
+        (#t (%rev acc))))))
+($define! unstream
+  ($lambda (st)
+    (%unstream-go (%stream-step-of st) (%stream-state-of st) ())))
+
+($define! %map-step
+  ($lambda (f step)
+    ($lambda (state)
+      ($let ((s (step state)))
+        ($if (eq? (car s) ($quote yield))
+          (list ($quote yield) (f (cadr s)) (caddr s))
+          s)))))
+($define! stream-map
+  ($lambda (f st)
+    (%stream-wrap (%map-step f (%stream-step-of st)) (%stream-state-of st))))
+
+($define! %filter-step
+  ($lambda (p step)
+    ($lambda (state)
+      ($let ((s (step state)))
+        ($if (eq? (car s) ($quote yield))
+          ($if (p (cadr s))
+            s
+            (list ($quote skip) (caddr s)))
+          s)))))
+($define! stream-filter
+  ($lambda (p st)
+    (%stream-wrap (%filter-step p (%stream-step-of st)) (%stream-state-of st))))
+
+($define! %stream-fold-go
+  ($lambda (f acc step state)
+    ($let ((s (step state)))
+      ($cond
+        ((eq? (car s) ($quote done)) acc)
+        ((eq? (car s) ($quote skip))
+         (%stream-fold-go f acc step (cadr s)))
+        ((eq? (car s) ($quote yield))
+         (%stream-fold-go f (f acc (cadr s)) step (caddr s)))
+        (#t acc)))))
+($define! stream-fold
+  ($lambda (f acc st)
+    (%stream-fold-go f acc (%stream-step-of st) (%stream-state-of st))))
+
+; ---- fused pipeline, fallback, and optional terminal fold ------------------
+($define! %wrap-stages
+  ($lambda (stages st)
+    ($if (null? stages) st
+      ($let ((inner (%wrap-stages (cdr stages) st))
+             (stage (car stages)))
+        ($if (eq? (car stage) ($quote stage-map))
+          (stream-map (cadr stage) inner)
+          (stream-filter (cadr stage) inner))))))
+
+($define! %fused-stream-run
+  ($lambda (stages base)
+    (unstream (%wrap-stages stages (stream base)))))
+
+($define! %fused-fold-run
+  ($lambda (stages step init base)
+    (stream-fold step init (%wrap-stages stages (stream base)))))
+
+($define! %unfused-one
+  ($lambda (stage xs)
+    ($if (eq? (car stage) ($quote stage-map))
+      (%ref-map (cadr stage) xs)
+      (%ref-filter (cadr stage) xs))))
+
+($define! %unfused-run
+  ($lambda (stages base)
+    ($if (null? stages) base
+      (%unfused-one (car stages) (%unfused-run (cdr stages) base)))))
+
+; ---- fold step admission: literal lambda or configured operator ------------
+($define! %step-fits
+  ($lambda (step acc-g x-g env)
+    ($let ((lp (%lambda-parts step env)))
+      ($if (pair? lp)
+        ($let ((fs (car lp))
+               (body (cdr lp)))
+          ($if ($and? (pair? fs) (pair? (cdr fs)) (null? (cddr fs)))
+            ($let ((out (%expr-guard body
+                          (list (cons (car fs) acc-g)
+                                (cons (cadr fs) x-g)) env)))
+              ($if (guard? out) (%within? out acc-g) #f))
+            #f))
+        ($if (symbol? step)
+          ($let ((hit (%domain-lookup step (fusion-config))))
+            ($if ($and? (pair? hit) (%binding-is? step (cadr hit) env))
+              ($let ((arity (caddr hit))
+                     (ins (cadddr hit))
+                     (out (list-ref hit 4)))
+                ($if ($or? (eq? arity ($quote many)) (= arity 2))
+                  ($if ($and? (%within? acc-g (%in-guard ins arity 0))
+                              (%within? x-g (%in-guard ins arity 1))
+                              (%within? out acc-g))
+                    #t #f)
+                  #f))
+              #f))
+          #f)))))
+
+($define! %fold-step-ok?
+  ($lambda (step init-expr stages base env)
+    ($let ((init-g (%literal-guard init-expr))
+           (base-g (%base-guard base)))
+      ($if ($and? (guard? init-g) (guard? base-g))
+        ($let ((in-g (%stages-guard stages env base-g)))
+          ($if (guard? in-g)
+            (%step-fits step init-g in-g env)
+            #f))
+        #f))))
+
+; ---- reference fold --------------------------------------------------------
+($define! %ref-fold
+  ($lambda (step acc xs)
+    ($if (null? xs) acc
+      (%ref-fold step (step acc (car xs)) (cdr xs)))))
+
+; ---- extension operatives: peel nested pipelines, guard, fuse or fall -----
+($define! $map
+  ($vau (f xs . more) env
+    ($if (null? more)
+      ($let ((p (%pipe-form-parts xs env)))
+        ($if (pair? p)
+          ($let ((c (%peel (list (list ($quote map) f)) xs env)))
+            ($let ((stages (car c))
+                   (tail (cdr c)))
+              ($let ((base (eval tail env)))
+                ($if (guard-admits? fusion-guard (list stages base env))
+                  (%fused-stream-run (%eval-stages stages env) base)
+                  (%unfused-run (%eval-stages stages env) base)))))
+          (eval (cons %ref-map (cons f (cons xs ()))) env)))
+      (eval (cons %ref-map (cons f (cons xs more))) env))))
+($define! %ref-map-op $map)
+
+($define! $filter
+  ($vau (p xs . more) env
+    ($if (null? more)
+      ($let ((q (%pipe-form-parts xs env)))
+        ($if (pair? q)
+          ($let ((c (%peel (list (list ($quote filter) p)) xs env)))
+            ($let ((stages (car c))
+                   (tail (cdr c)))
+              ($let ((base (eval tail env)))
+                ($if (guard-admits? fusion-guard (list stages base env))
+                  (%fused-stream-run (%eval-stages stages env) base)
+                  (%unfused-run (%eval-stages stages env) base)))))
+          (eval (cons %ref-filter (cons p (cons xs ()))) env)))
+      (eval (cons %ref-filter (cons p (cons xs more))) env))))
+($define! %ref-filter-op $filter)
+
+($define! $fold
+  ($vau (step init xs . more) env
+    ($if (null? more)
+      ($let ((q (%pipe-form-parts xs env)))
+        ($if (pair? q)
+          ($let ((c (%peel () xs env)))
+            ($let ((stages (car c))
+                   (tail (cdr c)))
+              ($let ((base (eval tail env)))
+                ($if ($and? (guard-admits? fusion-guard (list stages base env))
+                            (%fold-step-ok? step init stages base env))
+                  (%fused-fold-run (%eval-stages stages env)
+                    (eval step env) (eval init env) base)
+                  (%ref-fold (eval step env) (eval init env)
+                    (%unfused-run (%eval-stages stages env) base))))))
+          (%ref-fold (eval step env) (eval init env) (eval xs env))))
+      (%ref-fold (eval step env) (eval init env) (eval xs env)))))
+($define! %ref-fold-op $fold)
+
+; ---- peval bridge: run a closed, admitted pipeline as a value --------------
+($define! %closed-base
+  ($lambda (tail env)
+    ($cond
+      ((symbol? tail)
+       ($if (%bound? tail env) (cons #t (eval tail env)) #f))
+      ((null? tail) (cons #t ()))
+      (#t #f))))
+
+($define! %peval-map-like
+  ($lambda (term env tag)
+    ($if ($and? (pair? (cdr term)) (pair? (cddr term)) (null? (cdddr term)))
+      ($let ((arg (cadr term))
+             (xs (caddr term)))
+        ($if (pair? (%pipe-form-parts xs env))
+          ($let ((c (%peel (list (list tag arg)) xs env)))
+            ($let ((stages (car c))
+                   (tail (cdr c)))
+              ($let ((b (%closed-base tail env)))
+                ($if (pair? b)
+                  ($let ((base (cdr b)))
+                    ($if (guard-admits? fusion-guard (list stages base env))
+                      (list #t (%fused-stream-run (%eval-stages stages env) base))
+                      #f))
+                  #f))))
+          #f))
+      #f)))
+
+($define! %peval-fold
+  ($lambda (term env)
+    ($if ($and? (pair? (cdr term)) (pair? (cddr term)) (pair? (cdddr term))
+                (null? (cddddr term)))
+      ($let ((step (cadr term))
+             (init (caddr term))
+             (xs (cadddr term)))
+        ($if (pair? (%pipe-form-parts xs env))
+          ($let ((c (%peel () xs env)))
+            ($let ((stages (car c))
+                   (tail (cdr c)))
+              ($let ((b (%closed-base tail env)))
+                ($if (pair? b)
+                  ($let ((base (cdr b)))
+                    ($if ($and? (guard-admits? fusion-guard (list stages base env))
+                                (%fold-step-ok? step init stages base env))
+                      (list #t (%fused-fold-run (%eval-stages stages env)
+                                  (eval step env) (eval init env) base))
+                      #f))
+                  #f))))
+          #f))
+      #f)))
+
+($define! fusion-peval
+  ($lambda (term env)
+    ($if ($and? (pair? term) (symbol? (car term)))
+      ($let ((h (car term)))
+        ($cond
+          ((eq? h ($quote $map))
+           ($if (%binding-is? ($quote $map) %ref-map-op env)
+             (%peval-map-like term env ($quote map)) #f))
+          ((eq? h ($quote $filter))
+           ($if (%binding-is? ($quote $filter) %ref-filter-op env)
+             (%peval-map-like term env ($quote filter)) #f))
+          ((eq? h ($quote $fold))
+           ($if (%binding-is? ($quote $fold) %ref-fold-op env)
+             (%peval-fold term env) #f))
+          (#t #f)))
+      #f)))
+
+; ---- old direct stage helpers, kept for callers of the surface -------------
+($define! compose-stages
+  ($lambda (fs)
+    ($cond
+      ((null? fs) ($lambda (x) x))
+      ((null? (cdr fs)) (car fs))
+      (#t ($let ((g (car fs))
+                 (h (compose-stages (cdr fs))))
+            ($lambda (x) (g (h x))))))))
+($define! %fused-loop-go
+  ($lambda (f xs acc n)
+    ($if (null? xs)
+      ($sequence (%fusion-add! n) (%rev acc))
+      (%fused-loop-go f (cdr xs) (cons (f (car xs)) acc) (+ n 1)))))
+($define! fused-loop
+  ($lambda (f xs) (%fused-loop-go f xs () 0)))
+
+; ---- guarded fold: the guard gates the step and the row carries both counts
+($define! %guard-go
+  ($lambda (keep? step acc xs kept skipped)
+    ($if (null? xs)
+      (list acc kept skipped)
+      ($if (keep? (car xs))
+        (%guard-go keep? step (step acc (car xs)) (cdr xs) (+ kept 1) skipped)
+        (%guard-go keep? step acc (cdr xs) kept (+ skipped 1))))))
+($define! guarded-fold
+  ($lambda (keep? step acc xs)
+    (%guard-go keep? step acc xs 0 0)))
+)

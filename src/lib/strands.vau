@@ -1,0 +1,152 @@
+; strands.vau -- actors as records, with wait, send, and receive.
+; Not in the report.  Loads beside core-self.vau and shares its helpers.
+
+($define! %actor-tools (make-encapsulation-type))
+($define! %actor-seal (car %actor-tools))
+($define! %actor1? (cadr %actor-tools))
+($define! %actor-open (caddr %actor-tools))
+($define! %actor-records? ($lambda xs (%all? %actor1? xs)))
+($define! actor-record? %actor-records?)
+($define! actor? %actor-records?)
+($define! %actor-set-continuation!
+  ($lambda (a k) (set-car! (cdr (%actor-open a)) k)))
+($define! %actor-set-mailbox!
+  ($lambda (a m) (set-car! (cddr (%actor-open a)) m)))
+($define! actor-address ($lambda (a) (list-ref (%actor-open a) 0)))
+($define! actor-continuation ($lambda (a) (list-ref (%actor-open a) 1)))
+($define! actor-mailbox ($lambda (a) (list-ref (%actor-open a) 2)))
+($define! actor-env ($lambda (a) (list-ref (%actor-open a) 3)))
+($define! actor-version ($lambda (a) (list-ref (%actor-open a) 4)))
+($define! %bind-value!
+  ($lambda (env name value)
+    (%env-bind-pattern! env name value)))
+($define! make-actor
+  ($lambda (address entry env . rest)
+    ($if (not? (environment? env))
+      (%raise ($quote type) (list env))
+      ($if (not? (applicative? entry))
+        (%raise ($quote type) (list entry))
+        (%actor-seal
+          (list address
+                ($lambda (ignored) (entry))
+                ()
+                env
+                ($if (null? rest) 0 (car rest))))))))
+($define! %actor-port-tools (make-encapsulation-type))
+($define! %actor-port-seal (car %actor-port-tools))
+($define! %actor-port1? (cadr %actor-port-tools))
+($define! %actor-port-open (caddr %actor-port-tools))
+($define! %actor-ports-all?
+  ($lambda (xs)
+    ($if (null? xs) #t
+      ($if (%actor-port1? (car xs)) (%actor-ports-all? (cdr xs)) #f))))
+($define! %actor-ports? ($lambda xs (%actor-ports-all? xs)))
+($define! actor-port? %actor-ports?)
+($define! %actor-port-check
+  ($lambda (p)
+    ($if (%actor-port1? p) p (%raise ($quote type) (list p)))))
+($define! %actor-make-port
+  ($lambda (name k actor)
+    (%actor-port-seal (list name (list #f) k actor))))
+($define! %actor-port-fields
+  ($lambda (p) (%actor-port-open (%actor-port-check p))))
+($define! actor-port-name
+  ($lambda (p) (list-ref (%actor-port-fields p) 0)))
+($define! %actor-port-used-cell
+  ($lambda (p) (list-ref (%actor-port-fields p) 1)))
+($define! %actor-port-k
+  ($lambda (p) (list-ref (%actor-port-fields p) 2)))
+($define! %actor-port-actor
+  ($lambda (p) (list-ref (%actor-port-fields p) 3)))
+($define! actor-port-used?
+  ($lambda (p) (car (%actor-port-used-cell p))))
+($define! %actor-runs (list ()))
+($define! %actor-current-run
+  ($lambda ()
+    ($if (null? (car %actor-runs)) () (car (car %actor-runs)))))
+($define! %actor-push-run
+  ($lambda (entry)
+    (set-car! %actor-runs (cons entry (car %actor-runs)))))
+($define! %actor-pop-run
+  ($lambda ()
+    (set-car! %actor-runs (cdr (car %actor-runs)))))
+($define! %actor-run
+  ($lambda (actor step)
+    ($let ((outcome
+            ($let/cc halt
+              ($sequence
+                (%actor-push-run (list actor halt))
+                (step)))))
+      (%actor-pop-run)
+      outcome)))
+($define! %actor-finish
+  ($lambda (actor value)
+    ($let ((run (%actor-current-run)))
+      ($if (null? run)
+        (%raise ($quote no-actor) (list (actor-address actor)))
+        ($sequence
+          (%actor-set-continuation! actor #f)
+          (%actor-set-mailbox! actor ())
+          (apply-continuation (list-ref run 1)
+            (list ($quote done) value)))))))
+($define! %actor-wait
+  ($lambda (name)
+    ($let ((run (%actor-current-run)))
+      ($if (null? run)
+        (%raise ($quote no-actor) (list name))
+        ($let ((actor (car run)) (halt (list-ref run 1)))
+          ($let/cc k
+            ($let ((port (%actor-make-port name k actor)))
+              ($sequence
+                (%actor-set-continuation! actor k)
+                (%actor-set-mailbox! actor (list port k))
+                (apply-continuation halt
+                  (list ($quote waiting) port))))))))))
+($define! wait
+  ($vau args env
+    (%actor-wait ($if (null? args) #f (car args)))))
+($define! receive wait)
+($define! %actor-bind-port-name!
+  ($lambda (actor name value)
+    ($if (symbol? name)
+      (%bind-value! (actor-env actor) name value)
+      #inert)))
+($define! %actor-send-one
+  ($lambda (p name value)
+    ($if (actor-port-used? p)
+      (%raise ($quote port-used) (list (actor-port-name p)))
+      ($if ($if (eq? (actor-port-name p) #f)
+            #t
+            (eq? name (actor-port-name p)))
+        ($let ((actor (%actor-port-actor p)))
+          ($sequence
+            (set-car! (%actor-port-used-cell p) #t)
+            (%actor-set-continuation! actor #f)
+            (%actor-set-mailbox! actor ())
+            (%actor-bind-port-name! actor name value)
+            (%actor-run actor
+              ($lambda ()
+                (apply-continuation (%actor-port-k p) value)))))
+        (%raise ($quote port-name)
+          (list (actor-port-name p) name))))))
+($define! send
+  ($lambda (p . rest)
+    ($let ((checked (%actor-port-check p)))
+      ($if (null? rest)
+        (%raise ($quote arity) (list checked))
+        ($if (null? (cdr rest))
+          (%actor-send-one checked (actor-port-name checked) (car rest))
+          (%actor-send-one checked (car rest) (cadr rest)))))))
+($define! run-actor
+  ($lambda (a)
+    ($if (not? (%actor1? a))
+      (%raise ($quote type) (list a))
+      ($let ((mb (actor-mailbox a)))
+        ($if (pair? mb)
+          (list ($quote waiting) (car mb))
+          ($let ((k (actor-continuation a)))
+            ($if (not? (applicative? k))
+              (%raise ($quote actor-done) (list (actor-address a)))
+              (%actor-run a
+                ($lambda ()
+                  (%actor-finish a (k #inert)))))))))))

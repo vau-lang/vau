@@ -1,0 +1,10 @@
+; sort loses an item.  Press a to look for the wrong call.
+($define! insert
+  ($lambda (x l)
+    ($cond ((null? l) (list x))
+           ((<? x (car l)) (cons x l))
+           ((=? x (car l)) l)
+           (#t (cons (car l) (insert x (cdr l)))))))
+($define! sort
+  ($lambda (l) ($if (null? l) () (insert (car l) (sort (cdr l))))))
+(sort (list 4 7 2 9 7 1))

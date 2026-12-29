@@ -1,0 +1,85 @@
+; text.vau -- showing values and fitting text to a width, shared by the
+; extensions.  Not in the report.  Load with get-module, take names with
+; $import!; see lists.vau.
+
+; Write a value as text, strings bare.  other makes the text of any value that
+; is not a list, symbol, string, number, or boolean.
+($define! show-with
+  ($lambda (other x)
+    ($if (null? x) "()"
+      ($if (pair? x) (string-append "(" (show-items-with other x) ")")
+        ($if (symbol? x) (symbol->string x)
+          ($if (string? x) x
+            ($if (number? x) (number->string x)
+              ($if (boolean? x) ($if x "#t" "#f")
+                (other x)))))))))
+($define! show-items-with
+  ($lambda (other xs)
+    ($if (null? (cdr xs)) (show-with other (car xs))
+      (string-append (show-with other (car xs)) " "
+        ($if (pair? (cdr xs)) (show-items-with other (cdr xs))
+          (string-append ". " (show-with other (cdr xs))))))))
+($define! show
+  ($lambda (x) (show-with ($lambda (#ignore) "#<object>") x)))
+
+; Strings joined with sep between them.
+($define! join
+  ($lambda (sep ss)
+    ($if (null? ss) ""
+      ($if (null? (cdr ss)) (car ss)
+        (string-append (car ss) sep (join sep (cdr ss)))))))
+
+($define! repeat
+  ($lambda (s n)
+    ($if (< n 1) "" (string-append s (repeat s (- n 1))))))
+
+; pad: at least n wide.  clip: at most n wide.  fit: exactly n wide.
+($define! pad
+  ($lambda (s n)
+    ($let ((l (string-length s)))
+      ($if (< l n) (string-append s (repeat " " (- n l))) s))))
+($define! clip
+  ($lambda (s n)
+    ($if (< n 1) ""
+      ($if (< n (string-length s)) (substring s 0 n) s))))
+($define! fit
+  ($lambda (s n) (pad (clip s n) n)))
+
+; Cut one line of at most w (w > 0) from s, at a space where possible.
+; Answers (line . rest); rest is #f when all of s fits.
+($define! cut-line
+  ($lambda (s w)
+    ($let ((n (string-length s)))
+      ($if (<= n w) (cons s #f)
+        ($let ((end (skip-spaces-left s (find-space-left s (- w 1)))))
+          ($if (= end 0)
+            (cons (substring s 0 w) (substring s w n))
+            (cons (substring s 0 end)
+                  (substring s (skip-spaces-right s end n) n))))))))
+($define! space-at?
+  ($lambda (s i) (= 32 (char->integer (string-ref s i)))))
+($define! find-space-left
+  ($lambda (s i)
+    ($if (< i 1) 0
+      ($if (space-at? s i) i (find-space-left s (- i 1))))))
+($define! skip-spaces-left
+  ($lambda (s i)
+    ($if (< i 1) i
+      ($if (space-at? s (- i 1)) (skip-spaces-left s (- i 1)) i))))
+($define! skip-spaces-right
+  ($lambda (s i n)
+    ($if (< i n)
+      ($if (space-at? s i) (skip-spaces-right s (+ i 1) n) i)
+      i)))
+
+; s as lines of at most w.  No lines fit in a width below 1.
+($define! wrap
+  ($lambda (s w)
+    ($if (< w 1) ()
+      ($let ((cut (cut-line s w)))
+        ($if (eq? (cdr cut) #f) (list (car cut))
+          (cons (car cut) (wrap (cdr cut) w)))))))
+($define! wrap-lines
+  ($lambda (ss w)
+    ($if (null? ss) ()
+      (append (wrap (car ss) w) (wrap-lines (cdr ss) w)))))

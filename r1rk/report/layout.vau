@@ -1,0 +1,711 @@
+; layout.vau - block-driven layout to residual line model.
+; Blocks: h1, h2, h3, p, fine, narrow, code, src, template, ex, bullet, blank,
+; and row, center, down, newpage, toc for the front.
+; A heading line carries (level text) after its runs; the contents read it.
+; Depends on width(font, size, text) from font-measure.
+
+($define! %lay-center
+  ($lambda (font size text)
+    (+ 72 (/ (- 451 (width font size text)) 2))))
+
+($define! %lay-advance
+  ($lambda (state n)
+    ($if (= n 0)
+      state
+      (%lay-advance (cons (- (car state) 13) (cdr state)) (- n 1)))))
+
+($define! %lay-skip
+  ($lambda (state dy)
+    ($if (= (car state) 772)
+      state
+      ($if (< (- (car state) dy) 80)
+        (%lay-new-page state)
+        (list (- (car state) dy) (cadr state) (caddr state))))))
+; advance without starting a new page (used after a heading, which must not be orphaned)
+($define! %lay-pad
+  ($lambda (state dy)
+    ($if (null? (cadr state))
+      state
+      (list (- (car state) dy) (cadr state) (caddr state)))))
+; number of lines that still fit on the current page
+($define! %lay-fit-lines
+  ($lambda (state)
+    ($if (null? (cadr state))
+      999
+      ($if (< (car state) 80)
+        0
+        (+ 1 (quotient (- (car state) 80) 13))))))
+($define! %lay-new-page
+  ($lambda (state)
+    ($if (null? (cadr state))
+      (list 772 () (caddr state))
+      (list 772 () (cons (reverse (cadr state)) (caddr state))))))
+
+($define! %lay-add-line
+  ($lambda (state runs)
+    ($let ((s ($if (< (car state) 80) (%lay-new-page state) state)))
+      (list (- (car s) 13)
+        (cons (list ($quote line) (car s) runs) (cadr s))
+        (caddr s)))))
+
+($define! %lay-add-head
+  ($lambda (state runs level text)
+    ($let ((s (%lay-add-line state runs)))
+      (list (car s)
+        (cons (append (car (cadr s)) (list (list level text))) (cdr (cadr s)))
+        (caddr s)))))
+
+($define! %lay-add-lines
+  ($lambda (state lines)
+    ($if (null? lines)
+      state
+      (%lay-add-lines (%lay-add-line state (car lines)) (cdr lines)))))
+
+; add a block of lines with widow and orphan control: a split block keeps at
+; least two lines on either side of the page break, or moves whole.
+($define! %lay-add-lines-block
+  ($lambda (state lines)
+    ($let ((n (length lines)))
+      ($if (< n 2)
+        (%lay-add-lines state lines)
+        ($let ((fit (%lay-fit-lines state)))
+          ($if (< fit n)
+            ($if ($or? (<? fit 2) (<? (- n fit) 2))
+              (%lay-add-lines (%lay-new-page state) lines)
+              (%lay-add-lines state lines))
+            (%lay-add-lines state lines)))))))
+
+; --- paragraph tokenizer ----------------------------------------------------
+; token = (word width pieces) or (gap width); pieces = ((font size text) ...)
+
+($define! %lay-assoc
+  ($lambda (key alist)
+    ($if (null? alist)
+      #f
+      ($if (equal? key (car (car alist)))
+        (car alist)
+        (%lay-assoc key (cdr alist))))))
+
+($define! %lay-space-box (cons () ()))
+
+($define! %lay-space-width
+  ($lambda (font size)
+    ($let ((key (cons font size)))
+      ($let ((hit (%lay-assoc key (car %lay-space-box))))
+        ($if (pair? hit)
+          (cdr hit)
+          ($let ((w (width font size " ")))
+            (set-car! %lay-space-box (cons (cons key w) (car %lay-space-box)))
+            w))))))
+
+($define! %lay-add-word-piece
+  ($lambda (acc font size text w)
+    ($if (null? acc)
+      (list (list ($quote word) w (list (list font size text w))))
+      ($if (eq? (car (car acc)) ($quote word))
+        (cons (list ($quote word)
+                (+ (cadr (car acc)) w)
+                (append (caddr (car acc)) (list (list font size text w))))
+          (cdr acc))
+        (cons (list ($quote word) w (list (list font size text w))) acc)))))
+
+($define! %lay-add-gap
+  ($lambda (acc w)
+    ($if (null? acc)
+      acc
+      ($if (eq? (car (car acc)) ($quote gap))
+        (cons (list ($quote gap) (+ (cadr (car acc)) w)) (cdr acc))
+        (cons (list ($quote gap) w) acc)))))
+
+($define! %lay-sp (integer->char 32))
+($define! %lay-slash (integer->char 47))
+($define! %lay-dash (integer->char 45))
+
+; identifiers break after / in monospace, and after - between letters
+($define! %lay-alpha?
+  ($lambda (c)
+    ($let ((n (char->integer c)))
+      ($or? ($and? (>=? n 65) (<=? n 90))
+           ($and? (>=? n 97) (<=? n 122))))))
+
+($define! %lay-break-char?
+  ($lambda (font chars word-rev)
+    ($if ($or? (null? chars) (null? word-rev))
+      #f
+      ($let ((c (car chars)))
+        ($if (char=? c %lay-slash)
+          ($or? (= font 4) (= font 5))
+          ($if (char=? c %lay-dash)
+            ($if (null? (cdr chars))
+              #f
+              ($and? (%lay-alpha? (car word-rev)) (%lay-alpha? (cadr chars))))
+            #f))))))
+
+($define! %lay-sp-skip
+  ($lambda (chars n)
+    ($if (null? chars)
+      (cons n ())
+      ($if (char=? (car chars) %lay-sp)
+        (%lay-sp-skip (cdr chars) (+ n 1))
+        (cons n chars)))))
+
+($define! %lay-push-word
+  ($lambda (font size word-rev acc)
+    ($if (null? word-rev)
+      acc
+      ($let ((word (list->string (reverse word-rev))))
+        (%lay-add-word-piece acc font size word (width font size word))))))
+
+($define! %lay-scan
+  ($lambda (font size chars word-rev acc)
+    ($if (null? chars)
+      (%lay-push-word font size word-rev acc)
+      ($if (char=? (car chars) %lay-sp)
+        ($let ((sk (%lay-sp-skip chars 0)))
+          ($let ((acc2 (%lay-push-word font size word-rev acc)))
+            (%lay-scan font size (cdr sk) ()
+              (%lay-add-gap acc2
+                (* (car sk) (%lay-space-width font size))))))
+        ($if (%lay-break-char? font chars word-rev)
+          ($let ((acc2 (%lay-push-word font size (cons (car chars) word-rev) acc)))
+            (%lay-scan font size (cdr chars) ()
+              (%lay-add-gap acc2 0)))
+          (%lay-scan font size (cdr chars) (cons (car chars) word-rev) acc))))))
+
+($define! %lay-merge-toks
+  ($lambda (toks)
+    ($if (null? toks)
+      ()
+      ($if (null? (cdr toks))
+        toks
+        ($let ((a (car toks)) (b (cadr toks)))
+          ($if ($and? (eq? (car a) ($quote word)) (eq? (car b) ($quote word)))
+            (%lay-merge-toks
+              (cons (list ($quote word)
+                      (+ (cadr a) (cadr b))
+                      (append (caddr a) (caddr b)))
+                (cddr toks)))
+            (cons a (%lay-merge-toks (cdr toks)))))))))
+
+($define! %lay-split-piece
+  ($lambda (font size text start end)
+    ($let ((sub (substring text start end)))
+      ($let ((w (width font size sub)))
+        (list ($quote word) w (list (list font size sub w)) #t)))))
+
+($define! %lay-split-toks
+  ($lambda (font size text pts start)
+    ($if (null? pts)
+      (list (%lay-split-piece font size text start (string-length text)))
+      ($let ((pos (car pts)))
+        (cons (%lay-split-piece font size text start pos)
+          (cons (list ($quote gap) 0 #t font size)
+            (%lay-split-toks font size text (cdr pts) pos)))))))
+
+($define! %lay-hyphen-one
+  ($lambda (tok)
+    ($if (pair? (cdddr tok))
+      (list tok)
+      ($let ((pieces (caddr tok)))
+        ($if (null? (cdr pieces))
+          ($let ((p (car pieces)))
+            ($let ((font (car p)) (size (cadr p)) (text (caddr p)))
+              ($if (<? font 4)
+                ($let ((pts (%hy-points text)))
+                  ($if (null? pts)
+                    (list tok)
+                    (%lay-split-toks font size text pts 0)))
+                (list tok))))
+          (list tok))))))
+
+($define! %lay-tokenize
+  ($lambda (runs acc)
+    ($if (null? runs)
+      (%lay-merge-toks (reverse acc))
+      ($let ((r (car runs)))
+        (%lay-tokenize (cdr runs)
+          (%lay-scan (car r) (cadr r) (string->list (caddr r)) () acc))))))
+
+($define! %lay-drop-trailing-gap
+  ($lambda (toks)
+    ($if (null? toks)
+      ()
+      ($let ((rev (reverse toks)))
+        ($if (eq? (car (car rev)) ($quote gap))
+          (reverse (cdr rev))
+          toks)))))
+
+; --- greedy line breaking ---------------------------------------------------
+
+($define! %lay-finish-line
+  ($lambda (lines-rev words-rev gaps-rev)
+    (cons (list (reverse words-rev) (reverse gaps-rev)) lines-rev)))
+
+($define! %lay-hyph-gap?
+  ($lambda (gap) (> (length gap) 2)))
+
+($define! %lay-hyphen-last
+  ($lambda (words-rev gap)
+    ($if ($and? (%lay-hyph-gap? gap) (pair? words-rev))
+      ($let* ((w (car words-rev))
+             (font (list-ref gap 3))
+             (size (list-ref gap 4))
+             (hw (width font size "-")))
+        (cons (list ($quote word) (+ (cadr w) hw)
+                (append (caddr w) (list (list font size "-" hw))))
+          (cdr words-rev)))
+      words-rev)))
+
+; Only a word that passes the end of its line is hyphenated.  A part that a
+; hyphen may follow must leave room for the hyphen.
+($define! %lay-room
+  ($lambda (maxw after)
+    ($if (pair? after)
+      ($if (%lay-hyph-gap? (car after))
+        (- maxw (width (list-ref (car after) 3) (list-ref (car after) 4) "-"))
+        maxw)
+      maxw)))
+
+($define! %lay-break-pairs
+  ($lambda (toks maxw restw lines-rev words-rev gaps-rev curw)
+    ($if (null? toks)
+      (reverse (%lay-finish-line lines-rev words-rev gaps-rev))
+      ($if (null? (cdr toks))
+        (reverse (%lay-finish-line lines-rev words-rev gaps-rev))
+        ($let ((gap (car toks)) (word (cadr toks)) (after (cddr toks)))
+          ($let ((nw (+ curw (cadr gap) (cadr word))))
+            ($if (<= nw (%lay-room maxw after))
+              (%lay-break-pairs after maxw restw lines-rev
+                (cons word words-rev) (cons (cadr gap) gaps-rev) nw)
+              ($let ((parts (%lay-hyphen-one word)))
+                ($if (pair? (cdr parts))
+                  (%lay-break-pairs (cons gap (append parts after))
+                    maxw restw lines-rev words-rev gaps-rev curw)
+                  (%lay-break-pairs after restw restw
+                    (%lay-finish-line lines-rev
+                      (%lay-hyphen-last words-rev gap)
+                      gaps-rev)
+                    (list word) () (cadr word)))))))))))
+
+($define! %lay-break-lines
+  ($lambda (toks firstw restw)
+    ($if (null? toks)
+      ()
+      (%lay-break-pairs (cdr toks) firstw restw ()
+        (list (car toks)) () (cadr (car toks))))))
+
+; --- justification and run positions ----------------------------------------
+
+($define! %lay-sum-line
+  ($lambda (words gaps acc)
+    ($if (null? words)
+      acc
+      (%lay-sum-line (cdr words)
+        ($if (null? gaps) () (cdr gaps))
+        (+ acc (cadr (car words)) ($if (null? gaps) 0 (car gaps)))))))
+
+($define! %lay-word-emit
+  ($lambda (pieces x acc)
+    ($if (null? pieces)
+      (cons x acc)
+      ($let ((p (car pieces)) (w (cadddr (car pieces))))
+        (%lay-word-emit (cdr pieces) (+ x w)
+          (cons (list (car p) (cadr p) x (caddr p)) acc))))))
+
+($define! %lay-line-words
+  ($lambda (words gaps x extra acc)
+    ($if (null? words)
+      (reverse acc)
+      ($let ((te (%lay-word-emit (caddr (car words)) x acc)))
+        ($if (null? (cdr words))
+          (reverse (cdr te))
+          (%lay-line-words (cdr words) (cdr gaps)
+            (+ (car te) (car gaps) ($if (> (car gaps) 0) extra 0))
+            extra (cdr te)))))))
+
+($define! %lay-pos-gaps
+  ($lambda (gaps n)
+    ($if (null? gaps)
+      n
+      (%lay-pos-gaps (cdr gaps)
+        ($if (> (car gaps) 0) (+ n 1) n)))))
+
+($define! %lay-stretch
+  ($lambda (slack ng)
+    ($if ($and? (> ng 0) (> slack 0))
+      (/ slack ng)
+      0)))
+
+($define! %lay-line-runs
+  ($lambda (line maxw indent)
+    ($let ((words (car line)) (gaps (cadr line)))
+      ($let ((nat (%lay-sum-line words gaps 0)))
+        ($let ((slack (- maxw nat)))
+          ($let ((ng (%lay-pos-gaps gaps 0)))
+            (%lay-line-words words gaps indent
+              (%lay-stretch slack ng)
+              ())))))))
+
+($define! %lay-render-rest
+  ($lambda (lines maxw indent acc)
+    ($if (null? lines)
+      (reverse acc)
+      ($if (null? (cdr lines))
+        (reverse (cons (%lay-line-runs (car lines) 0 indent) acc))
+        (%lay-render-rest (cdr lines) maxw indent
+          (cons (%lay-line-runs (car lines) maxw indent) acc))))))
+
+($define! %lay-render-first
+  ($lambda (lines firstw restw firstindent indent)
+    ($if (null? lines)
+      ()
+      ($let ((first (%lay-line-runs (car lines)
+                     ($if (null? (cdr lines)) 0 firstw) firstindent)))
+        ($if (null? (cdr lines))
+          (list first)
+          (cons first
+            (%lay-render-rest (cdr lines) restw indent ())))))))
+
+($define! %lay-para-runs
+  ($lambda (runs firstw restw firstindent indent)
+    (%lay-render-first
+      (%lay-break-lines
+        (%lay-drop-trailing-gap (%lay-tokenize runs ()))
+        firstw restw)
+      firstw restw firstindent indent)))
+
+; --- blocks -----------------------------------------------------------------
+
+($define! %lay-code-spec
+  ($lambda (block)
+    ($let ((rest (cdr block)))
+      ($if (null? rest)
+        (list 4 10 "")
+        ($if (pair? (car rest))
+          (list (car (car rest)) (cadr (car rest)) (caddr (car rest)))
+          ($if (null? (cdr rest))
+            (list 4 10 (car rest))
+            (list (car rest) (cadr rest) (caddr rest))))))))
+
+($define! %lay-before-heading
+  ($lambda (state prev n)
+    ($let ((s ($if ($or? (eq? prev ($quote h1)) (eq? prev ($quote h2)))
+                 state
+                 (%lay-advance state 2))))
+      ($if ($and? (not? (= (car s) 772)) (< (- (car s) (+ (* 13 n) 6)) 80))
+        (%lay-new-page s)
+        s))))
+
+($define! %lay-code-cols 77)
+
+($define! %lay-last-space
+  ($lambda (text i)
+    ($if (<=? i 0)
+      0
+      ($if (= (char->integer (string-ref text (- i 1))) 32)
+        i
+        (%lay-last-space text (- i 1))))))
+
+($define! %lay-chunks
+  ($lambda (text cols)
+    ($let ((n (string-length text)))
+      ($if (<=? n cols)
+        (list text)
+        ($let ((cut (%lay-last-space (substring text 0 cols) cols)))
+          ($if (= cut 0)
+            (cons (substring text 0 cols)
+              (%lay-chunks (substring text cols n) cols))
+            (cons (substring text 0 (- cut 1))
+              (%lay-chunks (string-append "  " (substring text cut n)) cols))))))))
+($define! %lay-code-chunks
+  ($lambda (text) (%lay-chunks text %lay-code-cols)))
+
+($define! %lay-code-lines
+  ($lambda (font size chunks)
+    ($if (null? chunks)
+      ()
+      (cons (list (list font size 72 (car chunks)))
+        (%lay-code-lines font size (cdr chunks))))))
+
+($define! %lay-code-block
+  ($lambda (state spec)
+    ($let ((font (car spec)) (size (cadr spec)) (text (caddr spec)))
+      ($if ($or? (equal? font 4) (equal? font 5))
+        (%lay-add-lines-block state
+          (%lay-code-lines font size (%lay-code-chunks text)))
+        (%lay-add-lines-block state
+          (list (list (list font size 72 text))))))))
+
+($define! %lay-bullet
+  ($lambda (state runs)
+    ($let ((lines (%lay-para-runs runs 449 449 90 90)))
+      ($if (null? lines)
+        state
+        (%lay-add-lines-block state
+          (cons (cons (list 1 11 78 "\\225") (car lines))
+                (cdr lines)))))))
+
+; --- source, templates, examples --------------------------------------------
+; These take plain text, not PDF string text, so they escape it here.
+
+($define! %lay-esc-go
+  ($lambda (cs acc)
+    ($if (null? cs) (list->string (reverse acc))
+      ($let ((n (char->integer (car cs))))
+        ($if ($or? (= n 40) (= n 41) (= n 92))
+          (%lay-esc-go (cdr cs) (cons (car cs) (cons #\\ acc)))
+          ($if (< n 127)
+            (%lay-esc-go (cdr cs) (cons (car cs) acc))
+            (%lay-esc-go (cdr cs) (append (%lay-octal n) acc))))))))
+; WinAnsi codes, last character first; a character with no code stops the build
+($define! %lay-octal
+  ($lambda (n)
+    ($if (= n 167) (reverse (string->list "\\247"))
+      ($if (= n 8217) (reverse (string->list "\\222"))
+        ($if (= n 8212) (reverse (string->list "\\227"))
+          (car n))))))
+($define! %lay-esc ($lambda (s) (%lay-esc-go (string->list s) ())))
+
+($define! %lay-room-for
+  ($lambda (state points)
+    ($if (< (- (car state) points) 80) (%lay-new-page state) state)))
+($define! %lay-src-x 82)
+($define! %lay-src-cols 84)
+($define! %lay-small-line
+  ($lambda (state runs)
+    ($let ((s (%lay-room-for state 0)))
+      (list (- (car s) 11)
+        (cons (list ($quote line) (car s) runs) (cadr s))
+        (caddr s)))))
+($define! %lay-src-chunks
+  ($lambda (state chunks)
+    ($if (null? chunks) state
+      (%lay-src-chunks
+        (%lay-small-line state (list (list 4 9 %lay-src-x (%lay-esc (car chunks)))))
+        (cdr chunks)))))
+($define! %lay-src-lines
+  ($lambda (state lines)
+    ($if (null? lines) state
+      (%lay-src-lines
+        (%lay-src-chunks state (%lay-chunks (car lines) %lay-src-cols))
+        (cdr lines)))))
+($define! %lay-src
+  ($lambda (state lines)
+    ($let ((n (length lines)))
+      (%lay-pad
+        (%lay-src-lines (%lay-room-for (%lay-pad state 1) (* 11 (- ($if (< n 5) n 4) 1))) lines)
+        3))))
+
+; An example: the expression, the arrow of section 1.3.6, and the answer.
+($define! %lay-ex-last
+  ($lambda (state text rhs)
+    ($let* ((x (+ %lay-src-x (* (string-length text) 27/5) 12))
+            (lhs (list 4 9 %lay-src-x (%lay-esc text)))
+            (arrow ($lambda (x) (list (list 6 9 x "\\336") (list 4 9 (+ x 14) (%lay-esc rhs))))))
+      ($if (<= (+ x 14 (* (string-length rhs) 27/5)) 523)
+        (%lay-small-line state (cons lhs (arrow x)))
+        (%lay-ex-under (%lay-small-line state (list lhs)) (%lay-chunks rhs 78))))))
+($define! %lay-ex-under
+  ($lambda (state chunks)
+    (%lay-src-chunks
+      (%lay-small-line state
+        (list (list 6 9 (+ %lay-src-x 12) "\\336")
+              (list 4 9 (+ %lay-src-x 26) (%lay-esc (car chunks)))))
+      (cdr chunks))))
+($define! %lay-ex-go
+  ($lambda (state chunks rhs)
+    ($if (null? (cdr chunks)) (%lay-ex-last state (car chunks) rhs)
+      (%lay-ex-go
+        (%lay-small-line state (list (list 4 9 %lay-src-x (%lay-esc (car chunks)))))
+        (cdr chunks) rhs))))
+($define! %lay-ex
+  ($lambda (state lhs rhs)
+    ($let ((chunks lhs))
+      (%lay-ex-go (%lay-room-for state (* 11 (- (length chunks) 1))) chunks rhs))))
+
+; A template follows section 1.3.4: the name is literal text, an operand of an
+; operative is in angle brackets, an argument of an applicative is in italics.
+($define! %lay-template-go
+  ($lambda (cs word x acc)
+    ($if (null? cs) (reverse (car (%lay-template-word word x acc)))
+      ($let* ((c (car cs)) (n (char->integer c)))
+        ($if ($or? (= n 32) (= n 40) (= n 41) (= n 10216) (= n 10217))
+          ($let* ((r (%lay-template-word word x acc)) (x (cdr r)) (acc (car r)))
+            ($if (= n 32) (%lay-template-go (cdr cs) () (+ x 5) acc)
+              ($let* ((run ($if (= n 40) (list 4 10 x "\\(")
+                             ($if (= n 41) (list 4 10 x "\\)")
+                               (list 6 10 x ($if (= n 10216) "\\341" "\\361")))))
+                      (w (width (car run) 10 (cadddr run))))
+                (%lay-template-go (cdr cs) () (+ x w) (cons run acc)))))
+          (%lay-template-go (cdr cs) (cons c word) x acc))))))
+($define! %lay-template-word
+  ($lambda (word x acc)
+    ($if (null? word) (cons acc x)
+      ; the first word, after at most a parenthesis, is the name
+      ($let* ((name? ($if (null? acc) #t (null? (cdr acc))))
+              (literal? ($or? name? (= (char->integer (car word)) 46)))
+              (font ($if literal? 4 3))
+              (size ($if literal? 10 11))
+              (text (%lay-esc (list->string (reverse word)))))
+        (cons (cons (list font size x text) acc) (+ x (width font size text)))))))
+
+($define! %lay-h3
+  ($lambda (state number title)
+    ($let ((s (%lay-room-for (%lay-pad state 9) 70)))
+      (%lay-add-head s
+        (list (list 2 11 72 number)
+          (list 4 11 (+ 84 (width 2 11 number)) title))
+        3 (list number title)))))
+
+; --- front matter -----------------------------------------------------------
+
+; Answers () for a block that %lay-block handles.
+($define! %lay-new-block
+  ($lambda (state block prev)
+    ($let ((tag (car block)))
+      ($if (eq? tag ($quote src)) (%lay-src state (cdr block))
+        ($if (eq? tag ($quote ex)) (%lay-ex ($if (eq? prev ($quote ex)) state (%lay-pad state 2)) (cadr block) (caddr block))
+          ($if (eq? tag ($quote fine))
+            (%lay-pad
+              (%lay-add-lines-block (%lay-pad state 2) (%lay-para-runs (cdr block) 450 450 72 72))
+              0)
+            ($if (eq? tag ($quote template))
+              (%lay-add-line state (%lay-template-go (string->list (cadr block)) () 82 ()))
+              ($if (eq? tag ($quote h3)) (%lay-h3 state (cadr block) (caddr block))
+                (%lay-front-block state block prev)))))))))
+($define! %lay-front-block
+  ($lambda (state block prev)
+    ($let ((tag (car block)))
+      ($if (eq? tag ($quote toc)) (apply %lay-toc-line (cons state (cdr block)))
+        ($if (eq? tag ($quote down)) (list (- (car state) (cadr block)) (cadr state) (caddr state))
+          ($if (eq? tag ($quote center))
+            (%lay-add-line state
+              (list (list (cadr block) (caddr block)
+                (%lay-center (cadr block) (caddr block) (cadddr block)) (cadddr block))))
+            ($if (eq? tag ($quote narrow))
+              (%lay-add-lines-block state (%lay-para-runs (cdr block) 355 355 120 120))
+              ($if (eq? tag ($quote newpage)) (%lay-new-page state)
+                ()))))))))
+
+; The contents: bold sections, and leaders on one grid for the rest.
+($define! %lay-dots
+  ($lambda (n) ($if (<= n 0) "" (string-append " ." (%lay-dots (- n 1))))))
+($define! %lay-toc-line
+  ($lambda (state level text page)
+    ($let* ((p (number->string page))
+            (right (list ($if (= level 1) 2 1) 10 (- 523 (width ($if (= level 1) 2 1) 10 p)) p)))
+      ($if (= level 1)
+        (%lay-add-line (%lay-skip state 5) (list (list 2 10 72 text) right))
+        ($let* ((x ($if (= level 2) 90 112))
+                (runs ($if (pair? text)
+                        (list (list 1 10 x (car text))
+                          (list 4 9 (+ x 8 (width 1 10 (car text))) (cadr text)))
+                        (list (list 1 10 x text))))
+                (end ($if (pair? text)
+                       (+ x 14 (width 1 10 (car text)) (width 4 9 (cadr text)))
+                       (+ x 6 (width 1 10 text))))
+                (n (floor (/ (- 515 end) 5))))
+          (%lay-small-line state
+            (append runs (list (list 1 10 (- 515 (* n 5)) (%lay-dots n)) right))))))))
+
+($define! %lay-block
+  ($lambda (state block prev)
+    ($let ((tag (car block)))
+      ($if (eq? tag ($quote code))
+        ($let ((spec (%lay-code-spec block)))
+          (%lay-code-block
+            ($if (eq? prev ($quote code)) state (%lay-skip state 5))
+            spec))
+        ($if (eq? tag ($quote p))
+          ($let ((s ($if (eq? prev ($quote p))
+                        state
+                        ($if (eq? prev ($quote bullet))
+                          (%lay-skip state 3)
+                          ($if (eq? prev ($quote code))
+                            (%lay-skip state 4)
+                            state))))
+                 (fi ($if (eq? prev ($quote p)) 90 72))
+                 (fw ($if (eq? prev ($quote p)) 432 450)))
+            (%lay-add-lines-block s
+              (%lay-para-runs (cdr block) fw 450 fi 72)))
+          ($if (eq? tag ($quote bullet))
+            (%lay-bullet
+              ($if ($or? (eq? prev ($quote p)) (eq? prev ($quote bullet)) (eq? prev ($quote code)))
+                (%lay-skip state 3)
+                state)
+              (cdr block))
+            ($if (eq? tag ($quote blank))
+              (%lay-advance state 1)
+              ($if (eq? tag ($quote title))
+                (%lay-add-line state
+                  (list (list 2 17 (%lay-center 2 17 (cadr block)) (cadr block))))
+                ($if (eq? tag ($quote subtitle))
+                  (%lay-add-line state
+                    (list (list 1 12 (%lay-center 1 12 (cadr block)) (cadr block))))
+                  ($if (eq? tag ($quote small))
+                    (%lay-add-line state
+                      (list (list 1 10 (%lay-center 1 10 (cadr block)) (cadr block))))
+                    ($if (eq? tag ($quote h1))
+                      (%lay-pad
+                        (%lay-add-head (%lay-before-heading state prev 6)
+                          (list (list 2 14 72 (cadr block))) 1 (cadr block))
+                        6)
+                      ($if (eq? tag ($quote h2))
+                        (%lay-pad
+                          (%lay-add-head (%lay-before-heading state prev 5)
+                            (list (list 2 12 72 (cadr block))) 2 (cadr block))
+                          4)
+                        state))))))))))))
+
+($define! %lay-blocks
+  ($lambda (state blocks prev)
+    ($if (null? blocks)
+      state
+      ($let ((new (%lay-new-block state (car blocks) prev)))
+        (%lay-blocks ($if (null? new) (%lay-block state (car blocks) prev) new)
+          (cdr blocks) (car (car blocks)))))))
+
+($define! %lay-page-marks
+  ($lambda (page n title subtitle)
+    ($let ((txt (number->string n)))
+      ($let ((numline (list ($quote line) 50
+                        (list (list 1 10 (- 595/2 (/ (width 1 10 txt) 2)) txt)))))
+        (append page (list numline))))))
+
+($define! %lay-mark-pages
+  ($lambda (pages n title subtitle)
+    ($if (null? pages)
+      ()
+      (cons (%lay-page-marks (car pages) n title subtitle)
+        (%lay-mark-pages (cdr pages) (+ n 1) title subtitle)))))
+
+($define! %lay-pages
+  ($lambda (blocks)
+    ($let ((state (%lay-blocks (list 772 () ()) blocks ($quote start))))
+      ($if (null? (cadr state))
+        (reverse (caddr state))
+        (reverse (cons (reverse (cadr state)) (caddr state)))))))
+
+; (toc level text page) for each heading; page counts from first
+($define! %lay-toc-page
+  ($lambda (lines page rest)
+    ($if (null? lines) rest
+      ($let ((l (car lines)))
+        ($if ($and? (eq? (car l) ($quote line)) (pair? (cdddr l)))
+          (cons (list ($quote toc) (car (cadddr l)) (cadr (cadddr l)) page)
+            (%lay-toc-page (cdr lines) page rest))
+          (%lay-toc-page (cdr lines) page rest))))))
+($define! %lay-toc
+  ($lambda (pages page)
+    ($if (null? pages) ()
+      (%lay-toc-page (car pages) page (%lay-toc (cdr pages) (+ page 1))))))
+
+; The contents take the same room whatever numbers they hold, so they are laid
+; out once to count their pages and once more with the right numbers.
+($define! layout-report
+  ($lambda (title subtitle front body)
+    ($let* ((front (%lay-pages front)) (body (%lay-pages body))
+            (contents ($lambda (first)
+              (%lay-pages (cons ($quote (h1 "Contents")) (%lay-toc body first)))))
+            (skip (+ 1 (length front) (length (contents 1)))))
+      (%lay-mark-pages (append front (append (contents skip) body)) 1 title subtitle))))

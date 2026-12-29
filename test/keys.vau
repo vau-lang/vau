@@ -1,0 +1,28 @@
+; keys.vau checks: every key has words, every word has a key, and both are read alike.
+($let ()
+  ($define! rows ($lambda (table place) (cdr (assoc place table))))
+  ($define! has? ($lambda (x xs) (pair? (filter ($lambda (y) (eq? x y)) xs))))
+  ; The places a person reads about; flow is an older view.
+  ($define! places (map car key-words))
+  ($define! done ($lambda (place) (map cadr (rows keymap place))))
+  ($define! told ($lambda (place) (map car (rows key-words place))))
+  ; A command may be told of in a place looked in later, such as quit.
+  ($define! untold
+    (apply append
+      (map ($lambda (place)
+             (filter ($lambda (c) (not? ($or? (has? c (told place)) (has? c (told ($quote any)))))) (done place)))
+        places)))
+  ($define! keyless
+    (apply append (map ($lambda (place) (filter ($lambda (c) (not? (has? c (done place)))) (told place))) places)))
+  (list
+    (list ($quote every-key-has-words) (null? untold))
+    (list ($quote every-word-has-a-key) (null? keyless))
+    (list ($quote legend)
+      (and? (equal? (key-legend keymap ($quote (desk)) ($quote (go swap ("choose" up down) back)))
+              "⏎ go there  ⌘s swap panes  ↑/↓ choose  esc clear, then close")
+            ; A key that an earlier place takes is passed over.
+            (equal? (key-legend keymap ($quote (card any)) ($quote (turn ask))) "tab turn back  a ask which call is wrong")))
+    (list ($quote page)
+      (equal? (key-page ($quote (card)))
+        "card\n  ↑ k             choose up\n  ↓ j             choose down\n  → l ⏎           in\n  ← h             out\n  tab esc         turn back"))
+    (list ($quote still-held) (null? (open-why key-legend)))))

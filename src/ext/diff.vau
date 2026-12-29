@@ -1,0 +1,876 @@
+; diff.vau -- exact differentiation of vau forms, forward and reverse.
+;
+; Records are ordinary tagged lists, admitted by structural predicates, the
+; same scheme as peval placeholders: (dual value tangent), (reverse value grads).
+; No sealed type, no type partition, no new evaluator case or host primitive.
+;
+; Forward mode ($diff, $derivative, $gradient): the form is evaluated in a
+; child environment where + - * / are exact dual arithmetic.
+;
+; Reverse mode ($reverse): the form is evaluated through a small form-walk
+; that records core trace records (make-trace: op, form, result) in a tape
+; and accumulates adjoints in a plain symbol-to-cell table.  The backward pass
+; walks the tape newest first; leaves and temporaries are symbols, not nodes.
+
+($provide!
+ (dual? make-dual dual-value dual-tangent
+  dual+ dual- dual* dual/
+  $diff $derivative $gradient
+  reverse? reverse-value reverse-grads $reverse reverse-run
+  derive-form $derive derive-gradient
+  matmul transpose scale sum mean relu softmax sigmoid tanh mse cross-entropy)
+
+  ($define! %bad ($lambda () (car 1)))
+
+  ($define! reverse-run
+    ($lambda (form bindings)
+      (eval (list $reverse form bindings) (get-current-environment))))
+
+  ; ---- tensor values: nested lists of exact numbers, scalar = number ----
+
+  ($define! %vmap
+    ($lambda (f t)
+      ($if (pair? t)
+        (map ($lambda (x) (%vmap f x)) t)
+        (f t))))
+
+  ($define! %vzip
+    ($lambda (f a b)
+      ($if (pair? a)
+        ($if (pair? b)
+          (map ($lambda (x y) (%vzip f x y)) a b)
+          (map ($lambda (x) (%vzip f x b)) a))
+        ($if (pair? b)
+          (map ($lambda (y) (%vzip f a y)) b)
+          (f a b)))))
+
+  ($define! %vadd ($lambda (a b) (%vzip + a b)))
+  ($define! %vsub ($lambda (a b) (%vzip - a b)))
+  ($define! %vmul ($lambda (a b) (%vzip * a b)))
+  ($define! %vdiv ($lambda (a b) (%vzip / a b)))
+  ($define! %vneg ($lambda (a) (%vmap ($lambda (x) (- 0 x)) a)))
+  ($define! %vrecip ($lambda (a) (%vmap ($lambda (x) (/ 1 x)) a)))
+
+  ($define! %flatten
+    ($lambda (t)
+      ($cond
+        ((null? t) ())
+        ((pair? t) (apply append (map %flatten t)))
+        (#t (list t)))))
+
+  ($define! %sum-list
+    ($lambda (xs)
+      ($if (null? xs) 0 (+ (car xs) (%sum-list (cdr xs))))))
+
+  ($define! sum ($lambda (t) (%sum-list (%flatten t))))
+  ($define! mean
+    ($lambda (t) (/ (sum t) (length (%flatten t)))))
+  ($define! scale
+    ($lambda (k t) (%vmap ($lambda (x) (* k x)) t)))
+
+  ($define! %tdot
+    ($lambda (a b) (%sum-list (%flatten (%vzip * a b)))))
+
+  ($define! %vexp ($lambda (t) (%vmap ($lambda (x) (exp x)) t)))
+  ($define! %vlog ($lambda (t) (%vmap ($lambda (x) (log x)) t)))
+  ($define! %vsin ($lambda (t) (%vmap ($lambda (x) (sin x)) t)))
+  ($define! %vcos ($lambda (t) (%vmap ($lambda (x) (cos x)) t)))
+
+  ($define! relu
+    ($lambda (t) (%vmap ($lambda (x) ($if (> x 0) x 0)) t)))
+
+  ($define! %max-list
+    ($lambda (xs)
+      ($if (null? xs) 0
+        ($if (null? (cdr xs)) (car xs)
+          ($let ((m (%max-list (cdr xs))))
+            ($if (> (car xs) m) (car xs) m))))))
+
+  ($define! %softmax-vec
+    ($lambda (xs)
+      ($let* ((m (%max-list xs))
+              (es (map ($lambda (x) (exp (- x m))) xs))
+              (s (%sum-list es)))
+        (map ($lambda (e) (/ e s)) es))))
+
+  ($define! softmax
+    ($lambda (t)
+      ($cond
+        ((not? (pair? t)) 1)
+        ((pair? (car t)) (map softmax t))
+        (#t (%softmax-vec t)))))
+
+  ($define! %fill-like
+    ($lambda (v x)
+      ($if (pair? x)
+        (map ($lambda (y) (%fill-like v y)) x)
+        v)))
+
+  ($define! %zeros-like
+    ($lambda (x)
+      ($if (pair? x)
+        (map %zeros-like x)
+        0)))
+
+  ($define! %softmax-back-vec
+    ($lambda (g y)
+      ($let ((d (%tdot g y)))
+        (%vmul y (%vsub g (%fill-like d y))))))
+
+  ($define! %softmax-back
+    ($lambda (g y)
+      ($cond
+        ((not? (pair? y)) 0)
+        ((pair? (car y))
+         (map ($lambda (gg yy) (%softmax-back gg yy)) g y))
+        (#t (%softmax-back-vec g y)))))
+
+  ($define! sigmoid
+    ($lambda (t)
+      (%vmap ($lambda (x) (/ 1 (+ 1 (exp (- 0 x))))) t)))
+
+  ($define! tanh
+    ($lambda (t)
+      (%vmap
+        ($lambda (x)
+          ($let ((e (exp (* 2 x)))) (/ (- e 1) (+ e 1))))
+        t)))
+
+  ($define! transpose
+    ($lambda (m)
+      ($if (null? m) ()
+        ($if (null? (car m)) ()
+          (cons (map car m) (transpose (map cdr m)))))))
+
+  ($define! matmul
+    ($lambda (a b)
+      ($if (null? b) ()
+        ($if (pair? (car b))
+          ($let ((bt (transpose b)))
+            (map ($lambda (r)
+                   (map ($lambda (c) (%tdot r c)) bt))
+                 a))
+          (map ($lambda (r) (%tdot r b)) a)))))
+
+  ($define! mse
+    ($lambda (pred target)
+      ($let ((d (%vsub pred target)))
+        (/ (sum (%vmap ($lambda (x) (* x x)) d))
+           (length (%flatten pred))))))
+
+  ($define! cross-entropy
+    ($lambda (probs targets)
+      (- 0 (sum (%vzip * targets (%vlog probs))))))
+
+  ($define! %sum-all
+    ($lambda (x) ($if (pair? x) (sum x) x)))
+
+  ($define! %all-zero?
+    ($lambda (x)
+      ($if (pair? x) (%all-zero-list x)
+        ($if (number? x) (= x 0) #f))))
+
+  ($define! %all-zero-list
+    ($lambda (xs)
+      ($if (null? xs) #t
+        ($if (%all-zero? (car xs)) (%all-zero-list (cdr xs)) #f))))
+
+  ($define! %zero-grad?
+    ($lambda (g)
+      ($if (number? g) (= g 0)
+        ($if (pair? g) (%all-zero? g) #f))))
+
+  ; ---- tagged-list records ------------------------------------------------
+
+  ($define! dual?
+    ($lambda (x)
+      ($if (pair? x)
+        ($if (eq? (car x) ($quote dual))
+          ($if (finite-list? x)
+            ($if (equal? (length x) 3)
+              ($and? (number? (list-ref x 1)) (number? (list-ref x 2)))
+              #f)
+            #f)
+          #f)
+        #f)))
+
+  ($define! make-dual
+    ($lambda (value tangent)
+      ($if ($and? (number? value) (number? tangent))
+        (list ($quote dual) value tangent)
+        (%bad))))
+
+  ($define! dual-value
+    ($lambda (d)
+      ($if (dual? d) (list-ref d 1) (%bad))))
+
+  ($define! dual-tangent
+    ($lambda (d)
+      ($if (dual? d) (list-ref d 2) (%bad))))
+
+  ($define! reverse?
+    ($lambda (x)
+      ($if (pair? x)
+        ($if (eq? (car x) ($quote reverse))
+          ($if (finite-list? x) (equal? (length x) 3) #f)
+          #f)
+        #f)))
+
+  ($define! reverse-value
+    ($lambda (r)
+      ($if (reverse? r) (list-ref r 1) #f)))
+
+  ($define! reverse-grads
+    ($lambda (r)
+      ($if (reverse? r) (list-ref r 2) #f)))
+
+  ; ---- forward mode: exact dual arithmetic --------------------------------
+
+  ($define! %coerce
+    ($lambda (x)
+      ($if (dual? x)
+        (list (list-ref x 1) (list-ref x 2))
+        ($if (number? x) (list x 0) (%bad)))))
+
+  ($define! %dadd
+    ($lambda (a b)
+      ($let ((x (%coerce a))
+             (y (%coerce b)))
+        (list ($quote dual)
+              (+ (car x) (car y))
+              (+ (cadr x) (cadr y))))))
+
+  ($define! %dsub
+    ($lambda (a b)
+      ($let ((x (%coerce a))
+             (y (%coerce b)))
+        (list ($quote dual)
+              (- (car x) (car y))
+              (- (cadr x) (cadr y))))))
+
+  ($define! %dmul
+    ($lambda (a b)
+      ($let ((x (%coerce a))
+             (y (%coerce b)))
+        (list ($quote dual)
+              (* (car x) (car y))
+              (+ (* (cadr x) (car y))
+                 (* (car x) (cadr y)))))))
+
+  ($define! %ddiv
+    ($lambda (a b)
+      ($let ((x (%coerce a))
+             (y (%coerce b)))
+        ($let ((d (* (car y) (car y))))
+          (list ($quote dual)
+                (/ (car x) (car y))
+                (/ (- (* (cadr x) (car y))
+                      (* (car x) (cadr y)))
+                   d))))))
+
+  ($define! %fold
+    ($lambda (f z xs)
+      ($if (null? xs) z
+        (%fold f (f z (car xs)) (cdr xs)))))
+
+  ($define! %as-dual
+    ($lambda (x)
+      ($let ((p (%coerce x)))
+        (list ($quote dual) (car p) (cadr p)))))
+
+  ($define! dual+
+    ($lambda args
+      (%fold %dadd (make-dual 0 0) args)))
+
+  ($define! dual*
+    ($lambda args
+      (%fold %dmul (make-dual 1 0) args)))
+
+  ($define! dual-
+    ($lambda args
+      ($if (null? args)
+        (%bad)
+        ($if (null? (cdr args))
+          (%dsub (make-dual 0 0) (car args))
+          (%fold %dsub (%as-dual (car args)) (cdr args))))))
+
+  ($define! dual/
+    ($lambda args
+      ($if (null? args)
+        (%bad)
+        ($if (null? (cdr args))
+          (%ddiv (make-dual 1 0) (car args))
+          (%fold %ddiv (%as-dual (car args)) (cdr args))))))
+
+  ($define! %bind-ops
+    ($lambda (de)
+      ($sequence
+        (eval (list $define! ($quote +) dual+) de)
+        (eval (list $define! ($quote -) dual-) de)
+        (eval (list $define! ($quote *) dual*) de)
+        (eval (list $define! ($quote /) dual/) de))))
+
+  ($define! %tangent-at
+    ($lambda (j i) ($if (= j i) 1 0)))
+
+  ($define! %bind-vars
+    ($lambda (de vars points j i)
+      ($if (null? vars)
+        #inert
+        ($sequence
+          (eval (list $define! (car vars)
+                       (list ($quote $quote)
+                             (make-dual (car points) (%tangent-at j i))))
+                de)
+          (%bind-vars de (cdr vars) (cdr points) (+ j 1) i)))))
+
+  ($define! %args-at
+    ($lambda (points j i)
+      ($if (null? points)
+        ()
+        (cons (make-dual (car points) (%tangent-at j i))
+              (%args-at (cdr points) (+ j 1) i)))))
+
+  ($define! %lambda-form?
+    ($lambda (form)
+      ($if (pair? form) (eq? (car form) ($quote $lambda)) #f)))
+
+  ($define! %pass
+    ($lambda (form env vars points i)
+      ($let ((de (make-environment env)))
+        (%bind-ops de)
+        (%bind-vars de vars points 0 i)
+        ($if (%lambda-form? form)
+          (apply (eval form de) (%args-at points 0 i))
+          (eval form de)))))
+
+  ($define! %range
+    ($lambda (n)
+      ($if (= n 0) ()
+        (append (%range (- n 1)) (list (- n 1))))))
+
+  ($define! $diff
+    ($vau (form var point) env
+      ($if (symbol? var)
+        ($let ((pointv (eval point env)))
+          (%pass form env (list var) (list pointv) 0))
+        (%bad))))
+
+  ($define! $derivative
+    ($vau (form var point) env
+      (dual-tangent (eval (list $diff form var point) env))))
+
+  ($define! $gradient
+    ($vau (form bindings) env
+      ($if (null? bindings)
+        (%bad)
+        ($let ((vars (map car bindings))
+               (points (map ($lambda (b) (eval (cadr b) env)) bindings)))
+          (map ($lambda (i)
+                 (dual-tangent (%pass form env vars points i)))
+               (%range (length bindings)))))))
+
+  ; ---- reverse mode over core trace records -------------------------------
+
+  ($define! %tape (cons () ()))
+  ($define! %grads (cons () ()))
+  ($define! %counter (cons 0 ()))
+
+  ($define! %fresh
+    ($lambda ()
+      ($let ((n (+ (car %counter) 1)))
+        ($sequence
+          (set-car! %counter n)
+          (string->symbol (string-append "%r" (number->string n)))))))
+
+  ($define! %tape-push!
+    ($lambda (tr)
+      ($sequence
+        (set-car! %tape (cons tr (car %tape)))
+        #inert)))
+
+  ($define! %grad-entry
+    ($lambda (sym)
+      ($letrec ((go ($lambda (xs)
+                      ($if (null? xs) #f
+                        ($if (eq? (caar xs) sym) (cdar xs)
+                          (go (cdr xs)))))))
+        (go (car %grads)))))
+
+  ($define! %gadd
+    ($lambda (old delta)
+      ($if (number? old)
+        ($if (= old 0) delta (%vadd old delta))
+        ($if (number? delta)
+          ($if (= delta 0) old (%vadd old delta))
+          (%vadd old delta)))))
+
+  ($define! %grad-add!
+    ($lambda (sym delta)
+      ($if (symbol? sym)
+        ($let ((cell (%grad-entry sym)))
+          ($if (pair? cell)
+            ($sequence (set-car! cell (%gadd (car cell) delta)) #inert)
+            ($sequence
+              (set-car! %grads
+                (cons (cons sym (cons delta ())) (car %grads)))
+              #inert)))
+        #inert)))
+
+  ($define! %grad-get
+    ($lambda (sym)
+      ($let ((cell (%grad-entry sym)))
+        ($if (pair? cell) (car cell) 0))))
+
+  ($define! %adj-add!
+    ($lambda (sym val delta)
+      (%grad-add! sym
+        ($if (number? val) (%sum-all delta) delta))))
+
+  ($define! %bind-value
+    ($lambda (env sym val)
+      ($sequence
+        (eval (list $define! sym (list $quote val)) env)
+        #inert)))
+
+  ($define! %slot
+    ($lambda (value name) (cons value name)))
+
+  ($define! %slot-value ($lambda (s) (car s)))
+  ($define! %slot-name ($lambda (s) (cdr s)))
+
+  ; binary lift: one core trace record, one fresh symbol for the result
+  ($define! %bin
+    ($lambda (op a b value)
+      ($let ((t (%fresh)))
+        (%grad-add! t 0)
+        (%tape-push!
+          (make-trace op
+            (list t (%slot-name a) (%slot-value a)
+                    (%slot-name b) (%slot-value b))
+            value))
+        (%slot value t))))
+
+  ($define! %un
+    ($lambda (op a value)
+      ($let ((t (%fresh)))
+        (%grad-add! t 0)
+        (%tape-push!
+          (make-trace op
+            (list t (%slot-name a) (%slot-value a))
+            value))
+        (%slot value t))))
+
+  ($define! %eval-args
+    ($lambda (terms env)
+      ($if (null? terms) ()
+        (cons (%fwd (car terms) env) (%eval-args (cdr terms) env)))))
+
+  ($define! %fwd-seq
+    ($lambda (terms env)
+      ($if (null? terms) (%slot #inert #f)
+        ($if (null? (cdr terms)) (%fwd (car terms) env)
+          ($sequence (%fwd (car terms) env) (%fwd-seq (cdr terms) env))))))
+
+  ($define! %plus-slots
+    ($lambda (slots)
+      ($if (null? slots) (%slot 0 #f)
+        ($if (null? (cdr slots)) (car slots)
+          (%plus-slots
+            (cons (%bin ($quote +) (car slots) (cadr slots)
+                        (%vadd (%slot-value (car slots)) (%slot-value (cadr slots))))
+                  (cddr slots)))))))
+
+  ($define! %times-slots
+    ($lambda (slots)
+      ($if (null? slots) (%slot 1 #f)
+        ($if (null? (cdr slots)) (car slots)
+          (%times-slots
+            (cons (%bin ($quote *) (car slots) (cadr slots)
+                        (%vmul (%slot-value (car slots)) (%slot-value (cadr slots))))
+                  (cddr slots)))))))
+
+  ($define! %minus-slots
+    ($lambda (slots)
+      ($if (null? slots) (%bad)
+        ($if (null? (cdr slots))
+          (%un ($quote -) (car slots) (%vneg (%slot-value (car slots))))
+          (%minus-go (car slots) (cdr slots))))))
+
+  ($define! %minus-go
+    ($lambda (acc rest)
+      ($if (null? rest) acc
+        (%minus-go
+          (%bin ($quote -) acc (car rest)
+                (%vsub (%slot-value acc) (%slot-value (car rest))))
+          (cdr rest)))))
+
+  ($define! %div-slots
+    ($lambda (slots)
+      ($if (null? slots) (%bad)
+        ($if (null? (cdr slots))
+          (%un ($quote /) (car slots) (%vrecip (%slot-value (car slots))))
+          (%div-go (car slots) (cdr slots))))))
+
+  ($define! %div-go
+    ($lambda (acc rest)
+      ($if (null? rest) acc
+        (%div-go
+          (%bin ($quote /) acc (car rest)
+                (%vdiv (%slot-value acc) (%slot-value (car rest))))
+          (cdr rest)))))
+
+  ($define! %unary-slot
+    ($lambda (op term env)
+      ($let ((a (%fwd term env)))
+        ($cond
+          ((eq? op ($quote exp))
+            (%un op a (%vexp (%slot-value a))))
+          ((eq? op ($quote log))
+            (%un op a (%vlog (%slot-value a))))
+          ((eq? op ($quote sin))
+            (%un op a (%vsin (%slot-value a))))
+          ((eq? op ($quote cos))
+            (%un op a (%vcos (%slot-value a))))
+          (#t (%bad))))))
+
+  ($define! %bin-form
+    ($lambda (op f form env)
+      ($let* ((a (%fwd (cadr form) env))
+              (b (%fwd (caddr form) env)))
+        (%bin op a b (f (%slot-value a) (%slot-value b))))))
+
+  ($define! %un-form
+    ($lambda (op f form env)
+      ($let ((a (%fwd (cadr form) env)))
+        (%un op a (f (%slot-value a))))))
+
+  ($define! %fwd-let
+    ($lambda (bindings body env sequential?)
+      ($let ((child (make-environment env)))
+        ($letrec ((go
+                   ($lambda (bs)
+                     ($if (null? bs)
+                       (%fwd-seq body child)
+                       ($if (pair? (car bs))
+                         ($let* ((name (car (car bs)))
+                                 (rhs (cadr (car bs)))
+                                 (slot ($if sequential?
+                                         (%fwd rhs child)
+                                         (%fwd rhs env))))
+                           (%grad-add! name 0)
+                           ($if ($and? (symbol? (%slot-name slot))
+                                       (not? (eq? (%slot-name slot) name)))
+                             (%tape-push!
+                               (make-trace ($quote alias)
+                                 (list name (%slot-name slot) 0 0)
+                                 #inert))
+                             #inert)
+                           (%bind-value child name (%slot-value slot))
+                           (go (cdr bs)))
+                         (%bad))))))
+          (go bindings)))))
+
+  ($define! %fwd-form
+    ($lambda (form env)
+      ($let ((head (car form)))
+        ($cond
+          ((eq? head ($quote $quote)) (%slot (cadr form) #f))
+          ((eq? head ($quote $if))
+            ($let ((test (%fwd (cadr form) env)))
+              ($if (%slot-value test)
+                (%fwd (caddr form) env)
+                (%fwd (cadddr form) env))))
+          ((eq? head ($quote $sequence))
+            (%fwd-seq (cdr form) env))
+          ((eq? head ($quote $let))
+            (%fwd-let (cadr form) (cddr form) env #f))
+          ((eq? head ($quote $let*))
+            (%fwd-let (cadr form) (cddr form) env #t))
+          ((eq? head ($quote +)) (%plus-slots (%eval-args (cdr form) env)))
+          ((eq? head ($quote -)) (%minus-slots (%eval-args (cdr form) env)))
+          ((eq? head ($quote *)) (%times-slots (%eval-args (cdr form) env)))
+          ((eq? head ($quote /)) (%div-slots (%eval-args (cdr form) env)))
+          ((eq? head ($quote exp)) (%unary-slot head (cadr form) env))
+          ((eq? head ($quote log)) (%unary-slot head (cadr form) env))
+          ((eq? head ($quote sin)) (%unary-slot head (cadr form) env))
+          ((eq? head ($quote cos)) (%unary-slot head (cadr form) env))
+          ((eq? head ($quote transpose)) (%un-form head transpose form env))
+          ((eq? head ($quote sum)) (%un-form head sum form env))
+          ((eq? head ($quote mean)) (%un-form head mean form env))
+          ((eq? head ($quote relu)) (%un-form head relu form env))
+          ((eq? head ($quote softmax)) (%un-form head softmax form env))
+          ((eq? head ($quote sigmoid)) (%un-form head sigmoid form env))
+          ((eq? head ($quote tanh)) (%un-form head tanh form env))
+          ((eq? head ($quote scale)) (%bin-form head scale form env))
+          ((eq? head ($quote matmul)) (%bin-form head matmul form env))
+          ((eq? head ($quote mse)) (%bin-form head mse form env))
+          ((eq? head ($quote cross-entropy))
+           (%bin-form head cross-entropy form env))
+          (#t (%bad))))))
+
+  ($define! %fwd
+    ($lambda (term env)
+      ($cond
+        ((number? term) (%slot term #f))
+        ((symbol? term) (%slot (eval term env) term))
+        ((pair? term) (%fwd-form term env))
+        (#t (%slot (eval term env) #f)))))
+
+  ($define! %back-trace
+    ($lambda (tr)
+      ($let* ((op (trace-op tr))
+              (form (trace-form tr))
+              (result (trace-result tr))
+              (target (car form))
+              (g (%grad-get target)))
+        ($if (%zero-grad? g)
+          #inert
+          ($cond
+            ((eq? op ($quote +))
+              ($sequence
+                (%adj-add! (list-ref form 1) (list-ref form 2) g)
+                (%adj-add! (list-ref form 3) (list-ref form 4) g)))
+            ((eq? op ($quote -))
+              ($if (equal? (length form) 5)
+                ($sequence
+                  (%adj-add! (list-ref form 1) (list-ref form 2) g)
+                  (%adj-add! (list-ref form 3) (list-ref form 4) (%vneg g)))
+                (%adj-add! (list-ref form 1) (list-ref form 2) (%vneg g))))
+            ((eq? op ($quote *))
+              ($let ((av (list-ref form 2))
+                     (bv (list-ref form 4)))
+                ($sequence
+                  (%adj-add! (list-ref form 1) av (%vmul g bv))
+                  (%adj-add! (list-ref form 3) bv (%vmul g av)))))
+            ((eq? op ($quote /))
+              ($if (equal? (length form) 5)
+                ($let ((av (list-ref form 2))
+                       (bv (list-ref form 4)))
+                  ($sequence
+                    (%adj-add! (list-ref form 1) av (%vdiv g bv))
+                    (%adj-add! (list-ref form 3) bv
+                      (%vneg (%vdiv (%vmul g av) (%vmul bv bv))))))
+                ($let ((av (list-ref form 2)))
+                  (%adj-add! (list-ref form 1) av
+                    (%vneg (%vdiv g (%vmul av av)))))))
+            ((eq? op ($quote scale))
+              ($let ((av (list-ref form 2))
+                     (bv (list-ref form 4)))
+                ($sequence
+                  (%adj-add! (list-ref form 1) av (%sum-all (%vmul g bv)))
+                  (%adj-add! (list-ref form 3) bv (scale av g)))))
+            ((eq? op ($quote sum))
+              (%adj-add! (list-ref form 1) (list-ref form 2)
+                         (%fill-like g (list-ref form 2))))
+            ((eq? op ($quote mean))
+              ($let ((av (list-ref form 2)))
+                (%adj-add! (list-ref form 1) av
+                  (%fill-like (/ g (length (%flatten av))) av))))
+            ((eq? op ($quote relu))
+              ($let ((av (list-ref form 2)))
+                (%adj-add! (list-ref form 1) av
+                  (%vzip ($lambda (gg aa) ($if (> aa 0) gg 0)) g av))))
+            ((eq? op ($quote exp))
+              (%adj-add! (list-ref form 1) (list-ref form 2) (%vmul g result)))
+            ((eq? op ($quote log))
+              (%adj-add! (list-ref form 1) (list-ref form 2)
+                         (%vdiv g (list-ref form 2))))
+            ((eq? op ($quote sin))
+              (%adj-add! (list-ref form 1) (list-ref form 2)
+                         (%vmul g (%vcos (list-ref form 2)))))
+            ((eq? op ($quote cos))
+              (%adj-add! (list-ref form 1) (list-ref form 2)
+                         (%vneg (%vmul g (%vsin (list-ref form 2))))))
+            ((eq? op ($quote sigmoid))
+              ($let ((av (list-ref form 2))
+                     (y result))
+                (%adj-add! (list-ref form 1) av
+                  (%vmul g (%vmul y (%vmap ($lambda (v) (- 1 v)) y))))))
+            ((eq? op ($quote tanh))
+              ($let ((av (list-ref form 2))
+                     (y result))
+                (%adj-add! (list-ref form 1) av
+                  (%vmul g (%vmap ($lambda (v) (- 1 (* v v))) y)))))
+            ((eq? op ($quote transpose))
+              (%adj-add! (list-ref form 1) (list-ref form 2)
+                         (transpose g)))
+            ((eq? op ($quote softmax))
+              (%adj-add! (list-ref form 1) (list-ref form 2)
+                         (%softmax-back g result)))
+            ((eq? op ($quote matmul))
+              ($let* ((av (list-ref form 2))
+                      (bv (list-ref form 4))
+                      (is-vec ($if (pair? bv)
+                                 (not? (pair? (car bv)))
+                                 #f)))
+                ($if is-vec
+                  ($sequence
+                    (%grad-add! (list-ref form 1)
+                      (map ($lambda (gi)
+                             (map ($lambda (bj) (* gi bj)) bv))
+                           g))
+                    (%adj-add! (list-ref form 3) bv
+                      (map ($lambda (row) (%tdot row g))
+                           (transpose av))))
+                  ($sequence
+                    (%grad-add! (list-ref form 1)
+                                (matmul g (transpose bv)))
+                    (%grad-add! (list-ref form 3)
+                                (matmul (transpose av) g))))))
+            ((eq? op ($quote mse))
+              ($let* ((av (list-ref form 2))
+                      (bv (list-ref form 4))
+                      (diff (%vsub av bv))
+                      (n (length (%flatten av)))
+                      (k (/ (* 2 g) n)))
+                ($sequence
+                  (%adj-add! (list-ref form 1) av (scale k diff))
+                  (%adj-add! (list-ref form 3) bv (scale (- 0 k) diff)))))
+            ((eq? op ($quote cross-entropy))
+              ($let ((av (list-ref form 2))
+                     (bv (list-ref form 4)))
+                ($sequence
+                  (%adj-add! (list-ref form 1) av
+                    (scale (- 0 g) (%vdiv bv av)))
+                  (%adj-add! (list-ref form 3) bv
+                    (scale (- 0 g) (%vlog av))))))
+            ((eq? op ($quote alias))
+              (%grad-add! (list-ref form 1) g))
+            (#t #inert))))))
+
+  ($define! %backward!
+    ($lambda ()
+      ($letrec ((go ($lambda (xs)
+                      ($if (null? xs) #inert
+                        ($sequence
+                          (%back-trace (car xs))
+                          (go (cdr xs)))))))
+        (go (car %tape)))))
+
+  ($define! $reverse
+    ($vau (form bindings) env
+      ($if (null? bindings)
+        (%bad)
+        ($let ((valenv (make-environment env))
+              (vars (map car bindings))
+              (points (map ($lambda (b) (eval (cadr b) env)) bindings)))
+          (set-car! %tape ())
+          (set-car! %grads ())
+          (map ($lambda (v p)
+                 ($sequence
+                   (%grad-add! v 0)
+                   (%bind-value valenv v p)))
+               vars points)
+          ($let* ((body ($if (%lambda-form? form) (cddr form) (list form)))
+                  (out (%fwd-seq body valenv))
+                  (name (%slot-name out)))
+            ($if (symbol? name)
+              (%grad-add! name (%fill-like 1 (%slot-value out)))
+              #inert)
+            (%backward!)
+            (list ($quote reverse)
+                  (%slot-value out)
+                  (map ($lambda (v p)
+                         ($let ((g (%grad-get v)))
+                           ($if (%zero-grad? g)
+                             ($if (pair? p) (%zeros-like p) g)
+                             g)))
+                       vars points)))))))
+
+  ; ---- source transformation: derivative forms and derivative subroutines ----
+
+  ($define! %prod-form
+    ($lambda (args)
+      ($cond
+        ((null? args) 1)
+        ((null? (cdr args)) (car args))
+        (#t (cons ($quote *) args)))))
+
+  ($define! %derive-mul
+    ($lambda (args var)
+      ($if (null? args) 0
+        ($if (null? (cdr args)) (%derive-form (car args) var)
+          ($let ((a (car args))
+                 (rest (cdr args)))
+            (list ($quote +)
+              (list ($quote *) (%derive-form a var) (%prod-form rest))
+              (list ($quote *) a (%derive-mul rest var))))))))
+
+  ($define! %derive-form
+    ($lambda (form var)
+      ($cond
+        ((number? form) 0)
+        ((symbol? form) ($if (eq? form var) 1 0))
+        ((pair? form)
+         ($let ((h (car form))
+                (args (cdr form)))
+           ($cond
+             ((eq? h ($quote $quote)) 0)
+             ((eq? h ($quote +))
+              (cons ($quote +)
+                (map ($lambda (a) (%derive-form a var)) args)))
+             ((eq? h ($quote -))
+              ($if (null? (cdr args))
+                (list ($quote -) (%derive-form (car args) var))
+                (cons ($quote -)
+                  (map ($lambda (a) (%derive-form a var)) args))))
+             ((eq? h ($quote *)) (%derive-mul args var))
+             ((eq? h ($quote /))
+              ($if (null? (cdr args))
+                (list ($quote /)
+                  (list ($quote -) (%derive-form (car args) var))
+                  (list ($quote *) (car args) (car args)))
+                ($let ((u (car args))
+                       (v (cadr args)))
+                  (list ($quote /)
+                    (list ($quote -)
+                      (list ($quote *) (%derive-form u var) v)
+                      (list ($quote *) u (%derive-form v var)))
+                    (list ($quote *) v v)))))
+             ((eq? h ($quote exp))
+              (list ($quote *)
+                (list ($quote exp) (car args))
+                (%derive-form (car args) var)))
+             ((eq? h ($quote log))
+              (list ($quote /) (%derive-form (car args) var) (car args)))
+             ((eq? h ($quote sin))
+              (list ($quote *)
+                (list ($quote cos) (car args))
+                (%derive-form (car args) var)))
+             ((eq? h ($quote cos))
+              (list ($quote *)
+                (list ($quote -) 0 (list ($quote sin) (car args)))
+                (%derive-form (car args) var)))
+             (#t (%bad)))))
+        (#t 0))))
+
+  ($define! %pe-simp
+    ($lambda (form)
+      ($let ((r (peval form
+                   (make-environment (make-kernel-standard-environment)))))
+        ($if (residual? r) (residual-term r) r))))
+
+  ($define! derive-form
+    ($lambda (form var)
+      (%pe-simp (%derive-form form var))))
+
+  ($define! $derive
+    ($vau (form var) env
+      ($if (%lambda-form? form)
+        ($let* ((formals (cadr form))
+                (body (car (cddr form)))
+                (d (%pe-simp (%derive-form body var))))
+          (eval (list $lambda formals d) env))
+        ($let ((d (%pe-simp (%derive-form form var))))
+          (eval (list $lambda (list var) d) env)))))
+
+  ($define! derive-gradient
+    ($lambda (form var)
+      ($lambda (point)
+        ($let* ((r (reverse-run form
+                     (list (list var (list ($quote $quote) point)))))
+                (g (reverse-grads r)))
+          (car g)))))
+
+  )

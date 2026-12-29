@@ -1,0 +1,290 @@
+; guard.vau -- sets as first-class values, and conservative guarded rules.
+; A guard is a sealed value with an identity: it holds a name and a membership
+; predicate.  Distinguish guards with eq?, not by structural shape.
+; Something partly unknown is the guard of what it could still be: one member
+; is known, several are open, guard-all is no idea, guard-none is a
+; contradiction.  Learning is guard-meet.  guard-map calculates on every member.
+; guard-within? answers #t, #f, or the symbol open; $if signals an error on open,
+; so an unsettled guard cannot pick a branch.
+; A rule pairs a guard, an extension, and the existing combiner.  Admission
+; checks only the guard; on admitted operands the extension decides, and
+; outside the guard the existing combiner runs unchanged.  No snapshot, jet,
+; or fast/reference table sits between the rule and evaluation.
+
+($provide!
+ (guard? make-guard guard-name guard-predicate guard-admits?
+  guard-all guard-none guard-empty? guard-all?
+  guard-union guard-meet guard-difference guard-complement
+  guard-of guard-cases
+  guard-members guard-within? guard-map guard-text guard-show
+  rule? make-rule rule-name rule-guard rule-extension rule-base
+  rule-admits? rule-apply)
+
+  ($import! lists-module every?)
+  ($import! text-module show-with)
+
+  ($define! %member?
+    ($lambda (x xs)
+      ($if (null? xs) #f
+        ($if (equal? x (car xs)) #t
+          (%member? x (cdr xs))))))
+
+  ($define! %bad ($lambda () (car 1)))
+
+  ($define! %guard-tools (make-encapsulation-type))
+  ($define! %guard-seal (car %guard-tools))
+  ($define! %guard1? (cadr %guard-tools))
+  ($define! %guard-open (caddr %guard-tools))
+
+  ($define! guard?
+    ($lambda xs (every? %guard1? xs)))
+
+  ($define! make-guard
+    ($lambda (name pred)
+      ($if (applicative? pred)
+        (%guard-seal (list name pred #f))
+        (%bad))))
+
+  ; A finite guard keeps its members.  The empty one is always guard-none.
+  ($define! %unique
+    ($lambda (xs seen)
+      ($if (null? xs) (reverse seen)
+        (%unique (cdr xs)
+          ($if (%member? (car xs) seen) seen (cons (car xs) seen))))))
+  ($define! %finite
+    ($lambda (name xs)
+      ($let ((members (%unique xs ())))
+        ($if (null? members) guard-none
+          (%guard-seal
+            (list name ($lambda (x) (%member? x members)) members))))))
+
+  ($define! guard-name
+    ($lambda (g)
+      ($if (%guard1? g) (list-ref (%guard-open g) 0) #f)))
+
+  ($define! guard-predicate
+    ($lambda (g)
+      ($if (%guard1? g) (list-ref (%guard-open g) 1) #f)))
+
+  ; The members of a finite guard, else #f.
+  ($define! guard-members
+    ($lambda (g)
+      ($if (%guard1? g) (list-ref (%guard-open g) 2) #f)))
+
+  ($define! %keep
+    ($lambda (name g wanted h)
+      (%finite name
+        (filter ($lambda (x) (eq? (guard-admits? h x) wanted))
+                (guard-members g)))))
+  ($define! %finite?
+    ($lambda (g) (pair? (guard-members g))))
+
+  ($define! guard-admits?
+    ($lambda (g x)
+      ($if (%guard1? g)
+        ($let ((p ((guard-predicate g) x)))
+          ($if p #t #f))
+        #f)))
+
+  ($define! guard-all
+    (make-guard ($quote all) ($lambda (x) #t)))
+  ($define! guard-none
+    (%guard-seal (list ($quote none) ($lambda (x) #f) ())))
+
+  ($define! guard-empty?
+    ($lambda (g) ($if (%guard1? g) (eq? g guard-none) #f)))
+  ($define! guard-all?
+    ($lambda (g) ($if (%guard1? g) (eq? g guard-all) #f)))
+
+  ($define! %as-guard
+    ($lambda (g)
+      ($if (%guard1? g) g (%bad))))
+
+  ($define! guard-union
+    ($lambda (a b)
+      ($let ((g (%as-guard a)) (h (%as-guard b)))
+        ($cond
+          ((eq? g h) g)
+          ((eq? g guard-none) h)
+          ((eq? h guard-none) g)
+          ((eq? g guard-all) guard-all)
+          ((eq? h guard-all) guard-all)
+          (($and? (%finite? g) (%finite? h))
+            (%finite ($quote union)
+              (append (guard-members g) (guard-members h))))
+          (#t
+            (make-guard ($quote union)
+              ($lambda (x)
+                ($if (guard-admits? g x)
+                  #t
+                  (guard-admits? h x)))))))))
+
+  ($define! guard-meet
+    ($lambda (a b)
+      ($let ((g (%as-guard a)) (h (%as-guard b)))
+        ($cond
+          ((eq? g h) g)
+          ((eq? g guard-none) guard-none)
+          ((eq? h guard-none) guard-none)
+          ((eq? g guard-all) h)
+          ((eq? h guard-all) g)
+          ((%finite? g) (%keep ($quote meet) g #t h))
+          ((%finite? h) (%keep ($quote meet) h #t g))
+          (#t
+            (make-guard ($quote meet)
+              ($lambda (x)
+                ($if (guard-admits? g x)
+                  (guard-admits? h x)
+                  #f))))))))
+
+  ($define! guard-difference
+    ($lambda (a b)
+      ($let ((g (%as-guard a)) (h (%as-guard b)))
+        ($cond
+          ((eq? g guard-none) guard-none)
+          ((eq? h guard-none) g)
+          ((eq? g h) guard-none)
+          ((%finite? g) (%keep ($quote difference) g #f h))
+          (#t
+            (make-guard ($quote difference)
+              ($lambda (x)
+                ($if (guard-admits? g x)
+                  ($if (guard-admits? h x) #f #t)
+                  #f))))))))
+
+  ($define! guard-complement
+    ($lambda (a)
+      ($let ((g (%as-guard a)))
+        ($cond
+          ((eq? g guard-none) guard-all)
+          ((eq? g guard-all) guard-none)
+          (#t
+            (make-guard ($quote complement)
+              ($lambda (x)
+                ($if (guard-admits? g x) #f #t))))))))
+
+  ($define! %kind-pred
+    ($lambda (kind)
+      ($cond
+        ((eq? kind ($quote number)) ($lambda (x) (number? x)))
+        ((eq? kind ($quote string)) ($lambda (x) (string? x)))
+        ((eq? kind ($quote symbol)) ($lambda (x) (symbol? x)))
+        ((eq? kind ($quote pair)) ($lambda (x) (pair? x)))
+        ((eq? kind ($quote boolean)) ($lambda (x) (boolean? x)))
+        ((eq? kind ($quote char)) ($lambda (x) (char? x)))
+        ((eq? kind ($quote combiner)) ($lambda (x) (combiner? x)))
+        ((eq? kind ($quote operative)) ($lambda (x) (operative? x)))
+        ((eq? kind ($quote applicative)) ($lambda (x) (applicative? x)))
+        ((eq? kind ($quote environment)) ($lambda (x) (environment? x)))
+        ((eq? kind ($quote vector)) ($lambda (x) (vector? x)))
+        ((eq? kind ($quote bytevector)) ($lambda (x) (bytevector? x)))
+        ((eq? kind ($quote inert)) ($lambda (x) (inert? x)))
+        ((eq? kind ($quote ignore)) ($lambda (x) (ignore? x)))
+        (#t ($lambda (x) #f)))))
+
+  ($define! guard-of
+    ($lambda (kind)
+      (make-guard kind (%kind-pred kind))))
+
+  ($define! guard-cases
+    ($lambda vals
+      (%finite ($quote cases) vals)))
+
+  ; Is every member of a in b (#t), none (#f), or can that not be said (open)?
+  ; guard-none is a contradiction, so asking about it is an error.
+  ($define! guard-within?
+    ($lambda (a b)
+      ($let ((g (%as-guard a)) (h (%as-guard b)))
+        ($cond
+          ((eq? g guard-none) (%bad))
+          ((eq? g h) #t)
+          ((eq? h guard-all) #t)
+          ((eq? h guard-none) #f)
+          ((%finite? g)
+            ($let ((in (guard-meet g h)))
+              ($cond
+                ((eq? in guard-none) #f)
+                ((=? (length (guard-members in)) (length (guard-members g))) #t)
+                (#t ($quote open)))))
+          (($and? (%finite? h) (eq? (guard-meet h g) guard-none)) #f)
+          (#t ($quote open))))))
+
+  ($define! %choices
+    ($lambda (gs)
+      ($if (null? gs) (list ())
+        ($let ((xs (guard-members (%as-guard (car gs))))
+               (rest (%choices (cdr gs))))
+          ($if (eq? xs #f) (%bad)
+            (apply append
+              (map ($lambda (x) (map ($lambda (r) (cons x r)) rest)) xs)))))))
+
+  ; Every result of f over the members.  Finite guards only.  Each argument
+  ; varies alone: (guard-map - g g) also holds differences between members.
+  ($define! guard-map
+    ($lambda (f . gs)
+      (%finite ($quote map)
+        (map ($lambda (args) (apply f args)) (%choices gs)))))
+
+  ($define! guard-text
+    ($lambda (g show)
+      ($cond
+        ((eq? (%as-guard g) guard-none) "(nothing fits)")
+        ((eq? g guard-all) "(anything)")
+        ((%finite? g) (%text-members (guard-members g) show))
+        (#t (string-append "(any " (show (guard-name g)) ")")))))
+  ($define! %text-members
+    ($lambda (xs show)
+      ($if (null? (cdr xs)) (show (car xs))
+        (string-append (show (car xs)) " | " (%text-members (cdr xs) show)))))
+
+  ; Any value as text, with the guards inside it spelled out.
+  ($define! guard-show
+    ($lambda (x)
+      (show-with
+        ($lambda (y) ($if (guard? y) (guard-text y guard-show) "#<object>"))
+        x)))
+
+  ($define! %rule-tools (make-encapsulation-type))
+  ($define! %rule-seal (car %rule-tools))
+  ($define! %rule1? (cadr %rule-tools))
+  ($define! %rule-open (caddr %rule-tools))
+
+  ($define! rule?
+    ($lambda xs (every? %rule1? xs)))
+
+  ($define! make-rule
+    ($lambda (name guard extension base)
+      ($if (%guard1? guard)
+        ($if (applicative? extension)
+          ($if (applicative? base)
+            (%rule-seal (list name guard extension base))
+            (%bad))
+          (%bad))
+        (%bad))))
+
+  ($define! rule-name
+    ($lambda (r)
+      ($if (%rule1? r) (list-ref (%rule-open r) 0) #f)))
+  ($define! rule-guard
+    ($lambda (r)
+      ($if (%rule1? r) (list-ref (%rule-open r) 1) #f)))
+  ($define! rule-extension
+    ($lambda (r)
+      ($if (%rule1? r) (list-ref (%rule-open r) 2) #f)))
+  ($define! rule-base
+    ($lambda (r)
+      ($if (%rule1? r) (list-ref (%rule-open r) 3) #f)))
+
+  ($define! rule-admits?
+    ($lambda (r operands)
+      ($if (%rule1? r)
+        (guard-admits? (rule-guard r) operands)
+        #f)))
+
+  ($define! rule-apply
+    ($lambda (r operands env)
+      ($if (%rule1? r)
+        ($if (rule-admits? r operands)
+          (apply (rule-extension r) operands env)
+          (apply (rule-base r) operands env))
+        (%bad)))))

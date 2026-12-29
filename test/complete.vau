@@ -1,0 +1,135 @@
+; complete.vau checks: candidates, combiners, nested descent.
+($let ()
+  ($define! list->alt
+    ($lambda (strs)
+      ($if (null? strs) done
+        (alt (lit (car strs)) (list->alt (cdr strs))))))
+
+  ($define! flags-for
+    ($lambda (f)
+      ($if (equal? f "jq") (list "--deps" "--json")
+        ($if (equal? f "curl") (list "--deps") ()))))
+  ($define! deps-for
+    ($lambda (f)
+      ($if (equal? f "jq") (list "oniguruma" "boost")
+        ($if (equal? f "curl") (list "openssl") ()))))
+  ($define! dep-opts-for
+    ($lambda (d)
+      ($if (equal? d "oniguruma") (list "--version" "--help")
+        ($if (equal? d "boost") (list "--version") ()))))
+
+  ($define! formula-c (alt (lit "jq") (lit "curl")))
+  ($define! dep-c
+    ($lambda (f)
+      (bind (list->alt (deps-for f))
+            ($lambda (d) (list->alt (dep-opts-for d))))))
+  ($define! flags-c
+    ($lambda (f)
+      (bind (list->alt (flags-for f))
+            ($lambda (flag)
+              ($if (equal? flag "--deps") (dep-c f) done)))))
+  ($define! brew-info-c
+    (seq (lit "brew")
+      (seq (lit "info")
+        (bind formula-c flags-c))))
+
+  ($define! c0 (make-candidate "jq" ($quote formula) "JSON processor"
+                               ($quote insert) ()))
+  ($define! two (complete (alt (lit "brew") (lit "browse")) ""))
+  ($define! dup
+    (complete
+      (alt (lit "jq") (bind (lit "jq") ($lambda (x) (lit "--json")))) ""))
+
+  (list
+    (list ($quote candidate-shape)
+          (and? (candidate? c0)
+                (candidate? c0 c0)
+                (not? (candidate? 1))
+                (equal? (cand-text c0) "jq")
+                (equal? (cand-kind c0) ($quote formula))
+                (equal? (cand-doc c0) "JSON processor")
+                (equal? (cand-action c0) ($quote insert))
+                (null? (cand-next c0))))
+    (list ($quote completer-shape)
+          (and? (completer? (lit "brew"))
+                (completer? done (alt (lit "a") (lit "b")))
+                (not? (completer? 1))
+                (null? (complete done ""))))
+    (list ($quote lit-prefix)
+          (and? (equal? (map cand-text (complete (lit "brew") "br"))
+                        (list "brew"))
+                (equal? (complete (lit "brew") "x") ())
+                (equal? (map cand-text (complete (lit "brew") ""))
+                        (list "brew"))))
+    (list ($quote alt-dedupe)
+          (and? (= 1 (length dup))
+                (not? (null? (cand-next (car dup))))
+                (equal? (map cand-text (complete (advance (alt (lit "jq")
+                                                               (bind (lit "jq")
+                                                                     ($lambda (x) (lit "--json"))))
+                                                           "jq") ""))
+                        (list "--json"))))
+    (list ($quote seq-grammar)
+          ($let* ((g (seq (lit "brew") (alt (lit "info") (lit "install")))))
+            (and? (equal? (map cand-text (run g () "b")) (list "brew"))
+                  (equal? (map cand-text (run g (list "brew") "inf"))
+                          (list "info"))
+                  (equal? (common-prefix (run g (list "brew") "")) "in")
+                  (equal? (run g (list "nope") "") ()))))
+    (list ($quote many-loop)
+          ($let ((m (many (alt (lit "--verbose") (lit "--quiet")))))
+            (and? (equal? (map cand-text (run m () "--v")) (list "--verbose"))
+                  (equal? (map cand-text (run m (list "--verbose") "--q"))
+                          (list "--quiet"))
+                  (equal? (run m (list "--nope") "") ()))))
+    (list ($quote bind-nest-depth)
+          ($let ((level1 (run brew-info-c (list "brew" "info") "j")))
+            (and? (equal? (map cand-text level1) (list "jq"))
+                  (equal? (map cand-text
+                               (run brew-info-c (list "brew" "info" "jq") "--"))
+                          (list "--deps" "--json"))
+                  (equal? (common-prefix
+                            (run brew-info-c (list "brew" "info" "jq") "--"))
+                          "--")
+                  (equal? (map cand-text
+                               (run brew-info-c
+                                    (list "brew" "info" "jq" "--deps") ""))
+                          (list "oniguruma" "boost"))
+                  (equal? (map cand-text
+                               (run brew-info-c
+                                    (list "brew" "info" "jq" "--deps" "oniguruma")
+                                    "--"))
+                          (list "--version" "--help"))
+                  (equal? (map cand-text
+                               (run brew-info-c
+                                    (list "brew" "info" "jq" "--deps" "oniguruma")
+                                    "--h"))
+                          (list "--help")))))
+    (list ($quote leaf-does-not-descend)
+          (and? (equal? (run brew-info-c
+                             (list "brew" "info" "jq" "--json") "")
+                        ())
+                (eq? (advance (bind formula-c flags-c) "j") #f)
+                (completer? (advance (bind formula-c flags-c) "jq"))
+                (equal? (map cand-text (complete (advance (bind formula-c flags-c) "jq") ""))
+                        (list "--deps" "--json"))))
+    (list ($quote c-filter-and-map)
+          ($let* ((only-jq (c-filter formula-c
+                           ($lambda (c) (equal? (cand-text c) "jq"))))
+                  (tagged (c-map only-jq
+                            ($lambda (c) (make-candidate (cand-text c)
+                                          (cand-kind c) "tagged"
+                                          (cand-action c) (cand-next c))))))
+            (and? (equal? (map cand-text (complete only-jq "")) (list "jq"))
+                  (equal? (cand-doc (car (complete tagged ""))) "tagged")
+                  (equal? (complete only-jq "c") ()))))
+    (list ($quote common-prefix)
+          (and? (equal? (common-prefix two) "br")
+                (equal? (common-prefix (list c0)) "jq")
+                (equal? (common-prefix ()) "")))
+    (list ($quote opt-done)
+          ($let ((o (opt (lit "--json"))))
+            (and? (equal? (map cand-text (complete o "--j")) (list "--json"))
+                  (equal? (map cand-text (complete o "")) (list "--json"))
+                  (equal? (complete (advance o "--json") "")
+                          ()))))))

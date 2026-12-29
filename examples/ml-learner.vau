@@ -1,0 +1,16 @@
+; A learner's first ML run over the vau learner library.
+; Train one dense layer on y = 2x + 1 and compare held-out loss before/after.
+
+($let* ((net (NeuralNetwork
+               (list (DenseLayer 1 1 ($quote identity)))))
+        (xs (list (list -1/2) (list 0) (list 1/2) (list 1)))
+        (ys (list (list 0) (list 1) (list 2) (list 3)))
+        (held (list 3/4))
+        (target (list 5/2))
+        (before (mse_loss (layer-forward net held) target))
+        (fitted (train net xs ys 8 1/8))
+        (after (mse_loss (layer-forward fitted held) target)))
+  (list
+    (list ($quote before) before)
+    (list ($quote after) after)
+    (list ($quote improved?) (< after before))))

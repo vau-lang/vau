@@ -1,0 +1,26 @@
+; build-vau-report.vau - make VAU-REPORT.pdf and VAU-REPORT.html.
+; Run by make report, which first writes the source files and the date as data
+; in build/sources.vau.
+
+(load "r1rk/report/fonts/metrics.vau" (get-current-environment))
+(load "r1rk/report/font-measure.vau" (get-current-environment))
+(load "r1rk/report/hyphen.vau" (get-current-environment))
+(load "r1rk/report/hyphenate.vau" (get-current-environment))
+(load "r1rk/report/layout.vau" (get-current-environment))
+(load "r1rk/report/pdf-write.vau" (get-current-environment))
+(load "r1rk/report/html-write.vau" (get-current-environment))
+(load "r1rk/KERNEL-REPORT.vau" (get-current-environment))
+(load "build/sources.vau" (get-current-environment))
+(load "r1rk/report/vau-report.vau" (get-current-environment))
+(load "r1rk/report/entries.vau" (get-current-environment))
+
+($define! vau-pages
+  (layout-report vau-title vau-subtitle
+    (%en-expand vau-front-blocks)
+    (append (%en-expand vau-opening-blocks)
+      (append (%en-chapters %en-records "" "")
+        (%en-expand vau-closing-blocks)))))
+(write-pdf vau-pages "r1rk/VAU-REPORT.pdf")
+(write-report-html vau-pages "r1rk/VAU-REPORT.html" kernel-page-count report-stamp)
+
+(list "vau" (length vau-pages))

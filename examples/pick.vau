@@ -1,0 +1,63 @@
+($let ()
+  ($define! present
+    (list
+      (list ($quote alpha) "sec-a")
+      (list ($quote beta) "sec-b")
+      (list ($quote gamma) "sec-c")))
+  ($define! book
+    (make-book
+      (list
+        (make-word ($quote alpha) "(alpha x)" ($quote applicative) () "sec-a")
+        (make-word ($quote beta) "(beta x)" ($quote applicative) () "sec-b")
+        (make-word ($quote gamma) "(gamma x)" ($quote operative) () "sec-c"))))
+  ($define! v0 (make-pick-view book present 0))
+
+  ; alpha: lower, lower, raise, raise; its trail then holds 4 steps
+  ($define! v1 (pick-view-key v0 ($quote enter)))
+  ($define! r1 (list (pick-view-locus v1) (pick-view-trail-length v1)))
+  ($define! v2 (pick-view-key v1 ($quote down)))
+  ($define! r2 (list (pick-view-locus v2) (pick-view-trail-length v2)))
+  ($define! v3 (pick-view-key v2 ($quote esc)))
+  ($define! v4 (pick-view-key v3 ($quote esc)))
+  ($define! r4 (list (pick-view-locus v4) (pick-view-trail-length v4)))
+
+  ; picker to beta: beta has no trail; alpha keeps its trail
+  ($define! v5 (pick-view-key v4 ($quote down)))
+  ($define! r5 (list (pick-view-index v5) (pick-view-locus v5)
+                     (pick-view-trail-length v5)))
+  ($define! v6 (pick-view-key v5 ($quote undo)))
+  ($define! r6 (list (pick-view-locus v6) (pick-view-trail-length v6)))
+  ($define! v7 (pick-view-key v6 ($quote up)))
+  ($define! r7 (list (pick-view-index v7) (pick-view-trail-length v7)))
+
+  ; beta: lower, down to usage, put, undo
+  ($define! v8 (pick-view-key v7 ($quote down)))
+  ($define! v9 (pick-view-key v8 ($quote enter)))
+  ($define! v10 (pick-view-key v9 ($quote down)))
+  ($define! v11 (pick-view-put v10 "beta usage"))
+  ($define! r11 (list (pick-view-locus v11) (pick-view-trail-length v11)
+                      (pick-view-text v11)))
+  ($define! v12 (pick-view-key v11 ($quote undo)))
+  ($define! r12 (list (pick-view-locus v12) (pick-view-trail-length v12)
+                      (pick-view-text v12)))
+  ($define! beta-word
+    (book-get (editor-book (view-editor (pick-view-picked-view v11)))
+              ($quote beta)))
+  ($define! gamma-word (book-get book ($quote gamma)))
+  ($define! original-beta (book-get book ($quote beta)))
+  (list
+    (list ($quote count) (= 3 (pick-view-count v0)))
+    (list ($quote lower) r1)
+    (list ($quote field) r2)
+    (list ($quote raised) r4)
+    (list ($quote beta-fresh) r5)
+    (list ($quote beta-empty-undo) r6)
+    (list ($quote alpha-keeps-trail) r7)
+    (list ($quote put) r11)
+    (list ($quote put-undo) r12)
+    (list ($quote put-words)
+      (list (list ($quote beta) (word-usage beta-word))
+            (list ($quote beta-original) (word-usage original-beta))
+            (list ($quote gamma) (word-usage gamma-word))))
+    (list ($quote left) (pick-view-left-w v12 27))
+    (list ($quote invariant) (pick-view-invariant-w v12 27))))

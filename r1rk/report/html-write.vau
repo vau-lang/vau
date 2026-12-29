@@ -1,0 +1,180 @@
+; html-write.vau - write report pages as inline SVG in one HTML file.
+; The side-by-side preview reads kernel/page-NNN.png relative to this file.
+
+; The parts gather in a cell and go to the port as one string, because a port
+; keeps its text whole and each display costs as much as the file so far.
+($define! %sv-put
+  ($lambda (text cell) (set-car! cell (cons text (car cell)))))
+
+($define! %sv-bs (integer->char 92))
+
+($define! %sv-num ($lambda (x) (number->string (/ x 1.0))))
+
+($define! %sv-map-code
+  ($lambda (font code)
+    ($if (= font 6)
+      ($if (= code 186) 8801
+        ($if (= code 222) 8658
+          ($if (= code 225) 10216
+          ($if (= code 241) 10217
+          ($if (= code 185) 8800
+            ($if (= code 163) 8804
+              ($if (= code 179) 8805 code)))))))
+      ($if (= code 149) 8226 ($if (= code 146) 8217 ($if (= code 151) 8212 code))))))
+
+($define! %sv-non-oct
+  ($lambda (c)
+    ($if (= c 110) 10
+      ($if (= c 114) 13
+        ($if (= c 116) 9
+          ($if (= c 98) 8
+            ($if (= c 102) 12 c)))))))
+
+($define! %sv-oct
+  ($lambda (cs count val)
+    ($if ($or? (null? cs) (= count 3))
+      (cons val cs)
+      ($let ((n (char->integer (car cs))))
+        ($if ($and? (>=? n 48) (<=? n 55))
+          (%sv-oct (cdr cs) (+ count 1) (+ (* val 8) (- n 48)))
+          (cons val cs))))))
+
+; One pass from PDF string text to SVG text: escapes out, entities in.
+($define! %sv-amp (reverse (string->list "&amp;")))
+($define! %sv-lt (reverse (string->list "&lt;")))
+($define! %sv-gt (reverse (string->list "&gt;")))
+($define! %sv-plain
+  ($lambda (font cs acc)
+    ($if (null? cs) (list->string (reverse acc))
+      (%sv-char font (cdr cs) acc (car cs) (char->integer (car cs))))))
+($define! %sv-char
+  ($lambda (font rest acc c n)
+    ($if (= n 92) (%sv-escaped font rest acc)
+      ($if (= n 38) (%sv-plain font rest (append %sv-amp acc))
+        ($if (= n 60) (%sv-plain font rest (append %sv-lt acc))
+          ($if (= n 62) (%sv-plain font rest (append %sv-gt acc))
+            (%sv-plain font rest (cons c acc))))))))
+($define! %sv-escaped
+  ($lambda (font cs acc)
+    ($let ((n (char->integer (car cs))))
+      ($if ($and? (>=? n 48) (<=? n 55))
+        ($let ((r (%sv-oct cs 0 0)))
+          (%sv-plain font (cdr r)
+            (cons (integer->char (%sv-map-code font (car r))) acc)))
+        ($let ((c (%sv-non-oct n)))
+          (%sv-plain font (cdr cs) (cons (integer->char c) acc)))))))
+($define! %sv-esc
+  ($lambda (font text) (%sv-plain font (string->list text) ())))
+
+($define! %sv-family
+  ($lambda (f)
+    ($if ($or? (= f 4) (= f 5))
+      "'Courier New', Courier, monospace"
+      "'Times New Roman', Times, serif")))
+
+($define! %sv-run
+  ($lambda (port y run)
+    ($let ((font (car run)) (size (cadr run)) (x (caddr run)) (text (cadddr run)))
+      (%sv-put "<text x=\"" port) (%sv-put (%sv-num x) port)
+      (%sv-put "\" y=\"" port) (%sv-put (%sv-num (- 842 y)) port)
+      (%sv-put "\" font-family=\"" port)
+      (%sv-put (%sv-family font) port)
+      (%sv-put "\" font-size=\"" port) (%sv-put (%sv-num size) port)
+      (%sv-put "\"" port)
+      ($if (= font 2) (%sv-put " font-weight=\"bold\"" port) #inert)
+      ($if ($or? (= font 3) (= font 5)) (%sv-put " font-style=\"italic\"" port) #inert)
+      (%sv-put " xml:space=\"preserve\">" port)
+      (%sv-put (%sv-esc font text) port)
+      (%sv-put "</text>\n" port))))
+
+($define! %sv-runs
+  ($lambda (port y runs)
+    ($if (null? runs)
+      #inert
+      ($sequence
+        (%sv-run port y (car runs))
+        (%sv-runs port y (cdr runs))))))
+
+($define! %sv-entries
+  ($lambda (port entries)
+    ($if (null? entries)
+      #inert
+      ($sequence
+        (%sv-entry port (car entries))
+        (%sv-entries port (cdr entries))))))
+
+($define! %sv-entry
+  ($lambda (port entry)
+    ($if (eq? (car entry) ($quote rule))
+      ($let ((y (- 842 (cadr entry))) (x0 (caddr entry)) (x1 (cadddr entry)))
+        (%sv-put "<line x1=\"" port) (%sv-put (%sv-num x0) port)
+        (%sv-put "\" y1=\"" port) (%sv-put (%sv-num y) port)
+        (%sv-put "\" x2=\"" port) (%sv-put (%sv-num x1) port)
+        (%sv-put "\" y2=\"" port) (%sv-put (%sv-num y) port)
+        (%sv-put "\" stroke=\"#000\" stroke-width=\"0.5\"/>\n" port))
+      (%sv-runs port (cadr entry) (caddr entry)))))
+
+($define! %sv-page
+  ($lambda (port page)
+    (%sv-put "<svg class=\"page\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 595 842\" width=\"595\" height=\"842\">\n" port)
+    (%sv-put "<rect width=\"595\" height=\"842\" fill=\"#fff\"/>\n" port)
+    (%sv-entries port page)
+    (%sv-put "</svg>\n" port)))
+
+($define! %sv-pages
+  ($lambda (port pages)
+    ($if (null? pages)
+      #inert
+      ($sequence
+        (%sv-page port (car pages))
+        (%sv-pages port (cdr pages))))))
+
+($define! %sv-pad3
+  ($lambda (n)
+    ($let ((s (number->string n)))
+      ($if (< (string-length s) 2) (string-append "00" s)
+        ($if (< (string-length s) 3) (string-append "0" s) s)))))
+
+($define! %sv-kernel-imgs
+  ($lambda (port n max)
+    ($if (> n max)
+      #inert
+      ($sequence
+        (%sv-put "<img src=\"kernel/page-" port)
+        (%sv-put (%sv-pad3 n) port)
+        (%sv-put ".png\">\n" port)
+        (%sv-kernel-imgs port (+ n 1) max)))))
+
+($define! %sv-css
+  "html,body{margin:0;height:100%;background:#1b1b1f;color:#eee;font-family:system-ui,sans-serif}header{position:fixed;top:0;left:0;right:0;height:36px;display:flex;background:#111;border-bottom:1px solid #333;z-index:10}header div{flex:1;display:flex;align-items:center;padding:0 14px;font-weight:600;font-size:13px}header div+div{border-left:1px solid #333}main{position:absolute;top:36px;bottom:0;left:0;right:0;display:flex}section{flex:1;overflow:auto;padding:14px 16px 40px;background:#26262b}section+section{border-left:1px solid #444}img,svg.page{display:block;width:100%;height:auto;margin:0 auto 18px;background:#fff;box-shadow:0 2px 12px #000a}")
+
+; The page asks for stamp.js, which each build writes last, and loads itself
+; again when the stamp is not its own.  A script needs no server for this.
+($define! %sv-live
+  "<script>(function(){var ids=['left','right'],k='vau-report-at',at=JSON.parse(sessionStorage.getItem(k)||'null');function put(){if(at)ids.forEach(function(i){document.getElementById(i).scrollTop=at[i]})}put();addEventListener('load',put);function save(){at={};ids.forEach(function(i){at[i]=document.getElementById(i).scrollTop});sessionStorage.setItem(k,JSON.stringify(at))}window.vauStamp=function(s){if(s!==document.body.dataset.stamp){save();location.reload()}};setInterval(function(){var e=document.createElement('script');e.src='stamp.js?'+Date.now();e.onload=e.onerror=function(){e.remove()};document.head.appendChild(e)},1000)})()</script>")
+
+; kernel-pages is the length of the Kernel Report; stamp names this build.
+($define! write-report-html
+  ($lambda (pages path kernel-pages stamp)
+    ($let ((port (list ()))
+          (n (length pages)))
+      (%sv-put "<!doctype html><html><head><meta charset=\"utf-8\"><title>vau reports</title><style>" port)
+      (%sv-put %sv-css port)
+      (%sv-put "</style></head><body data-stamp=\"" port)
+      (%sv-put stamp port)
+      (%sv-put "\"><header><div>KERNEL-REPORT &mdash; " port)
+      (%sv-put (number->string kernel-pages) port)
+      (%sv-put " pages</div><div>VAU-REPORT &mdash; " port)
+      (%sv-put (number->string n) port)
+      (%sv-put " pages</div></header><main><section id=\"left\">\n" port)
+      (%sv-kernel-imgs port 1 kernel-pages)
+      (%sv-put "</section><section id=\"right\">\n" port)
+      (%sv-pages port pages)
+      (%sv-put "</section></main>" port)
+      (%sv-put %sv-live port)
+      (%sv-put "</body></html>\n" port)
+      ($let ((file (open-output-file path)))
+        ($sequence
+          (display (apply string-append (reverse (car port))) file)
+          (close-output-file file)))
+      (list "html" path n))))

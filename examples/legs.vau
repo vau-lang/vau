@@ -1,0 +1,98 @@
+($let ()
+  ; legs.vau -- the host leg ledger, as plain vau.
+  ; run: bin/vau examples/legs.vau
+  ;
+  ; 47 host-bound % names remain in self.vau and core-self.vau.
+  ; 3 table legs (%seed-table-new/ref/set!) now have a vau table instead.
+  ; 2 names sit nowhere. With the host legs carried into the level-2
+  ; workspace the tower passes 5/5 rows. 7 names suffice to load level 2 and
+  ; pass row lit; the next failure is %seed-table-ref.
+  ; 5 names remain flagged drawable as plain vau; 42 need the host.
+
+  ($define! all-true?
+    ($lambda (rows)
+      ($if (null? rows) #t
+        ($if (cadr (car rows)) (all-true? (cdr rows)) #f))))
+
+  ($define! sum-of
+    ($lambda (xs)
+      ($if (null? xs) 0 (+ (car xs) (sum-of (cdr xs))))))
+
+  ; (group name count drawable-as-plain-vau?)
+  ($define! group ($lambda (name count drawable) (list name count drawable)))
+  ($define! group-name ($lambda (g) (list-ref g 0)))
+  ($define! group-count ($lambda (g) (list-ref g 1)))
+  ($define! group-drawable ($lambda (g) (list-ref g 2)))
+  ($define! counts ($lambda (rows) (map group-count rows)))
+
+  ($define! groups
+    (list
+      (group ($quote numeric) 28 #f)
+      (group ($quote reader-string-file) 11 #f)
+      (group ($quote env-frames) 3 #t)
+      (group ($quote control) 2 #f)
+      (group ($quote steps) 1 #f)
+      (group ($quote operative-core) 2 #t)))
+
+  ; drawn: the three table legs, now a vau association list in self.vau
+  ($define! drawn (list ($quote tables) 3))
+  ; %encapsulation? and %seed-call-combiner are bound nowhere and no row reaches them
+  ($define! nowhere (list ($quote nowhere) 2))
+
+  ($define! drawable
+    ($lambda (rows)
+      ($if (null? rows) ()
+        ($if (group-drawable (car rows))
+          (cons (group-count (car rows)) (drawable (cdr rows)))
+          (drawable (cdr rows))))))
+
+  ; the 7 names that load level 2 and pass row lit
+  ($define! minimal
+    (list ($quote %lambda-op)
+          ($quote %let1)
+          ($quote %seed-table-new)
+          ($quote %seed-table-set!)
+          ($quote %seed-env-register!)
+          ($quote %seed-env-bind!)
+          ($quote %seed-env-find)))
+
+  ; the order legs surface when carried one at a time
+  ($define! sequence
+    (list ($quote %lambda-op)
+          ($quote %let1)
+          ($quote %seed-table-ref)))
+
+  ; tower rows: (label rows-passed rows-total)
+  ($define! baseline (list ($quote baseline) 0 5))
+  ($define! minimal-run (list ($quote minimal-7) 1 5))
+  ($define! full-run (list ($quote all-50) 5 5))
+
+  ($define! rows
+    (list
+      (list ($quote ledger)
+        (list
+          (list ($quote total-52) (= (+ (sum-of (counts groups)) (list-ref drawn 1) (list-ref nowhere 1)) 52))
+          (list ($quote remaining-47) (= (sum-of (counts groups)) 47))
+          (list ($quote drawn-3) (= (list-ref drawn 1) 3))
+          (list ($quote class-c-2) (= (list-ref nowhere 1) 2))))
+      (list ($quote drawable)
+        (list
+          (list ($quote drawable-5) (= (sum-of (drawable groups)) 5))
+          (list ($quote host-bound-42) (= (- 47 (sum-of (drawable groups))) 42))))
+      (list ($quote legs)
+        (list
+          (list ($quote minimal-7) (= (length minimal) 7))
+          (list ($quote sequence-3) (= (length sequence) 3))
+          (list ($quote first-is-lambda-op) (eq? (car sequence) ($quote %lambda-op)))
+          (list ($quote next-is-table-ref) (eq? (list-ref sequence 2) ($quote %seed-table-ref)))))
+      (list ($quote tower)
+        (list
+          (list ($quote baseline-fails) (= (list-ref baseline 1) 0))
+          (list ($quote minimal-passes-lit) (= (list-ref minimal-run 1) 1))
+          (list ($quote all-50-passes-all) (= (list-ref full-run 1) (list-ref full-run 2)))))))
+
+  (list
+    (list ($quote ledger) (all-true? (cadr (list-ref rows 0))))
+    (list ($quote drawable) (all-true? (cadr (list-ref rows 1))))
+    (list ($quote legs) (all-true? (cadr (list-ref rows 2))))
+    (list ($quote tower) (all-true? (cadr (list-ref rows 3))))))

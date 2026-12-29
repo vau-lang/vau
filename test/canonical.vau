@@ -1,0 +1,160 @@
+; canonical.vau -- finite agreement rows for observation under fresh-binding
+; environment extension. This file does not prove canonicity or staticness.
+;
+; A form is static at an environment when every admissible extension leaves its
+; observation unchanged. A finite test can only sample extensions: agreement on
+; sampled envs is a row, not proof; a shadowing row can falsify a proposed
+; invariance. A finite BTA test that reports staticness as a universal claim
+; lies (Shutt's point). The aeon move records value and holonomy; guards are
+; extension-invariant sets; guard-within? decides some set questions and leaves
+; others open, the gap between vau's guard and the paper's club filter in N.
+
+($let ()
+  ($define! base
+    (make-environment (make-kernel-standard-environment)))
+  ($set! base seed 2)
+
+  ($define! child (make-environment base))
+  ($define! deeper (make-environment child))
+  ($define! shadow (make-environment base))
+  ($define! vbase (env-version base))
+  ($define! vchild (env-version child))
+
+  ($set! child noise 99)
+  ($set! deeper more 7)
+  ($set! shadow seed 10)
+
+  ($define! observe
+    ($lambda (form env) (eval form env)))
+
+  ($define! move-in
+    ($lambda (form env)
+      (eval (list $move form) env)))
+
+  ($define! finite-agreement?
+    ($lambda (form envs)
+      ($let ((first (observe form (car envs))))
+        ($letrec ((same?
+                    ($lambda (rest)
+                      ($if (null? rest) #t
+                        ($if (equal? first (observe form (car rest)))
+                          (same? (cdr rest))
+                          #f)))))
+          (same? (cdr envs))))))
+
+  ($define! g-even
+    (make-guard ($quote even)
+      ($lambda (x) ($and? (number? x) (=? (mod x 2) 0)))))
+  ($define! g-number (guard-of ($quote number)))
+  ($define! g-even-set (guard-cases 2 4))
+  ($define! g-mixed (guard-cases 2 "x"))
+
+  ($define! count
+    ($lambda (xs) ($if (null? xs) 0 (+ 1 (count (cdr xs))))))
+  ($define! rev-go
+    ($lambda (xs acc)
+      ($if (null? xs) acc (rev-go (cdr xs) (cons (car xs) acc)))))
+  ($define! rev ($lambda (xs) (rev-go xs ())))
+  ($define! member-set?
+    ($lambda (x xs)
+      ($if (null? xs) #f
+        ($if (equal? x (car xs)) #t (member-set? x (cdr xs))))))
+  ($define! subset?
+    ($lambda (xs ys)
+      ($if (null? xs) #t
+        ($if (member-set? (car xs) ys) (subset? (cdr xs) ys) #f))))
+  ($define! same-set?
+    ($lambda (xs ys)
+      ($and? (= (count xs) (count ys)) (subset? xs ys))))
+
+  ; station 9 (19 vertices, 171 ground edges, exact rank 43, closure 46, gap 8)
+  ($define! M station9-peval)
+  ($define! Rq station9-r)
+  ($define! clR (matroid-closure M Rq))
+
+  ; fold R to its 43-edge basis: the dropped rule pair is op-val (0 5).
+  ; unfold the basis to its span (matroid closure).
+  ($define! B
+    (filter ($lambda (e) (not? (equal? e (list 0 5)))) Rq))
+  ($define! clB (matroid-closure M B))
+
+  ; the same fit-law operator on the 3-edge tiny matroid, computed from rank
+  ($define! T tiny-matroid)
+  ($define! E3 (matroid-edges T))
+  ($define! fold-T
+    ($lambda (xs)
+      ($letrec ((go ($lambda (rest acc)
+                      ($if (null? rest) acc
+                        ($if (> (matroid-rank T (cons (car rest) acc))
+                               (matroid-rank T acc))
+                          (go (cdr rest) (cons (car rest) acc))
+                          (go (cdr rest) acc))))))
+        (rev (go xs ())))))
+  ($define! P-O-T ($lambda (xs) (matroid-closure T (fold-T xs))))
+
+  ($let* ((f0 ($quote (+ seed 1)))
+          (f1 ($quote (+ 1 2)))
+          (m0 (move-in f0 base))
+          (m1 (move-in f0 child))
+          (m2 (move-in f0 deeper))
+          (ms (move-in f0 shadow))
+          (closed (move-in f1 base))
+          (closed-shadow (move-in f1 shadow)))
+    (list
+      (list ($quote extension-observation)
+        (and? (finite-agreement? f0 (list base child deeper))
+              (finite-agreement? f1 (list base child deeper shadow))
+              (= (observe f0 child) 3)
+              (= (observe f1 shadow) 3)))
+      (list ($quote extension-move-holonomy)
+        (and? (move? m0 m1 m2)
+              (= (move-value m0) 3)
+              (= (move-value m1) 3)
+              (= (move-value m2) 3)
+              (eq? (move-holonomy m0 m1) ($quote zero))
+              (eq? (move-holonomy m0 m2) ($quote zero))
+              (move-closed? (list m0 m1 m2))
+              (eq? (move-holonomy closed closed-shadow) ($quote zero))))
+      (list ($quote shadow-moves)
+        (and? (= (move-value ms) 11)
+              (eq? (move-holonomy m0 ms) ($quote moved))
+              (not? (move-closed? (list m0 ms)))))
+      (list ($quote extension-ground-kept)
+        (and? (not? ($binds? base noise))
+              ($binds? child noise)
+              ($binds? deeper more)
+              (equal? vbase (env-version base))
+              (not? (equal? vchild (env-version child)))
+              (equal? (observe f0 base) (observe f0 deeper))))
+      (list ($quote guard-extension-invariant)
+        (and? (guard? g-even)
+              (guard-admits? g-even 4)
+              (not? (guard-admits? g-even 5))
+              (equal? (eval (list guard-admits? g-even 4) base)
+                      (eval (list guard-admits? g-even 4) child))
+              (equal? (eval (list guard-admits? g-even 4) shadow) #t)
+              (equal? (eval (list guard-admits? g-even 5) shadow) #f)))
+      (list ($quote guard-filter-decided)
+        (and? (eq? (guard-within? g-even-set g-number) #t)
+              (eq? (guard-within? (guard-cases "x") g-number) #f)
+              (eq? (guard-within? g-mixed g-number) ($quote open))))
+      (list ($quote collapse-idempotent)
+        (and? (= (count clR) 46)
+              (subset? Rq clR)
+              (same-set? (matroid-closure M clR) clR)))
+      (list ($quote collapse-basis-invariant)
+        (and? (= (count B) 43)
+              (same-set? clB clR)
+              (eq? (move-holonomy m0 m2) ($quote zero))))
+      (list ($quote partial-open-until-query)
+        (and? (eq? (guard-within? g-mixed g-number) ($quote open))
+              (eq? (eval (list guard-within? g-mixed g-number) base) ($quote open))
+              (eq? (eval (list guard-within? g-mixed g-number) child) ($quote open))
+              (eq? (guard-within? (guard-cases 2) g-number) #t)
+              (eq? (guard-within? (guard-cases "x") g-number) #f)
+              (eq? (guard-within? (guard-cases 2) g-number) #t)))
+      (list ($quote learned-collapse-station9)
+        (and? (same-set? clB clR)
+              (= (count clB) 46)
+              (same-set? (P-O-T E3) (matroid-closure T E3))
+              (same-set? (P-O-T (P-O-T E3)) (P-O-T E3)))))))

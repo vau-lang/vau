@@ -1,0 +1,49 @@
+; form-actor.vau checks: an actor writes vau, extends it, is held, and comes back.
+($let ()
+  ($define! asked (list 0))
+  ($define! heard (list ()))
+  ; A model that says each of these in turn; a string is an answer, a list a tool call.
+  ($define! says
+    ($lambda lines
+      ($let ((left (list lines)))
+        ($lambda (messages tools)
+          ($let ((now (car (car left))))
+            ($sequence
+              (set-car! left (cdr (car left)))
+              (set-car! asked (+ 1 (car asked)))
+              (set-car! heard messages)
+              ($if (string? now) (list now ())
+                (list "" (list (list "c" "vau" (string-append "{\"source\":\"" (car now) "\"}")))))))))))
+  ($define! world (list ()))
+  ($define! grants
+    (list
+      (list ($quote look) "look at a thing" (harness ($quote look) ($lambda (act) go) ($lambda (x) (* x 10))))
+      (list ($quote send) "send a thing" (harness ($quote send) ($lambda (act) (hold "it leaves here")) ($lambda (x) (set-car! world (cons x (car world))))))))
+  ($define! kept (list ""))
+  ($define! save ($lambda (text) (set-car! kept text)))
+  ($define! start
+    ($lambda (model) ($sequence (set-car! asked 0) (set-car! world ()) (make-form-actor grants "Be brief." model save))))
+  ($define! last-heard ($lambda () (cadr (list-ref (car heard) (- (length (car heard)) 1)))))
+  (list
+    (list ($quote answers)
+      ($let ((r (start (says (list "($define! $twice ($vau (x) e (list (eval x e) (eval x e)))) ($twice (look 4))") "it is 40"))))
+        (and? (equal? (form-actor-ask r "what?") (list ($quote done) "it is 40"))
+              (equal? (last-heard) "#inert\n(40 40)"))))
+    (list ($quote told-of-errors)
+      ($let ((r (start (says (list "(look 1) (load 5) (look 2)") (list "(car") "sorry"))))
+        (and? (equal? (form-actor-ask r "what?") (list ($quote done) "sorry"))
+              (equal? (substring (last-heard) 0 7) "nothing")
+              (equal? (cadr (list-ref (car heard) 3)) "10\nerror: load"))))
+    ; Held in the middle of a turn, it goes on in another process: the model is asked once
+    ; for each thing it said, and the act is done once.
+    (list ($quote comes-back)
+      ($let* ((model (says (list "($define! a (look 3)) (send a)") "sent"))
+              (a (form-actor-ask (start model) "send it")) (then (list (car asked) (car world)))
+              (r (form-actor-load grants "Be brief." model save (car kept))) (held (run-held r))
+              (b (run-answer r #t)))
+        (and? (equal? a (list ($quote held) (list ($quote send) 30) "it leaves here"))
+              (equal? then (list 1 ())) (equal? held (list (list ($quote send) 30) "it leaves here"))
+              (equal? b (list ($quote done) "sent")) (equal? (car asked) 2) (equal? (car world) (list 30)))))
+    (list ($quote refused)
+      ($let* ((r (start (says (list "(send 1)") "I did not send it"))) (a (form-actor-ask r "send it")) (b (run-answer r #f)))
+        (and? (equal? b (list ($quote done) "I did not send it")) (equal? (last-heard) "error: refused by the person") (null? (car world)))))))

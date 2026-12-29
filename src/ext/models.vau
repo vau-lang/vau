@@ -1,0 +1,220 @@
+; models.vau -- the models that vau can ask, on this machine or by an API.
+;
+; To ask one is to call a combiner: (chat messages tools) answers (content calls), with
+; messages and tools as in llm.vau.  So a hookup is an entry of a table, and is either
+;
+;   (name wire url key id)   a server.  wire is how it is spoken to: chat, the chat
+;                            completions that OpenAI began and most servers here and
+;                            elsewhere now speak, or messages, which is Claude's.
+;                            key is () for none, "NAME" for an environment variable, or a
+;                            list of words, a command that prints it.  id is the model to
+;                            ask when none is named, or ()
+;   (name combiner)          anything in vau that answers so, such as a model made with
+;                            learn.vau
+;
+; Your own entries go in ~/.config/vau/models.vau, a program whose last value is a list of
+; them, and come before these.  Which one is asked is chosen as name/id, by vau model, by
+; the word model in apacheta, or for one program by $VAU_MODEL.
+;
+;   (model-chat "ollama/qwen2.5:0.5b")   the combiner for it
+;   (model-list)                         ((name/id where) ...) of all that answer now
+;
+; A model's message is kept as it was sent, tagged with its name, and goes back to it
+; unchanged: those that reason lose the thread without it, or refuse the request.  Another
+; model gets the words and the calls only.
+($provide! (model-chat model-list model-table model-split
+            llm-model llm-chat-response llm-chat llm-prompt)
+
+  ($import! text-module join)
+
+  ($define! built-in
+    (list
+      (list "deepseek" ($quote chat) "https://api.deepseek.com" "DEEPSEEK_API_KEY" "deepseek-flash")
+      (list "claude" ($quote messages) "https://api.anthropic.com" "ANTHROPIC_API_KEY" "claude-opus-5-6")
+      (list "openai" ($quote chat) "https://api.openai.com/v1" "OPENAI_API_KEY" ())
+      (list "openrouter" ($quote chat) "https://openrouter.ai/api/v1" "OPENROUTER_API_KEY" ())
+      (list "ollama" ($quote chat) "http://localhost:11434/v1" () ())
+      (list "llama" ($quote chat) "http://localhost:8080/v1" () ())     ; llama-server
+      (list "lmstudio" ($quote chat) "http://localhost:1234/v1" () ())
+      (list "mlx" ($quote chat) "http://localhost:8080/v1" () ())))     ; mlx_lm.server
+  ($define! env ($lambda (name) (%llm-host "env" name)))
+  ($define! fail
+    ($lambda (why) (apply-continuation error-continuation (list ($quote problem) ($quote model) (list why)))))
+  ($define! own
+    ($lambda ()
+      ($let* ((config (env "XDG_CONFIG_HOME"))
+              (file (string-append ($if (string? config) config (string-append (env "HOME") "/.config")) "/vau/models.vau")))
+        ($if (not? (file-exists? file)) ()
+          ($let ((port (open-input-file file)) (here (make-kernel-standard-environment)))
+            ($letrec ((go ($lambda (last) ($let ((x (read port))) ($if (eof-object? x) last (go (eval x here)))))))
+              (go ())))))))
+  ; $VAU_LLM_URL names a server without a table, as it did before there was one.
+  ($define! model-table
+    ($lambda ()
+      ($let ((url (env "VAU_LLM_URL")))
+        (append ($if (string? url) (list (list "env" ($quote chat) url "DEEPSEEK_API_KEY" "deepseek-flash")) ())
+          (own) built-in))))
+  ; name/id, as (name id); an id may have a / in it too.
+  ($define! model-split
+    ($lambda (spec)
+      ($let ((n (string-length spec)))
+        ($letrec ((go ($lambda (i)
+                        ($cond ((=? i n) (list spec ()))
+                               ((string=? (substring spec i (+ i 1)) "/") (list (substring spec 0 i) (substring spec (+ i 1) n)))
+                               (#t (go (+ i 1)))))))
+          (go 0)))))
+  ($define! find
+    ($lambda (name table)
+      ($cond ((null? table) (fail (string-append "no model is called " name "; vau model lists them")))
+             ((equal? name (car (car table))) (car table))
+             (#t (find name (cdr table))))))
+
+  ; ---- keys --------------------------------------------------------------------
+  ($define! key-of
+    ($lambda (key) ($cond ((null? key) #f) ((string? key) (env key)) (#t (apply %llm-host (cons "run" key))))))
+  ($define! headers
+    ($lambda (wire key)
+      ($cond ((eq? wire ($quote messages))
+               (append ($if (string? key) (list (list "x-api-key" key)) ()) (list (list "anthropic-version" "2023-06-01"))))
+             ((string? key) (list (list "Authorization" (string-append "Bearer " key))))
+             (#t ()))))
+
+  ; ---- JSON, by parts --------------------------------------------------------------
+  ($define! part ($lambda (json path) (%llm-host "part" json path)))
+  ($define! data ($lambda (json) ($let (((ok? value) (%act-host "data" json))) ($if ok? value (fail value)))))
+  ($define! string-at ($lambda (json path) ($let ((p (part json path))) ($if (string? p) ($let ((v (data p))) ($if (string? v) v "")) ""))))
+  ; What f gives for each item of the list at path, less the ().
+  ($define! each-at
+    ($lambda (json path f)
+      ($letrec ((go ($lambda (i out)
+                      ($let ((p (part json (string-append path (number->string i)))))
+                        ($if (string? p) (go (+ i 1) ($let ((v (f p))) ($if (null? v) out (cons v out)))) (reverse out))))))
+        (go 0 ()))))
+  ($define! object ($lambda (pairs) (string-append "{" (join "," (map ($lambda ((name json)) (string-append "\"" name "\":" json)) pairs)) "}")))
+  ($define! array ($lambda (items) (string-append "[" (join "," items) "]")))
+  ($define! quoted llm-json-string)
+
+  ; ---- chat: the message is sent back with these fields and no others ---------------
+  ($define! kept-fields ($quote ("content" "tool_calls" "reasoning_content" "reasoning" "reasoning_details")))
+  ($define! ask-chat
+    ($lambda (tag url key id messages tools)
+      ($let* ((reply (%llm-host "ask" (llm-endpoint url) (headers ($quote chat) key) (llm-request-json-with id messages tools tag)))
+              (message (part reply "choices/0/message")))
+        ($if (not? (string? message)) (fail (string-append "no answer in: " (clipped reply)))
+          (list (said (string-at message "content") reply "choices/0/finish_reason" (part message "tool_calls/0"))
+            (each-at message "tool_calls/"
+              ($lambda (c) (list (string-at c "id") (string-at c "function/name") (string-at c "function/arguments"))))
+            (list tag
+              (object (cons (list "role" "\"assistant\"")
+                        (filter ($lambda ((#ignore json)) (string? json))
+                          (map ($lambda (f) (list f (part message f))) kept-fields))))))))))
+  ($define! clipped ($lambda (s) ($if (<? 200 (string-length s)) (substring s 0 200) s)))
+  ; An answer with no words and no calls says why it stopped.
+  ($define! said
+    ($lambda (words reply reason call)
+      ($if ($and? (string=? words "") (not? (string? call)))
+        (string-append "(no words; it stopped: " (string-at reply reason) ")") words)))
+
+  ; ---- messages --------------------------------------------------------------------
+  ($define! ask-messages
+    ($lambda (tag url key id messages tools)
+      ($define! of ($lambda (role) (filter ($lambda (m) (equal? (car m) role)) messages)))
+      ($define! rest (filter ($lambda (m) (not? (equal? (car m) "system"))) messages))
+      ($let* ((body (object (append
+                      (list (list "model" (quoted id)) (list "max_tokens" "16000"))
+                      ($if (null? (of "system")) () (list (list "system" (quoted (join "\n\n" (map cadr (of "system")))))))
+                      (list (list "messages" (array (turns tag rest))))
+                      ($if (null? tools) ()
+                        (list (list "tools"
+                          (array (map ($lambda ((name says schema))
+                                        (object (list (list "name" (quoted name)) (list "description" (quoted says)) (list "input_schema" schema))))
+                                   tools))))))))
+              (reply (%llm-host "ask" (string-append (bare url) "/v1/messages") (headers ($quote messages) key) body))
+              (content (part reply "content")))
+        ($if (not? (string? content)) (fail (string-append "no answer in: " (clipped reply)))
+          ($let ((calls (each-at content ""
+                          ($lambda (b) ($if (string=? (string-at b "type") "tool_use") (list (string-at b "id") (string-at b "name") (part b "input")) ()))))
+                 (words (join "" (each-at content "" ($lambda (b) ($if (string=? (string-at b "type") "text") (string-at b "text") ()))))))
+            (list (said words reply "stop_reason" ($if (null? calls) #f "")) calls (list tag content)))))))
+  ($define! bare
+    ($lambda (url) ($let ((n (string-length url))) ($if (string=? (substring url (- n 1) n) "/") (bare (substring url 0 (- n 1))) url))))
+  ($define! turn ($lambda (role content) (object (list (list "role" (quoted role)) (list "content" content)))))
+  ; The answers to one message's calls go back together, as the person's next turn.
+  ($define! turns
+    ($lambda (tag messages)
+      ($if (null? messages) ()
+        ($if (equal? (car (car messages)) "tool") (answers tag messages ())
+          (cons ($if (equal? (car (car messages)) "assistant") (turn "assistant" (blocks tag (car messages)))
+                  (turn "user" (quoted (cadr (car messages)))))
+            (turns tag (cdr messages)))))))
+  ($define! answers
+    ($lambda (tag messages out)
+      ($if ($and? (pair? messages) (equal? (car (car messages)) "tool"))
+        ($let (((#ignore content id) (car messages)))
+          (answers tag (cdr messages)
+            (cons (object (list (list "type" "\"tool_result\"") (list "tool_use_id" (quoted id)) (list "content" (quoted content)))) out)))
+        (cons (turn "user" (array (reverse out))) (turns tag messages)))))
+  ($define! blocks
+    ($lambda (tag (#ignore content . more))
+      ($if ($and? (pair? more) (pair? (cdr more)) (equal? tag (car (cadr more)))) (cadr (cadr more))
+        (array (append
+          ($if (string=? content "") () (list (object (list (list "type" "\"text\"") (list "text" (quoted content))))))
+          (map ($lambda ((id name input))
+                 (object (list (list "type" "\"tool_use\"") (list "id" (quoted id)) (list "name" (quoted name))
+                               (list "input" ($if (string=? input "") "{}" input)))))
+            ($if (null? more) () (car more))))))))
+
+  ; ---- asking ----------------------------------------------------------------------
+  ; An id alone is a model of the provider that is chosen.
+  ($define! whole
+    ($lambda (spec table)
+      ($if ($or? (not? (null? (cadr (model-split spec)))) (pair? (filter ($lambda (e) (equal? spec (car e))) table))) spec
+        (string-append (car (model-split (llm-model))) "/" spec))))
+  ($define! model-chat
+    ($lambda (spec)
+      ($let* ((table (model-table)) ((name id) (model-split (whole spec table))) (entry (find name table)))
+        ($if (null? (cddr entry)) (cadr entry)
+          ($let (((#ignore wire url key usual) entry))
+            ($define! id ($if (null? id) usual id))
+            ($if (null? id) (fail (string-append "say which model of " name ", as " name "/ID; vau model lists them"))
+              ($lambda (messages tools)
+                ($let ((key-now (key-of key)))
+                  ($if ($and? (not? (null? key)) (not? (string? key-now)) (not? (string=? name "env")))
+                    (fail (string-append "no key for " name ": " ($if (string? key) (string-append key " is not set") "its command gave none")))
+                    (($if (eq? wire ($quote messages)) ask-messages ask-chat)
+                      (string-append name "/" id) url key-now id messages tools))))))))))
+  ; Those that need no key, or have theirs, and answer.
+  ($define! model-list
+    ($lambda ()
+      (apply append
+        (map ($lambda (entry)
+               ($if (null? (cddr entry)) (list (list (car entry) "in vau"))
+                 ($let (((name wire url key #ignore) entry))
+                   (with-error-handler
+                     ($lambda ()
+                       ($let ((key-now (key-of key)))
+                         ($if ($and? (not? (null? key)) (not? (string? key-now))) ()
+                           ($let ((reply (%llm-host "ask"
+                                           (string-append (bare url) ($if (eq? wire ($quote messages)) "/v1/models?limit=100" "/models"))
+                                           (headers wire key-now) "")))
+                             (each-at reply "data/" ($lambda (m) (list (string-append name "/" (string-at m "id")) url)))))))
+                     ($lambda (#ignore) ())))))
+          (once (model-table) ())))))
+  ; A name or an address that came before hides a later one.
+  ($define! once
+    ($lambda (table seen)
+      ($if (null? table) (reverse seen)
+        ($let ((e (car table)))
+          (once (cdr table)
+            ($if (null? (filter ($lambda (s) ($or? (equal? (car s) (car e))
+                                                   ($and? (pair? (cddr s)) (pair? (cddr e)) (equal? (caddr s) (caddr e))))) seen))
+              (cons e seen) seen))))))
+
+  ; ---- the one that is chosen --------------------------------------------------------
+  ($define! llm-model ($lambda () (%llm-host "model")))
+  ($define! llm-chat-response
+    ($lambda (messages tools . spec) ((model-chat ($if (null? spec) (llm-model) (car spec))) messages tools)))
+  ($define! llm-chat
+    ($lambda (messages . spec) (car (apply llm-chat-response (list* messages () spec)))))
+  ($define! llm-prompt ($lambda (content) (llm-chat (list (llm-user content)))))
+)

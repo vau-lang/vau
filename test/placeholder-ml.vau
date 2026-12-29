@@ -1,0 +1,80 @@
+; placeholder-ml.vau -- placeholders, reverse differentiation, and learn.vau.
+; A placeholder's awaits are the differentiation bindings; filling from
+; parameter records is the forward pass; one exact SGD step moves the
+; placeholder's value to the target. Layer forms expose parameter names as
+; awaits but tensor ops still need the diff/learn evaluator, not plain eval.
+
+($let ()
+  ($define! env (make-environment (make-kernel-standard-environment)))
+  ($define! term ($quote (+ (* w x) b)))
+  ($define! p (residual->placeholder (peval term env)))
+  ($define! bindings
+    (list (list ($quote w) 3) (list ($quote x) 2) (list ($quote b) 1)))
+  ($define! filled
+    (placeholder-fill
+      (placeholder-fill (placeholder-fill p ($quote w) 3) ($quote x) 2)
+      ($quote b) 1))
+  ($define! grad (eval (list $gradient term bindings) (get-current-environment)))
+  ($define! rev (reverse-run term bindings))
+
+  ($define! pw (make-parameter ($quote w) 3))
+  ($define! pb (make-parameter ($quote b) 1))
+  ($define! lr 1/10)
+  ($define! lossform
+    ($quote (* (- (+ (* w x) b) 5) (- (+ (* w x) b) 5))))
+  ($define! loss-bindings
+    (list (list ($quote w) (parameter-value pw))
+          (list ($quote x) 2)
+          (list ($quote b) (parameter-value pb))))
+  ($define! loss-rev (reverse-run lossform loss-bindings))
+  ($define! grads (reverse-grads loss-rev))
+  ($sequence
+    (parameter-grad-set! pw (car grads))
+    (parameter-grad-set! pb (caddr grads))
+    (sgd-step! (list pw pb) lr))
+  ($define! after
+    (placeholder-fill
+      (placeholder-fill
+        (placeholder-fill p ($quote w) (parameter-value pw))
+        ($quote x) 2)
+      ($quote b) (parameter-value pb)))
+
+  ($define! lpw (make-parameter ($quote wl) (list (list 2))))
+  ($define! lpb (make-parameter ($quote bl) (list 1)))
+  ($define! net (sequential (list (dense lpw lpb ($quote identity)))))
+  ($define! layer-form-term (layer-form net ($quote mx)))
+  ($define! p-layer
+    (residual->placeholder
+      (peval layer-form-term (make-environment (get-current-environment)))))
+  (network-grad! net (list 3) (list 5))
+
+  (list
+    (list ($quote placeholder-ml-await-vars)
+      (and? (equal? (placeholder-awaits p)
+                    (list ($quote w) ($quote x) ($quote b)))
+            (equal? (placeholder-awaits p)
+                    (map ($lambda (b) (car b)) bindings))
+            (placeholder-blocked? p)
+            (eq? (placeholder-kind p) ($quote none))
+            (= filled 7)
+            (equal? grad (list 2 3 1))
+            (= (reverse-value rev) 7)
+            (equal? (reverse-grads rev) (list 2 3 1))))
+    (list ($quote placeholder-ml-sgd)
+      (and? (= (reverse-value loss-rev) 4)
+            (equal? grads (list 8 12 4))
+            (= (parameter-value pw) 11/5)
+            (= (parameter-value pb) 3/5)
+            (= after 5)
+            (= (* (- after 5) (- after 5)) 0)))
+    (list ($quote placeholder-ml-layer)
+      (and? (equal? layer-form-term ($quote (+ (matmul wl mx) bl)))
+            (equal? (placeholder-awaits p-layer)
+                    (list ($quote wl) ($quote mx) ($quote bl)))
+            (eq? (placeholder-kind p-layer) ($quote none))
+            (placeholder-blocked? p-layer)
+            (equal? (layer-forward net (list 3)) (list 7))
+            (equal? (map parameter-name (network-params net))
+                    (list ($quote wl) ($quote bl)))
+            (equal? (parameter-grad lpw) (list (list 12)))
+            (equal? (parameter-grad lpb) (list 4))))))

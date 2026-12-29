@@ -1,0 +1,102 @@
+; vau-report.vau - what the Vau Report says in its own words.
+; Sections 4 to 15 are not here: entries.vau makes them from the source.
+; A symbol where a run or a heading has its text is a fact from entries.vau, so
+; no count or date is written here.  Text is PDF string text: \\( \\) \\\\ are escapes.
+
+($define! vau-title "The Vau Report")
+($define! vau-subtitle "Answering the Revised-1 Report on the Kernel Programming Language")
+
+; the title page
+($define! vau-front-blocks
+  ($quote
+    ((down 60)
+     (center 1 20 "The Vau Report")
+     (down 12)
+     (center 1 13 "Answering the Revised-1 Report")
+     (down 3)
+     (center 1 13 "on the Kernel Programming Language")
+     (down 24)
+     (center 1 12 date)
+     (down 40)
+     (center 2 11 "Abstract")
+     (down 4)
+     (narrow (1 10 "Vau is an implementation of the Kernel programming language that is written in Kernel. This report is its answer to the Revised-1 Report on Kernel, and its sections 4 to 15 have the same numbers as the sections they answer."))
+     (narrow (1 10 "Those sections are made from the source. Each of the ") (1 10 entries) (1 10 " entries gives the definition that vau runs and expressions that vau evaluated while the report was built; the build stops if one of them gives a wrong answer. The Revised-1 Report prints a derivation for ") (1 10 derivations) (1 10 " of the entries. Each was evaluated in vau as printed, and ") (1 10 derivations-same) (1 10 " pass the probe that vau's own definition passes."))
+     (newpage))))
+
+; sections 0 to 3
+($define! vau-opening-blocks
+  ($quote
+    ((h1 "0 Introduction")
+     (p (1 11 "Kernel divides its features into primitives and library features, and gives a derivation for a library feature: code that would add it to a ground environment that has only the primitives \\(section 1.3.2 of the Kernel Report\\). A derivation is also a claim that can be tested. This report tests it from both sides. It prints vau's definition of each feature, and it runs the Kernel Report's derivation in vau."))
+     (p (1 11 "A section number from 4 to 15 means the same thing in both reports, so the two can be read side by side. An entry here does not repeat what the feature is for. It gives the template, the page of the Kernel Report, the place and text of the definition, and examples."))
+     (p (1 11 "An example has the form of section 1.3.6. The expression comes from the conformance probes, and what stands after the arrow is what vau answered in this build. A predicate that holds answers ") (4 10 "#t") (1 11 "."))
+     (p (1 11 "Sections 0 to 3 and the appendix are written by hand. Their counts are read from the same records as the entries."))
+     (h1 "1 Answer to the Revised-1 Report")
+     (p (1 11 "The inventory has ") (1 11 bindings) (1 11 " bindings in ") (1 11 modules) (1 11 " modules, required and optional, and vau has them all. The status of each part is this:"))
+     (bullet (3 11 "Kept.") (1 11 " The design guidelines of section 0.1.2 hold. A live environment is never copied, a compound operative hides its static environment, and operands are evaluated in an order that programs may not rely on."))
+     (bullet (3 11 "Not claimed.") (1 11 " The optional module Complex, section 12.10, has all its names, but arithmetic on a number that is not real signals an error. Section 1.3.2 lets an implementation claim a module only if it supports every feature, so vau is not comprehensive."))
+     (bullet (3 11 "Moved.") (1 11 " The Kernel Report calls ") (1 11 library-inside) (1 11 " bindings library features that vau has in the evaluator. It calls ") (1 11 primitive-derived) (1 11 " bindings primitive that vau derives. Section 1.3.2 permits both."))
+     (bullet (3 11 "Added.") (1 11 " Characters, full strings, vectors, bytevectors, sealed errors, capabilities for files, and a step count are extensions. They add bindings to environments and no case to the evaluator."))
+     (p (1 11 "The klisp test corpus gives a second opinion. Of its ") (1 11 klisp-checks) (1 11 " checks, ") (1 11 klisp-passed) (1 11 " pass, and ") (1 11 klisp-core) (1 11 " of the failures are in the core. The others are in parts that the baseline counts as optional."))
+     (h1 "2 The implementation")
+     (h2 "2.1 Source")
+     (p (1 11 "A host supplies the operations of the machine: storage, numbers, strings, the reader and the printer, and files. It is a small Go program that uses only Go's own libraries. It loads ") (4 10 "self.vau") (1 11 ", the evaluator, then ") (4 10 "core-self.vau") (1 11 ", the library features in the order of the Kernel Report, then ") (4 10 "src/lib") (1 11 " for public names that are not in the Kernel Report, and then the extensions that ") (4 10 "vau.vau") (1 11 " lists."))
+     (code "src/seed/       the host")
+     (code "src/kernel/     self.vau, the evaluator; core-self.vau, sections 4 to 15")
+     (code "src/lib/        public names beyond the Kernel Report")
+     (code "src/modules/    modules for get-module")
+     (code "src/ext/        extensions: editor, guard, lens, trees, and others")
+     (code "r1rk/           the Kernel Report, the conformance records, and this report")
+     (h2 "2.2 Commands")
+     (code "make                     build bin/vau")
+     (code "bin/vau FILE             run a program")
+     (code "bin/vau eval \"\\(+ 1 2\\)\"   evaluate in the shared session")
+     (code "bin/vau trees FILE       draw a program beside its run")
+     (code "make test                the host tests, then every suite in test/")
+     (code "make conformance         the bindings, the report examples, and klisp")
+     (code "make report              build this report")
+     (h2 "2.3 Before section 4")
+     (p (4 10 "core-self.vau") (1 11 " starts with three definitions that every later one may use. ") (4 10 "$quote") (1 11 " is not in the Kernel Report. ") (4 10 "%fail") (1 11 " signals an error."))
+     (before)
+     (h1 "3 Basic concepts")
+     (h2 "3.2 Environments")
+     (p (1 11 "The ground environment holds the bindings of sections 4 to 15 and the extensions. A program runs in a new child of it, so a program that defines ") (4 10 "car") (1 11 " changes its own ") (4 10 "car") (1 11 " and no other. Names that begin with ") (4 10 "%") (1 11 " are private to the source and are not visible from a standard environment."))
+     (h2 "3.3 The evaluator")
+     (p (1 11 "A symbol evaluates to its binding, a pair is a combination, and anything else evaluates to itself. The evaluator is in continuation-passing style, so a continuation is an ordinary object in it. This is its center:"))
+     (evaluator)
+     (h2 "3.4 Encapsulation")
+     (p (1 11 "Environments, combiners, continuations, promises, ports, and errors are sealed with ") (4 10 "make-encapsulation-type") (1 11 ". Each kind has its own type, so no object is of two of these kinds, and a sealed object is not a pair."))
+     (h2 "3.9 Self-referencing data structures")
+     (p (1 11 "Library features accept the cyclic lists that the Kernel Report allows. ") (4 10 "map") (1 11 " builds the smallest cyclic result; ") (4 10 "filter") (1 11 ", ") (4 10 "assoc") (1 11 ", and ") (4 10 "append!") (1 11 " end on a cyclic list. ") (4 10 "append!") (1 11 " allows one list to be given twice, because the Kernel Report builds a cycle that way, but signals an error for two different lists that share a last pair."))
+     (h2 "3.10 Constants")
+     (p (1 11 "Four constants have a syntax and no binding."))
+     (constants))))
+
+; after section 15
+($define! vau-closing-blocks
+  ($quote
+    ((h1 "Appendix: open work")
+     (bullet (4 10 "assoc") (1 11 ", ") (4 10 "member?") (1 11 ", ") (4 10 "assq") (1 11 ", and ") (4 10 "memq?") (1 11 " accept an extra argument, a test. Section 1.3.3 asks for a different name when an implementation extends a feature."))
+     (bullet (4 10 "load") (1 11 " with one argument evaluates the file in an environment that the caller cannot see. Section 15.2.2 does not say which environment to use, but the derivation of 15.2.3 needs that of the caller. Until this is changed, give the environment as a second argument."))
+     (bullet (1 11 "A probe is a short check, not a proof. An entry can pass its probe here and still differ from the Kernel Report in a case that the probe does not try."))
+     (bullet (1 11 "Of the klisp forms, ") (1 11 klisp-budget) (1 11 " stop at the step limit. Each is in the baseline with its reason."))
+     (h1 "References")
+     (p (1 11 "John N. Shutt, ") (3 11 "Revised-1 Report on the Kernel Programming Language") (1 11 ", 2009; ") (3 11 "Fexprs as the Basis of Lisp Function Application") (1 11 ", 2010. The text of the Kernel Report is in ") (4 10 "r1rk/KERNEL-REPORT.vau") (1 11 ".")))))
+
+; headings of the Kernel Report that have no entries
+($define! vau-empty-sections
+  ($quote
+    (("14" (p (1 11 "The Kernel Report has this heading and no entries. Characters in vau are an extension."))))))
+
+; why a derivation in the Kernel Report did not pass; the build asks for one for each
+($define! vau-derivation-notes
+  ($quote
+    (("5.4.2" (1 10 "The Kernel Report prints three of these derivations and dots for the rest, so its text alone does not define them all."))
+     ("15.2.3" (1 10 "The Kernel Report's derivation does not pass, for two reasons. The probe gives a capability, which is an extension of vau. Without one the derivation still fails: it calls load with one argument to fill the new environment, and vau's load does not define names in the environment of its caller.")))))
+
+; remarks on single entries
+($define! vau-entry-notes
+  ($quote
+    (("6.4.1" (1 11 "The Kernel Report makes it an error for two arguments to have the same last pair, and does not ask that it be signaled. Vau signals it.")))))
+

@@ -1,0 +1,32 @@
+($let ()
+  ($define! present
+    (list
+      (list ($quote eval) "R-1RK §4.8.3")
+      (list ($quote make-environment) "R-1RK §4.8.4")
+      (list ($quote guard) "R-1RK §7")))
+  ($define! book
+    (make-book
+      (list
+        (make-word ($quote eval) "(eval expression environment)" ($quote applicative) () "R-1RK §4.8.3")
+        (make-word ($quote make-environment) "(make-environment . environments)" ($quote applicative) () "R-1RK §4.8.4")
+        (make-word ($quote guard) "(guard . args)" ($quote operative) () "R-1RK §7"))))
+  ($define! e0 (make-editor book (list (book-index-of book ($quote eval))) present))
+  ($define! w0 (make-walk e0))
+  ($define! w1 (walk-step w0 ($quote down)))
+  ($define! wt (walk-tour w0 3 5))
+  ($define! bad (walk-step w0 ($quote edit-missing)))
+  (list
+    (list ($quote walk-first-class)
+      (list (list ($quote walk?) (walk? w0) (walk? w0 1))
+            (list ($quote locus) (walk-locus w0))))
+    (list ($quote trail-step)
+      (list (list ($quote locus) (walk-locus w1))
+            (list ($quote length) (length (walk-trail w1)))
+            (list ($quote book-same) (eq? (editor-book (walk-editor w0)) (editor-book (walk-editor w1))))))
+    (list ($quote trail-keys)
+      (list (list ($quote steps) (- (length (walk-trail wt)) 1))
+            (list ($quote closed) (walk-closed? wt))
+            (list ($quote covers) (walk-covers? wt (walk-all-loci e0)))
+            (list ($quote loci) (length (walk-all-loci e0)))))
+    (list ($quote unknown-key) bad)
+    (list ($quote tour-keys) (walk-tour-keys 3 5))))

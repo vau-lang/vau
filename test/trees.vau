@@ -1,0 +1,232 @@
+; trees.vau checks: the source tree, the run tree, the marks on control, and
+; that watching a program does not change its answer.
+($let ()
+  ; Shape and marks of a tree: (label flags child ...).
+  ; plain drops what calls were given and returned; full puts nothing there.
+  ($define! plain ($lambda ((label flags #ignore . below)) (list* label flags (map plain below))))
+  ($define! full ($lambda ((label flags . below)) (list* label flags () (map full below))))
+  ($define! ran ($lambda (forms) (cddr (plain (trees-ran (run-trees forms))))))
+  ($define! wrote ($lambda (forms) (cddr (plain (trees-wrote (run-trees forms))))))
+  ($define! fold ($lambda (pick tree) (plain (trees-fold pick tree))))
+  ($define! result ($lambda (forms) (trees-result (run-trees forms))))
+  ($define! same-answer?
+    ($lambda (forms)
+      (equal? (result forms)
+              (list ($quote value)
+                (eval (cons $sequence forms) (make-kernel-standard-environment))))))
+  ($define! %t-find
+    ($lambda (s part i)
+      ($if (< (- (string-length s) i) (string-length part)) #f
+        ($if (equal? (substring s i (+ i (string-length part))) part) #t
+          (%t-find s part (+ i 1))))))
+  ($define! %t-contains?
+    ($lambda (s part) (%t-find s part 0)))
+
+  ($define! early
+    ($quote
+      (($define! g ($lambda (out) (apply-continuation out 7)))
+       ($define! f
+         ($lambda (out)
+           (guard-dynamic-extent () ($lambda () (g out))
+             (list (list root-continuation ($lambda (v #ignore) v))))))
+       ($let/cc out (f out)))))
+  ($define! diverted
+    ($quote
+      (($define! g ($lambda () (car 5)))
+       ($define! f
+         ($lambda ()
+           (guard-dynamic-extent () ($lambda () (g))
+             (list (list error-continuation
+                     ($lambda (#ignore divert) (apply divert 8)))))))
+       (+ 1 (f)))))
+  ; k comes back into again after it has returned once.
+  ($define! back
+    ($quote
+      (($define! box (list #f 0))
+       ($define! again
+         ($lambda () ($let/cc k ($sequence (set-car! box k) 1))))
+       ($define! x (again))
+       (set-car! (cdr box) (+ x (cadr box)))
+       ($if (<? (cadr box) 3) (apply-continuation (car box) 2) (cadr box)))))
+  ($define! operative
+    ($quote
+      (($define! twice ($vau (x) e (list x (eval x e))))
+       ($define! y 4)
+       ($define! add (wrap (wrap ($vau (a b) #ignore (list a b)))))
+       (list (twice (+ y 1)) (add y y)))))
+  ($define! loop
+    ($quote
+      (($define! go ($lambda (n) ($if (=? n 0) ($quote done) (go (- n 1)))))
+       (go 3000))))
+  ($define! recursion ($lambda (n) (list ($quote ($define! go ($lambda (n) ($if (=? n 0) 0 (go (- n 1)))))) (list ($quote go) n))))
+  ($define! inner
+    ($quote
+      (($define! out ($lambda (n) ($define! in ($lambda (m) (* m m))) (in (in n))))
+       ($define! alias out)
+       (alias 3))))
+
+  (list
+    (list ($quote written-tree)
+      (equal? (wrote early)
+        ($quote (("g" ()) ("f" () ("guard" ())) ("out" ())))))
+    (list ($quote run-tree)
+      (equal? (ran early)
+        ($quote (("out" ()
+                  ("f" (left)
+                   ("guard" (ran left) ("g" ((to "out") left)))))))))
+    (list ($quote error-stops-at-guard)
+      (and? (equal? (ran diverted)
+              ($quote (("f" () ("guard" (ran) ("g" (error)))))))
+            (equal? (result diverted) ($quote (value 9)))))
+    (list ($quote entered-again)
+      ($let ((r (run-trees back)))
+        (and? (equal? (trees-result r) ($quote (value 3)))
+              (equal? (cddr (plain (trees-ran r)))
+                ($quote (("again" (again) ("k" (again))))))
+              (equal? (car (cdr (trees-ran r))) ($quote ((to "k")))))))
+    (list ($quote nested-and-alias)
+      ($let ((r (run-trees inner)))
+        (and? (equal? (cddr (plain (trees-wrote r))) ($quote (("out" () ("in" ())))))
+              (equal? (cddr (plain (trees-ran r))) ($quote (("out" () ("in" ()) ("in" ())))))
+              (equal? (trees-result r) ($quote (value 81))))))
+    (list ($quote same-answers)
+      (and? (same-answer? early) (same-answer? diverted) (same-answer? back)
+            (same-answer? operative) (same-answer? loop) (same-answer? inner)
+            (same-answer? ())))
+    (list ($quote quoted-code-is-data)
+      (null? (wrote ($quote (($quote ($define! f ($lambda () 1))))))))
+    (list ($quote stopped)
+      (and? (equal? (result ($quote ((car 5)))) ($quote (stopped)))
+            (equal? (result ($quote ((exit)))) ($quote (stopped)))))
+    (list ($quote limit)
+      ($let ((r (run-trees loop)))
+        (and? (not? (trees-complete? r)) (trees-complete? (run-trees early)))))
+    (list ($quote ground-untouched)
+      (and? (eq? $define! (eval ($quote $define!) (make-kernel-standard-environment)))
+            (not? ($binds? (make-kernel-standard-environment) %enter))))
+    (list ($quote picture)
+      (equal? (trees-lines (run-trees early) 80)
+        (list "WHAT YOU WROTE   WHAT RAN"
+              "program          program"
+              "├─ g             └─ out"
+              "├─ f                └─ f ↑ left"
+              "│  └─ guard            └─ guard ✓ ran ↑ left"
+              "└─ out                    └─ g → out ↑ left"
+              "" "result: 7")))
+    ; T counts moves: g opens on move 5 of the run, and control is there.
+    (list ($quote move-by-move)
+      ($let ((r (run-trees early)))
+        (and? (=? (trees-moves r) 12)
+              (equal? (trees-frame r 80 5)
+                (string-append "WHAT YOU WROTE   WHAT RAN\n"
+                  "program          program\n"
+                  "├─ g             └─ out\n"
+                  "├─ f                └─ f\n"
+                  "│  └─ guard            └─ guard\n"
+                  "└─ out                    └─ g ◀\n\nrunning"))
+              (equal? (trees-frame r 80 12) (trees-text r 80)))))
+    ; Folding: picked places stay with the path to them; the rest is counted.
+    (list ($quote fold-keeps-path-and-counts)
+      ($let ((tree (full ($quote ("program" ()
+                     ("a" ()) ("a" () ("b" ()))
+                     ("c" () ("d" ()) ("e" (left) ("f" ()) ("g" ())))
+                     ("h" ()))))))
+        (and?
+          (equal? (fold trees-eventful? tree)
+            ($quote ("program" () ("… 3 calls folded" ())
+                      ("c" () ("d" ()) ("e" (left) ("… 2 calls folded" ())))
+                      ("h" ()))))
+          (equal? (fold ($lambda (x) (equal? (car x) "b")) tree)
+            ($quote ("program" () ("a" ()) ("a" () ("b" ())) ("… 6 calls folded" ()))))
+          (equal? (fold ($lambda (#ignore) #f) tree)
+            ($quote ("program" () ("… 9 calls folded" ()))))
+          (equal? (fold ($lambda (#ignore) #t) tree) (plain tree)))))
+    (list ($quote fold-squeezes-recursion)
+      (and?
+        (equal?
+          (fold trees-eventful?
+            (full ($quote ("program" ()
+              ("go" (left) ("leaf" ()) ("go" (left) ("leaf" ()) ("go" (left) ("out" (error)))))))))
+          ($quote ("program" ()
+            ("go ×2" (left) ("… 2 calls folded" ()) ("go" (left) ("out" (error)))))))
+        ($let ((r (run-trees (recursion 40))))
+          (and? (equal? (fold trees-eventful? (trees-at r 30))
+                  ($quote ("program" () ("go ×28" () ("go" (here))))))
+                (equal? (fold trees-eventful? (trees-ran r))
+                  ($quote ("program" () ("… 41 calls folded" ()))))))))
+    (list ($quote fold-loses-no-mark)
+      (equal? (trees-frame (run-trees early) 80 12 trees-eventful?)
+              (trees-text (run-trees early) 80)))
+    ; What calls were given and returned, as it was then.
+    (list ($quote given-and-returned)
+      ($let* ((call ($lambda (tree) (cadddr tree)))
+              (now ($lambda (forms) (call (trees-ran (run-trees forms))))))
+        (and?
+          ($let ((x (now ($quote (($define! add ($lambda (a b) (+ a b))) (add 1 (+ 1 1)))))))
+            (and? (equal? (trees-given x) (list 1 2)) (equal? (trees-returned x) (list 3))))
+          ; An operative is given its operands as written.
+          ($let ((x (now ($quote (($define! q ($vau (x) #ignore x)) (q (+ 1 2)))))))
+            (and? (equal? (trees-given x) ($quote ((+ 1 2))))
+                  (equal? (trees-returned x) ($quote ((+ 1 2))))))
+          ; The text is from the moment of the call, before the mutation.
+          (equal?
+            (car (car (caddr (now ($quote (($define! l (list 1 2))
+                                          ($define! f ($lambda (x) (set-car! x 9) x)) (f l)))))))
+            "((1 2))")
+          (equal?
+            (car (cadr (caddr (now ($quote (($define! l (list 1 2))
+                                           ($define! f ($lambda (x) (set-car! x 9) x)) (f l)))))))
+            "(9 2)")
+          ; No answer when control left, and none yet while it runs.
+          (null? (trees-returned (now ($quote (($define! f ($lambda () (car 5))) (f))))))
+          ($let ((r (run-trees ($quote (($define! f ($lambda (x) x)) (f 1))))))
+            (and? (null? (trees-returned (call (trees-at r 2))))
+                  (equal? (trees-returned (call (trees-at r 3))) (list 1))))
+          ; Cyclic values, down and across, end.
+          (<? (string-length
+                (car (car (caddr (now
+                  ($quote (($define! c (list 1 2)) (encycle! c 0 2) (set-car! c c)
+                           ($define! f ($lambda (x) 0)) (f c))))))))
+              120))))
+    (list ($quote values-shown)
+      ($let ((r (run-trees early)))
+        (equal? (trees-frame r 80 12 ($quote values) trees-eventful?)
+          (string-append "WHAT YOU WROTE   WHAT RAN\n"
+            "program          program\n"
+            "├─ g             └─ out ⇒ 7\n"
+            "├─ f                └─ (f out) ↑ left\n"
+            "│  └─ guard            └─ guard ✓ ran ↑ left\n"
+            "└─ out                    └─ (g out) → out ↑ left\n\nresult: 7"))))
+    ; A long call gives way to its marks and its answer.
+    (list ($quote narrow-keeps-marks)
+      ($let ((r (run-trees ($quote
+              (($define! find ($lambda (l k) (apply-continuation k (car l))))
+               ($let/cc out (find (list 1 2 3 4 5 6 7 8 9) out)))))))
+        (equal? (trees-frame r 44 (trees-moves r) ($quote values))
+          (string-append "WHAT YOU WROTE   WHAT RAN\n"
+            "program          program\n"
+            "├─ find          └─ out ⇒ 1\n"
+            "└─ out              └─ (find (… → out ↑ left\n\nresult: 1"))))
+    (list ($quote hole-shown)
+      ($let* ((r (run-trees ($quote (($define! f ($lambda (x) x)) (f 1)))))
+              (call (cadddr (trees-ran r)))
+              (n (trees-number call))
+              (frame (trees-frame r 80 (trees-moves r) n)))
+        (and? (<? -1 n)
+              (trees-pointed? (cadddr (trees-point n (trees-ran r))))
+              (%t-contains? frame "f []")
+              (not? (%t-contains? (trees-frame r 80 (trees-moves r)) "[]")))))
+    ; A wrong answer that returned like any other: only its value shows it.
+    ; The call picked stays apart from the recursion around it.
+    (list ($quote fold-by-value)
+      ($let* ((r (run-trees ($quote
+                (($define! sum ($lambda (l) ($if (null? l) 0 (+ (car l) (sum (cdr l))))))
+                 (sum (list 1 2 3 4))))))
+             (pick ($lambda (x) (equal? (trees-given x) ($quote ((3 4)))))))
+        (and?
+          (equal? (fold trees-eventful? (trees-ran r)) ($quote ("program" () ("… 5 calls folded" ()))))
+          (equal? (fold pick (trees-ran r))
+            ($quote ("program" () ("sum ×2" () ("sum" () ("… 2 calls folded" ())))))))))
+    (list ($quote narrow)
+      (null? (filter ($lambda (l) (<? 24 (string-length l)))
+        (trees-lines (run-trees early) 24))))))

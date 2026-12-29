@@ -1,0 +1,87 @@
+; llm.vau: pure request/value API for the LLM extension (no network).
+($let ()
+  ($define! request
+    (llm-request-json "deepseek-flash" (list (llm-user "hi"))))
+  ($define! escaped
+    (llm-request-json "m" (list (llm-user "a\"b\\c\nd\t"))))
+  ($define! reply-json
+    (string-append
+      "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+      "\"content\":\"hello \\\"vau\\\"\\nline2\"},\"finish_reason\":\"stop\"}]}"))
+  ($define! parsed (llm-parse-json "{\"a\":true,\"b\":[1,2,null]}"))
+  (list
+    (list ($quote messages)
+      (and? (equal? (llm-system "s") (list "system" "s"))
+            (equal? (llm-user "u") (list "user" "u"))
+            (equal? (llm-assistant "a") (list "assistant" "a"))
+            (equal? (llm-message ($quote user) "m") (list "user" "m"))))
+    (list ($quote messages-json)
+      (string=? (llm-messages-json (list (llm-user "hi")))
+        "[{\"role\":\"user\",\"content\":\"hi\"}]"))
+    (list ($quote request)
+      (string=? request
+        "{\"model\":\"deepseek-flash\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"))
+    (list ($quote escaping)
+      (string=? escaped
+        "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"a\\\"b\\\\c\\nd\\t\"}]}"))
+    (list ($quote response-text)
+      (string=? (llm-response-text reply-json)
+        "hello \"vau\"\nline2"))
+    (list ($quote response-unicode)
+      (string=? (llm-response-text
+        "{\"choices\":[{\"message\":{\"content\":\"\\u0041\\u00e9\"}}]}")
+        "Aé"))
+    (list ($quote parse-json)
+      (and? (equal? (cdr (assoc "a" parsed)) #t)
+            (equal? (cdr (assoc "b" parsed)) (list 1 2 ($quote null)))
+            (equal? (llm-parse-json "{}") ())
+            (equal? (llm-parse-json "[]") ())))
+    (list ($quote endpoint)
+      (and? (string=? (llm-endpoint "https://api.deepseek.com")
+               "https://api.deepseek.com/chat/completions")
+            (string=? (llm-endpoint "https://api.deepseek.com/")
+               "https://api.deepseek.com/chat/completions")
+            (string=? (llm-endpoint "http://host/v1")
+               "http://host/v1/chat/completions")
+            (string=? (llm-endpoint "http://host/v1/chat/completions")
+               "http://host/v1/chat/completions")))
+    (list ($quote tool-message)
+      (and?
+        (equal? (llm-parse-json
+                 (llm-messages-json (list (llm-tool-result "c1" "ok"))))
+          (list (list (cons "role" "tool") (cons "tool_call_id" "c1")
+                      (cons "content" "ok"))))
+        (equal? (llm-parse-json
+                 (llm-messages-json
+                   (list (llm-assistant-calls ""
+                           (list (list "c1" "read" "{}"))))))
+          (list (list (cons "role" "assistant") (cons "content" "")
+                      (cons "tool_calls"
+                        (list (list (cons "id" "c1") (cons "type" "function")
+                                    (cons "function"
+                                      (list (cons "name" "read")
+                                            (cons "arguments" "{}")))))))))))
+    (list ($quote request-with-tools)
+      ($let ((req (llm-parse-json
+                    (llm-request-json-with "m"
+                      (list (llm-user "hi"))
+                      (list (llm-tool "read" "read a file"
+                              "{\"type\":\"object\"}"))))))
+        ($let ((tools (cdr (assoc "tools" req))))
+          (and? (= (length tools) 1)
+                (equal? (cdr (assoc "type" (car tools))) "function")
+                (equal? (cdr (assoc "name" (cdr (assoc "function" (car tools))))) "read")
+                (equal? (cdr (assoc "parameters" (cdr (assoc "function" (car tools)))))
+                        (llm-parse-json "{\"type\":\"object\"}"))))))
+    (list ($quote response-tool-calls)
+      ($let ((body
+              (string-append
+                "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,"
+                "\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+                "\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}")))
+        (equal? (llm-response-message body)
+          (list "" (list (list "call_1" "read" "{}"))))))
+    (list ($quote response-text-empty-tools)
+      ($let ((body "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}"))
+        (and? (string=? (llm-response-text body) "hi")
+              (equal? (llm-response-message body) (list "hi" ())))))))

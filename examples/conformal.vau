@@ -1,0 +1,3 @@
+; conformal.vau -- print the conformal attention derivation from core.
+; Run: bin/vau examples/conformal.vau
+(conformal-derivation)

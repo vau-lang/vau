@@ -1,0 +1,91 @@
+
+($provide!
+ (word? make-word word-name word-usage word-summary word-example word-source
+  word-row word-run
+  book? make-book book-words book-count book-get book-put
+  docs-cut docs-row? docs-row-name docs-row-status)
+
+  ($define! %word-tools (make-encapsulation-type))
+  ($define! %word-seal (car %word-tools))
+  ($define! %word1? (cadr %word-tools))
+  ($define! %word-open (caddr %word-tools))
+  ($define! make-word
+    ($lambda (name usage summary example source)
+      (%word-seal (list name usage summary example source))))
+  ($define! word? %word1?)
+  ($define! %word-fields
+    ($lambda (w) (%word-open w)))
+  ($define! word-name
+    ($lambda (w) (list-ref (%word-fields w) 0)))
+  ($define! word-usage
+    ($lambda (w) (list-ref (%word-fields w) 1)))
+  ($define! word-summary
+    ($lambda (w) (list-ref (%word-fields w) 2)))
+  ($define! word-example
+    ($lambda (w) (list-ref (%word-fields w) 3)))
+  ($define! word-source
+    ($lambda (w) (list-ref (%word-fields w) 4)))
+  ($define! word-row
+    ($lambda (w)
+      (list ($quote word) (word-name w) (word-usage w) (word-summary w)
+            (word-example w) (word-source w))))
+  ($define! word-run
+    ($lambda (w env) (eval (word-example w) env)))
+
+  ($define! %book-tools (make-encapsulation-type))
+  ($define! %book-seal (car %book-tools))
+  ($define! %book1? (cadr %book-tools))
+  ($define! %book-open (caddr %book-tools))
+  ($define! make-book
+    ($lambda (words) (%book-seal words)))
+  ($define! book? %book1?)
+  ($define! book-words
+    ($lambda (b) (%book-open b)))
+  ($define! book-count
+    ($lambda (b) (length (%book-open b))))
+
+  ($define! %docs-present
+    ($lambda (name source present)
+      ($if (null? present) #f
+        ($if ($and? (eq? (car (car present)) name)
+                   (equal? (cadr (car present)) source))
+          #t
+          (%docs-present name source (cdr present))))))
+  ($define! %docs-status
+    ($lambda (w present)
+      ($if (%docs-present (word-name w) (word-source w) present)
+        ($quote ok) ($quote dangling))))
+  ($define! %book-find
+    ($lambda (name words)
+      ($if (null? words) #f
+        ($if (eq? (word-name (car words)) name) (car words)
+          (%book-find name (cdr words))))))
+  ($define! %book-replace
+    ($lambda (w words)
+      ($if (null? words) (list w)
+        ($if (eq? (word-name (car words)) (word-name w))
+          (cons w (cdr words))
+          (cons (car words) (%book-replace w (cdr words)))))))
+  ($define! book-get
+    ($lambda (b name) (%book-find name (%book-open b))))
+  ($define! book-put
+    ($lambda (b w)
+      (%book-seal (%book-replace w (%book-open b)))))
+
+  ($define! %book-row
+    ($lambda (w present)
+      (list ($quote docs-row) (word-name w) (word-usage w) (word-summary w)
+            (word-example w) (word-source w)
+            (%docs-present (word-name w) (word-source w) present) (%docs-status w present))))
+  ($define! %book-cut-list
+    ($lambda (ws present)
+      ($if (null? ws) ()
+        (cons (%book-row (car ws) present) (%book-cut-list (cdr ws) present)))))
+  ($define! docs-cut
+    ($lambda (b present) (%book-cut-list (%book-open b) present)))
+  ($define! docs-row?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote docs-row)))))
+  ($define! docs-row-name
+    ($lambda (r) (list-ref r 1)))
+  ($define! docs-row-status
+    ($lambda (r) (list-ref r 7))))

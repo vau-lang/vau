@@ -1,0 +1,152 @@
+; rag.vau test: Recursive Adaptive Grammars, query and inverse operators.
+
+($let ()
+  ($define! A rag-default-algebra)
+
+  ; a^n b^n: <S, ()> ->   |   a <S, v1> b
+  ($define! anbn
+    (make-rag-grammar A rag-terminal-string? () 
+      ($lambda (m)
+        ($if (eq? m ($quote S))
+          (list
+            (make-rag-rule ($quote v0) (rag-lit ()) ())
+            (make-rag-rule ($quote v0) (rag-lit ())
+              (list (rag-syn ($quote a))
+                    (rag-pair (rag-lit ($quote S)) (rag-var ($quote v1)))
+                    (rag-syn ($quote b)))))
+          ()))))
+
+  ; {www}: W produces a token string as its semantic value; S duplicates it
+  ; through a query term that turns v1 into the next metasyntax.
+  ($define! www
+    (make-rag-grammar A rag-terminal-string? ()
+      ($lambda (m)
+        ($cond
+          ((eq? m ($quote C))
+            (list
+              (make-rag-rule ($quote v0) (rag-lit ($quote (a)))
+                (list (rag-syn ($quote a))))
+              (make-rag-rule ($quote v0) (rag-lit ($quote (b)))
+                (list (rag-syn ($quote b))))
+              (make-rag-rule ($quote v0) (rag-lit ($quote (c)))
+                (list (rag-syn ($quote c))))))
+          ((eq? m ($quote W))
+            (list
+              (make-rag-rule ($quote v0) (rag-lit ()) ())
+              (make-rag-rule ($quote v0)
+                (rag-op ($quote concat)
+                  (list (rag-var ($quote v1)) (rag-var ($quote v2))))
+                (list
+                  (rag-pair (rag-lit ($quote C)) (rag-var ($quote v1)))
+                  (rag-pair (rag-lit ($quote W)) (rag-var ($quote v2)))))))
+          ((eq? m ($quote S))
+            (list
+              (make-rag-rule ($quote v0) (rag-var ($quote v3))
+                (list
+                  (rag-pair (rag-lit ($quote W)) (rag-var ($quote v1)))
+                  (rag-pair (rag-var ($quote v1)) (rag-var ($quote v2)))
+                  (rag-pair (rag-var ($quote v1)) (rag-var ($quote v3)))))))
+          (#t ())))))
+
+  ; query term in a rule result: B : (a) -> (b), then (b) is terminal syntax.
+  ($define! qgram
+    (make-rag-grammar A rag-terminal-string? ()
+      ($lambda (m)
+        ($cond
+          ((eq? m ($quote A))
+            (list
+              (make-rag-rule ($quote v0) (rag-lit ($quote (a)))
+                (list (rag-syn ($quote a))))))
+          ((eq? m ($quote B))
+            (list
+              (make-rag-rule ($quote v0) (rag-lit ($quote (b)))
+                (list (rag-syn ($quote a))))))
+          ((eq? m ($quote Root))
+            (list
+              (make-rag-rule ($quote v0) (rag-var ($quote v1))
+                (list
+                  (rag-pair (rag-lit ($quote A)) (rag-var ($quote v1)))
+                  (rag-pair
+                    (rag-qry (rag-lit ($quote B)) (rag-var ($quote v1)))
+                    (rag-var ($quote v2)))))))
+          (#t ())))))
+
+  ($define! r (make-rag-rule ($quote v0) (rag-lit 1) ()))
+  ($define! d (rag-derivation qgram ($quote Root) ($quote (a b))))
+
+  (list
+    (list ($quote rag-algebra)
+      ($and? (rag-algebra? A)
+             (eq? (rag-algebra-name A) ($quote default))
+             (applicative? (rag-algebra-op A ($quote concat)))
+             (not? (rag-algebra-op A ($quote nope)))))
+    (list ($quote rag-terms)
+      ($and? (rag-lit? (rag-lit 5))
+             (= (rag-lit-value (rag-lit 5)) 5)
+             (rag-var? (rag-var ($quote x)))
+             (eq? (rag-var-name (rag-var ($quote x))) ($quote x))
+             (rag-op? (rag-op ($quote +) (list (rag-lit 1))))
+             (rag-qry? (rag-qry (rag-lit 1) (rag-lit 2)))
+             (rag-pair? (rag-pair (rag-lit 1) (rag-lit 2)))
+             (rag-inv? (rag-inv (rag-lit 1)))
+             (rag-syn? (rag-syn 1))))
+    (list ($quote rag-answer-term)
+      ($and? (rag-answer-term? (rag-lit 1))
+             (rag-answer-term? (rag-op ($quote concat)
+                                 (list (rag-lit ($quote (a)))
+                                       (rag-lit ($quote (b))))))
+             (not? (rag-answer-term? (rag-qry (rag-lit 1) (rag-lit 2))))
+             (not? (rag-answer-term? (rag-pair (rag-lit 1) (rag-lit 2))))
+             (not? (rag-answer-term? (rag-inv (rag-lit 1))))))
+    (list ($quote rag-inverse)
+      ($and? (equal? (rag-normalize (rag-inv (rag-inv (rag-lit 5))))
+                     (rag-lit 5))
+             (equal? (rag-normalize (rag-inv (rag-lit 5)))
+                     (rag-lit 5))
+             (rag-inv? (rag-normalize
+                         (rag-inv (rag-pair (rag-lit 1) (rag-lit 2)))))))
+    (list ($quote rag-rule-record)
+      ($and? (rag-rule? r)
+             (eq? (rag-rule-v0 r) ($quote v0))
+             (equal? (rag-rule-result r) (rag-lit 1))
+             (null? (rag-rule-rhs r))
+             (rag-grammar? anbn)
+             (rag-algebra? (rag-grammar-algebra anbn))))
+    (list ($quote rag-eval-algebra)
+      ($and? (= (rag-eval-term anbn
+                 (rag-op ($quote +) (list (rag-lit 2) (rag-lit 3))) ()) 5)
+             (equal? (rag-eval-term anbn
+                       (rag-op ($quote concat)
+                         (list (rag-lit ($quote (a))) (rag-lit ($quote (b))))) ())
+                     ($quote (a b)))))
+    (list ($quote rag-anbn)
+      ($and? (rag-accepts? anbn ($quote S) ($quote ()))
+             (rag-accepts? anbn ($quote S) ($quote (a b)))
+             (rag-accepts? anbn ($quote S) ($quote (a a b b)))
+             (not? (rag-accepts? anbn ($quote S) ($quote (a b b))))
+             (not? (rag-accepts? anbn ($quote S) ($quote (a a b))))
+             (not? (rag-accepts? anbn ($quote S) ($quote (b a))))
+             (equal? (rag-parse anbn ($quote S) ($quote (a b))) (list ()))))
+    (list ($quote rag-www)
+      ($and? (rag-accepts? www ($quote S) ($quote (a b c a b c a b c)))
+             (rag-accepts? www ($quote S) ($quote (a b a b a b)))
+             (not? (rag-accepts? www ($quote S) ($quote (a b c a b c))))
+             (not? (rag-accepts? www ($quote S) ($quote (a b a b a))))
+             (equal? (rag-parse www ($quote W) ($quote (a b)))
+                     (list ($quote (a b))))))
+    (list ($quote rag-query-term)
+      ($and? (equal? (rag-eval-term qgram
+                       (rag-qry (rag-lit ($quote B)) (rag-lit ($quote (a)))) ())
+                     ($quote (b)))
+             (equal? (rag-parse qgram ($quote Root) ($quote (a b)))
+                     (list ($quote (a))))))
+    (list ($quote rag-derivation-record)
+      ($and? (rag-derivation? d)
+             (eq? (rag-derivation-meta d) ($quote Root))
+             (equal? (rag-derivation-syntax d) ($quote (a b)))
+             (equal? (rag-derivation-results d) (list ($quote (a))))))
+    (list ($quote rag-bounded)
+      ($and? (equal? (rag-parse-depth www ($quote S)
+                       ($quote (a b c a b c a b c)) 2) ())
+             (equal? (rag-parse-depth qgram ($quote Root) ($quote (a b)) 0) ()))))
+)

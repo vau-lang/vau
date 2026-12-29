@@ -1,0 +1,54 @@
+; lists.vau -- pair and list tools beyond R-1RK.
+; Not in the report.  Loads beside core-self.vau and shares its helpers.
+
+($define! %mutable-pair1?
+  ($lambda (obj)
+    ($if (pair? obj)
+      (guard-dynamic-extent ()
+        ($lambda ()
+          (set-car! obj (car obj))
+          #t)
+        (list (list error-continuation
+          ($lambda (#ignore divert) (apply divert #f)))))
+      #f)))
+($define! mutable-pair?
+  ($lambda xs (%all? %mutable-pair1? xs)))
+($define! immutable-pair?
+  ($lambda xs
+    (%all?
+      ($lambda (x)
+        ($if (pair? x) (not? (%mutable-pair1? x)) #f))
+      xs)))
+($define! make-list
+  ($lambda (k . opt)
+    ($if ($and? (number? k) (exact? k) (integer? k) (>=? k 0))
+      ($if (%finite-list1? opt)
+        ($if (null? opt)
+          (%make-list-go k #inert ())
+          ($if (null? (cdr opt))
+            (%make-list-go k (car opt) ())
+            (%fail)))
+        (%fail))
+      (%fail))))
+($define! %make-list-go
+  ($lambda (k fill acc)
+    ($if (=? k 0)
+      acc
+      (%make-list-go (- k 1) fill (cons fill acc)))))
+($define! list-copy
+  ($lambda (x)
+    ($if (%countable-list1? x)
+      (%copy-sequence x)
+      (%fail))))
+($define! %reverse-list-go
+  ($lambda (ls acc)
+    ($if (null? ls) acc
+      (%reverse-list-go (cdr ls) (cons (car ls) acc)))))
+($define! reverse
+  ($lambda (ls)
+    ($if (%finite-list1? ls)
+      (%reverse-list-go ls ())
+      (%fail))))
+($define! list-set!
+  ($lambda (ls k v)
+    ($sequence (set-car! (list-tail ls k) v) #inert)))

@@ -1,0 +1,552 @@
+; open.vau -- functions that can be seen into, for partial evaluation.
+;
+; A combiner is sealed: nothing outside the kernel can read its body.  So peval
+; leaves a call to a program's own function as it is.  $open makes a function that
+; keeps its source beside it, and so agrees to be run ahead of time, remembered, or
+; specialized.  Called in the plain way it is an ordinary function.
+;
+; This only adds.  The admission rule: inside the guard the answer is the one plain
+; evaluation gives, outside it plain evaluation runs, and when a binding the rule
+; read has changed the case is outside.  Here the guard is
+;
+;   pure    every combiner the body reaches is a known pure one or is open and pure.
+;           open-why names the first that is not.  An effect in Shutt's sense, a
+;           throw, an assignment, or a lookup of what can be assigned, is never in.
+;   still   what is remembered cannot change: atoms, and pairs that are immutable
+;           all through (copy-es-immutable makes them).  Pairs are mutable unless
+;           made so, and an answer kept for a list that was then changed is wrong.
+;   same    every name the bodies read has the value it had.  env-version tells at
+;           once when nothing at all was bound; if something was, the names are asked.
+;
+; ($open formals . body)  an open function.
+; ($held formals . body)  an open function that remembers its answers by its
+;                         arguments, while the guard holds.  An answer that is a list
+;                         or a string is made immutable, since many may be given it.
+; (specialize f args)     f with some arguments known, unknown standing for the
+;                         others: a function of those, with the known work done.
+;                         It too asks whether what it read is the same, and if not,
+;                         calls f.
+;
+; specialize is online and has no binding-time analysis, after Kraken (Braswell,
+; Khan, Pande 2023).  Work under a test that is not known may never be needed, and
+; may not end, so it is not simply run.  A call met there is unfolded if it is not
+; inside a call to the same function, or if a known list has got shorter.  Else it
+; becomes a function of its own, made once for each set of known arguments, which is
+; how a loop stays a loop.  Jones, Gomard and Sestoft (1993) name the other way not to
+; end, new sets for ever, so there is a limit, and past it the plain call stays.
+;
+; Binding is by fresh names, and everything known is put in as a value, so the only
+; names in the result are its own and none can be captured.  An unknown argument is
+; bound with $let and never copied, so it is evaluated once and in its place.
+($provide! ($open $held open? open-why open-pure! held-size unknown specialize specialize-source specialize-text)
+
+  ($import! lists-module immutable-pair?)
+  ($import! text-module join clip pad repeat fit show)
+
+  ($define! %find
+    ($lambda (x rows) ($if (null? rows) () ($if (eq? x (car (car rows))) (car rows) (%find x (cdr rows))))))
+  ; map and filter for short lists: those of the report also take cyclic ones, and that
+  ; makes them slow here, where nearly every list has one or two items.
+  ($define! %each ($lambda (f xs) ($if (null? xs) () (cons (f (car xs)) (%each f (cdr xs))))))
+  ($define! %in?
+    ($lambda (x xs) ($if (null? xs) #f ($if (eq? x (car xs)) #t (%in? x (cdr xs))))))
+
+  ; ---- what is known pure ---------------------------------------------------
+  ; In a cell, by identity, so a program that rebinds a name is not fooled.  The last
+  ; row are pure when the functions they are given are.
+  ($define! %pure
+    (list
+      ; Those used most are first.
+      (list car cdr cadr null? eq? string=? pair? cons =? + - * list string-append equal? not? <? <=?
+        / = < <= > >= caar cddr caddr cdddr cadddr list* length list-ref append reverse symbol? boolean? number? string? char? exact?
+        integer? and? or? min max div mod abs symbol->string string->symbol
+        number->string string-length substring string<? string-ref char->integer
+        integer->char string->list list->string assoc member? copy-es-immutable inert? ignore?
+        join clip pad repeat fit show
+        map filter reduce apply)))
+  ; The author says that f is pure, when it cannot be open.
+  ($define! open-pure! ($lambda (f) ($if (applicative? f) (set-car! %pure (cons f (car %pure))) #inert)))
+
+  ; ---- open functions -------------------------------------------------------
+  ; A record is (function formals body environment held).
+  ($define! %opened (list ()))
+  ($define! %record ($lambda (f) (%find f (car %opened))))
+  ($define! open? ($lambda (f) (pair? (%record f))))
+  ($define! %open!
+    ($lambda (formals body env)
+      ; The source is made immutable, so that what it quotes is still.
+      ($let* ((body (copy-es-immutable body)) (f (eval (cons $lambda (cons formals body)) env)))
+        (set-car! %opened (cons (list f formals body env) (car %opened)))
+        f)))
+  ($define! $open ($vau (formals . body) env (%open! formals body env)))
+
+  ; ---- the guard: pure ------------------------------------------------------
+  ; () when term reaches only pure combiners, or (reason name).  bound are the names
+  ; bound inside.  seen is (records reads): the open functions reached, so recursion
+  ; ends, and every name in them that is bound outside, each (environment name . value).
+  ($define! %names
+    ($lambda (pattern more)
+      ($cond ((symbol? pattern) (cons pattern more))
+             ((pair? pattern) (%names (car pattern) (%names (cdr pattern) more)))
+             (#t more))))
+  ($define! %first-bad
+    ($lambda (terms bound env seen)
+      ($if (pair? terms)
+        ($let ((bad (%bad-in (car terms) bound env seen)))
+          ($if (null? bad) (%first-bad (cdr terms) bound env seen) bad))
+        ())))
+  ; A body, where $define! binds a name for the rest and for itself.
+  ($define! %bad-body
+    ($lambda (body bound env seen)
+      ($if (not? (pair? body)) ()
+        ($let* ((x (car body))
+                (define? ($and? (pair? x) (symbol? (car x)) (not? (%in? (car x) bound))
+                                (eq? (%value (car x) env) $define!)))
+                (bound ($if define? (%names (cadr x) bound) bound))
+                (bad (%bad-in ($if define? (caddr x) x) bound env seen)))
+          ($if (null? bad) (%bad-body (cdr body) bound env seen) bad)))))
+  ($define! %nothing (list ($quote nothing)))
+  ($define! %value
+    ($lambda (name env)
+      ($if (eval (list $binds? env name) env) (eval name env) %nothing)))
+  ($define! %bad-value
+    ($lambda (v name seen)
+      ($cond
+        ((eq? v %nothing) (list ($quote unbound) name))
+        ((not? (combiner? v)) ($if (%still? v) () (list ($quote can-change) name)))
+        ((%in? v (car %pure)) ())
+        (#t
+          ($let ((r (%record v)))
+            ($cond
+              ((null? r) (list ($quote not-open) name))
+              ((%in? r (car seen)) ())
+              (#t
+                ($let (((#ignore formals body env . #ignore) r))
+                  (%see! r seen)
+                  (%bad-body body (%names formals ()) env seen)))))))))
+  ; More names than are read may be noted, such as one that is only quoted.  That is
+  ; safe: at worst something is made again.
+  ($define! %see!
+    ($lambda (r seen)
+      ($let* (((#ignore #ignore body env . #ignore) r))
+        ($define! go
+          ($lambda (x names)
+            ($cond ((pair? x) (go (cdr x) (go (car x) names)))
+                   ((symbol? x) ($if (%in? x names) names (cons x names)))
+                   (#t names))))
+        (set-car! seen (cons r (car seen)))
+        (set-car! (cdr seen)
+          (append (map ($lambda (name) (cons env (cons name (%value name env)))) (go body ())) (cadr seen))))))
+  ($define! %nothing-seen ($lambda () (list () ())))
+  ($define! %bad-in
+    ($lambda (x bound env seen)
+      ($cond
+        ((symbol? x) ($if (%in? x bound) () (%bad-value (%value x env) x seen)))
+        ((not? (pair? x)) ())
+        (#t
+          ($let ((op ($cond ((not? (symbol? (car x))) (car x)) ((%in? (car x) bound) ())
+                            (#t (%value (car x) env))))
+                 (rest (cdr x)))
+            ($cond
+              ((not? (operative? op)) (%first-bad x bound env seen))
+              ((eq? op $quote) ())
+              (($or? (eq? op $if) (eq? op $and?) (eq? op $or?)) (%first-bad rest bound env seen))
+              ((eq? op $sequence) (%bad-body rest bound env seen))
+              ((eq? op $cond)
+                (%first-bad (map ($lambda (clause) (cons $sequence clause)) rest) bound env seen))
+              ((eq? op $lambda) (%bad-body (cdr rest) (%names (car rest) bound) env seen))
+              ((eq? op $let)
+                ($let ((bad (%first-bad (map cadr (car rest)) bound env seen)))
+                  ($if (null? bad) (%bad-body (cdr rest) (%names (map car (car rest)) bound) env seen) bad)))
+              ((eq? op $let*)
+                ($if (null? (car rest)) (%bad-body (cdr rest) bound env seen)
+                  ($let ((bad (%bad-in (cadr (car (car rest))) bound env seen)))
+                    ($if (null? bad)
+                      (%bad-in (list* $let* (cdr (car rest)) (cdr rest))
+                        (%names (car (car (car rest))) bound) env seen)
+                      bad))))
+              (#t (list ($quote operative) (car x)))))))))
+  ; Why f cannot be admitted, or ().
+  ($define! open-why ($lambda (f) (%bad-value f f (%nothing-seen))))
+
+  ; ---- the guard: still -----------------------------------------------------
+  ; An immutable pair holds no mutable one (copy-es-immutable goes all the way down),
+  ; so only the first is asked, and what was once found still is so for good.
+  ($define! %found (list () 0))
+  ($define! %still?
+    ($lambda (x)
+      ($cond
+        ((not? (pair? x)) (%still-atom? x))
+        ((%in? x (car %found)) #t)
+        (($and? (immutable-pair? x) (%still-inside? x))
+          ($if (<? (cadr %found) 32) #inert
+            ($sequence (set-car! %found ()) (set-car! (cdr %found) 0)))
+          (set-car! %found (cons x (car %found)))
+          (set-car! (cdr %found) (+ (cadr %found) 1))
+          #t)
+        (#t #f))))
+  ($define! %still-inside?
+    ($lambda (x)
+      ($if (pair? x) ($if (%still-inside? (car x)) (%still-inside? (cdr x)) #f) (%still-atom? x))))
+  ($define! %still-atom?
+    ($lambda (x)
+      ($cond
+        ((null? x) #t) ((symbol? x) #t) ((string? x) (immutable-string? x)) ((boolean? x) #t)
+        ((combiner? x) ($or? (%in? x (car %pure)) (null? (open-why x))))
+        (#t ($or? (number? x) (char? x) (inert? x) (ignore? x))))))
+  ($define! %all-still? ($lambda (xs) ($if (null? xs) #t ($and? (%still? (car xs)) (%all-still? (cdr xs))))))
+
+  ; ---- the guard: same, and what is remembered -----------------------------
+  ($define! %versions
+    ($lambda (records out)
+      ($cond ((null? records) out)
+             ((pair? (%find (cadddr (car records)) out)) (%versions (cdr records) out))
+             (#t ($let ((env (cadddr (car records))))
+                   (%versions (cdr records) (cons (cons env (env-version env)) out)))))))
+  ($define! %same-numbers?
+    ($lambda (a b)
+      ($cond ((null? a) (null? b)) ((null? b) #f)
+             ((=? (car a) (car b)) (%same-numbers? (cdr a) (cdr b))) (#t #f))))
+  ($define! %same-versions?
+    ($lambda (versions)
+      ($cond ((null? versions) #t)
+             ((%same-numbers? (cdr (car versions)) (env-version (car (car versions)))) (%same-versions? (cdr versions)))
+             (#t #f))))
+  ; What was read, to ask again: (versions reads).
+  ($define! %watch ($lambda (seen) (list (%versions (car seen) ()) (cadr seen))))
+  ($define! %same-reads?
+    ($lambda (reads)
+      ($cond ((null? reads) #t)
+             (($let (((env name . value) (car reads)))
+                ($let ((now (%value name env))) (eq? now value)))
+               (%same-reads? (cdr reads)))
+             (#t #f))))
+  ($define! %holds?
+    ($lambda (watch)
+      ($cond
+        ((%same-versions? (car watch)) #t)
+        ((%same-reads? (cadr watch))
+          (set-car! watch (map ($lambda ((env . #ignore)) (cons env (env-version env))) (car watch)))
+          #t)
+        (#t #f))))
+  ; Two still values that are the same one, or equal atoms.
+  ($define! %same?
+    ($lambda (a b)
+      ; eq? compares numbers and immutable strings by what they are.
+      (eq? a b)))
+  ($define! %same-all?
+    ($lambda (as bs)
+      ($cond ((null? as) (null? bs)) ((null? bs) #f)
+             ((%same? (car as) (car bs)) (%same-all? (cdr as) (cdr bs))) (#t #f))))
+  ($define! %recall
+    ($lambda (args rows)
+      ($cond ((null? rows) ()) ((%same-all? args (car (car rows))) (car rows)) (#t (%recall args (cdr rows))))))
+  ($define! %most 64)
+  ($define! %fixed
+    ($lambda (x)
+      ($cond ((string? x) (string->immutable-string x)) ((pair? x) (%fixed-inside (copy-es-immutable x))) (#t x))))
+  ; The strings in a list: it is copied again only when one of them is mutable.
+  ($define! %fixed-inside
+    ($lambda (x)
+      ($define! go
+        ($lambda (x) ($cond ((pair? x) (cons (go (car x)) (go (cdr x)))) ((string? x) (string->immutable-string x)) (#t x))))
+      ($if (%still-inside? x) x (copy-es-immutable (go x)))))
+  ; What a held function has is (rows count admitted? watch); watch is () before the
+  ; first call.
+  ($define! $held
+    ($vau (formals . body) env
+      ($let* ((plain (%open! formals body env)) (memory (list () 0 #f ())))
+        ($define! admit!
+          ($lambda ()
+            ($let* ((seen (%nothing-seen)) (bad (%bad-value plain plain seen)))
+              (set-car! memory ())
+              (set-car! (cdr memory) 0)
+              (set-cdr! (cdr memory) (list (null? bad) (%watch seen))))))
+        ($define! f
+          ($lambda args
+            ($if ($or? (null? (cadddr memory)) (not? (%holds? (cadddr memory)))) (admit!) #inert)
+            ($if (not? (caddr memory)) (%fixed (apply plain args))
+              ($let ((row (%recall args (car memory))))
+                ($if (pair? row) (cdr row)
+                  ($let ((answer (%fixed (apply plain args))))
+                    ($if ($and? (%all-still? args) (%still? answer))
+                      ($sequence
+                        ($if (<? (cadr memory) %most) #inert
+                          ($sequence (set-car! memory ()) (set-car! (cdr memory) 0)))
+                        (set-car! memory (cons (cons args answer) (car memory)))
+                        (set-car! (cdr memory) (+ (cadr memory) 1)))
+                      #inert)
+                    answer))))))
+        (set-car! %opened (cons (list f formals (caddr (%record plain)) env memory) (car %opened)))
+        f)))
+  ; How many answers f holds.
+  ($define! held-size ($lambda (f) (cadr (car (cddddr (%record f))))))
+
+  ; ---- specialize -----------------------------------------------------------
+  ; A part is (#t . value) when it is known, and (#f . code) when it is not.
+  ($define! unknown (list ($quote unknown)))
+  ($define! %known ($lambda (v) (cons #t v)))
+  ($define! %code ($lambda (c) (cons #f c)))
+  ($define! %code-of
+    ($lambda (part)
+      ($let ((x (cdr part)))
+        ($if ($and? (car part) ($or? (pair? x) (symbol? x))) (list $quote x) x))))
+  ($define! %all-known? ($lambda (parts) ($if (null? parts) #t ($and? (car (car parts)) (%all-known? (cdr parts))))))
+  ; job is (stop count fuel made seen): the way out when the source has something this
+  ; does not do, a number for names, the calls left to unfold, the functions made, each
+  ; (record parts name definition), and what was seen, as above.
+  ($define! %stop ($lambda (job why) (apply-continuation (car job) (list why))))
+  ($define! %fresh
+    ($lambda (job name)
+      (set-car! (cdr job) (+ (cadr job) 1))
+      (string->symbol (string-append (symbol->string name) "_" (number->string (cadr job))))))
+  ($define! %seen ($lambda (job) (car (cddddr job))))
+  ; vars are (name . part).  path is the open calls this is inside, (record . parts),
+  ; and maybe? says that a test not known stands before this.
+  ($define! %pe
+    ($lambda (x vars env path maybe? job)
+      ($define! go ($lambda (x) (%pe x vars env path maybe? job)))
+      ($cond
+        ((symbol? x)
+          ($let ((row (%find x vars)))
+            ($if (pair? row) (cdr row)
+              ($let ((v (%value x env)))
+                ($cond
+                  ((eq? v %nothing) (%stop job (list ($quote unbound) x)))
+                  ; What can change is looked up when the result runs.
+                  (($or? (combiner? v) (%still? v)) (%known v))
+                  (#t (%code (list eval (list $quote x) env))))))))
+        ((not? (pair? x)) (%known x))
+        (#t
+          ($let* ((head ($if (combiner? (car x)) (%known (car x)) (go (car x)))) (op (cdr head)) (rest (cdr x)))
+            ($cond
+              (($and? (car head) (operative? op)) (%pe-form op rest vars env path maybe? job))
+              ((not? (car head)) (%code (cons op (%each %code-of (%each go rest)))))
+              ((applicative? op) (%pe-call op (%each go rest) path maybe? job))
+              (#t (%stop job (list ($quote not-a-call) x)))))))))
+  ($define! %pe-form
+    ($lambda (op rest vars env path maybe? job)
+      ($define! go ($lambda (x) (%pe x vars env path maybe? job)))
+      ($cond
+        ((eq? op $quote) (%known (car rest)))
+        ((eq? op $if)
+          ($let ((test (go (car rest))))
+            ($cond
+              ((not? (car test))
+                ($let ((branch ($lambda (x) (%code-of (%pe x vars env path #t job)))))
+                  (%code (list $if (cdr test) (branch (cadr rest)) (branch (caddr rest))))))
+              ((eq? (cdr test) #t) (go (cadr rest)))
+              ((eq? (cdr test) #f) (go (caddr rest)))
+              (#t (%stop job (list ($quote not-a-test) (car rest)))))))
+        ((eq? op $cond)
+          ($if (null? rest) (%known #inert)
+            (go (list $if (car (car rest)) (cons $sequence (cdr (car rest))) (cons $cond (cdr rest))))))
+        ((eq? op $and?)
+          ($cond ((null? rest) (%known #t)) ((null? (cdr rest)) (%truth $and? (go (car rest)) job))
+                 (#t (go (list $if (car rest) (cons $and? (cdr rest)) #f)))))
+        ((eq? op $or?)
+          ($cond ((null? rest) (%known #f)) ((null? (cdr rest)) (%truth $or? (go (car rest)) job))
+                 (#t (go (list $if (car rest) #t (cons $or? (cdr rest)))))))
+        ((eq? op $sequence)
+          ($if (null? rest) (%known #inert) (%pe-body rest vars env path maybe? job)))
+        ((eq? op $let)
+          (%bind (%each car (car rest)) (%each go (%each cadr (car rest))) vars job
+            ($lambda (vars) (%pe-body (cdr rest) vars env path maybe? job))))
+        ((eq? op $let*)
+          ($if (null? (car rest)) (%pe-body (cdr rest) vars env path maybe? job)
+            (go (list $let (list (car (car rest))) (list* $let* (cdr (car rest)) (cdr rest))))))
+        ((eq? op $lambda)
+          ; When and whether it is called is not known here.
+          ($let* ((names (%names (car rest) ())) (fresh (%each ($lambda (n) (%fresh job n)) names)))
+            (%code
+              (list $lambda (%rename (car rest) names fresh)
+                (%code-of
+                  (%pe-body (cdr rest) (append (map ($lambda (n f) (cons n (%code f))) names fresh) vars)
+                    env path #t job))))))
+        (#t (%stop job (list ($quote operative) op))))))
+  ($define! %truth
+    ($lambda (op part job)
+      ($cond ((not? (car part)) (%code (list op (cdr part)))) ((boolean? (cdr part)) part)
+             (#t (%stop job (list ($quote not-a-test) (cdr part)))))))
+  ($define! %rename
+    ($lambda (pattern names fresh)
+      ($cond ((pair? pattern) (cons (%rename (car pattern) names fresh) (%rename (cdr pattern) names fresh)))
+             ((symbol? pattern) ($if (eq? pattern (car names)) (car fresh) (%rename pattern (cdr names) (cdr fresh))))
+             (#t pattern))))
+  ($define! %pe-body
+    ($lambda (body vars env path maybe? job)
+      ($if (null? (cdr body)) (%pe (car body) vars env path maybe? job)
+        ($if ($and? (pair? (car body)) (symbol? (car (car body))) (eq? (%value (car (car body)) env) $define!))
+          (%stop job (list ($quote operative) ($quote $define!)))
+          ($let ((first (%pe (car body) vars env path maybe? job))
+                 (rest (%pe-body (cdr body) vars env path maybe? job)))
+            ($if (car first) rest (%code (list $sequence (cdr first) (%code-of rest)))))))))
+  ; Bind patterns to parts and go on with then.  Code is bound to a fresh name, so it
+  ; stays in its place and runs once, whether or not what follows uses it.
+  ($define! %bind
+    ($lambda (patterns parts vars job then)
+      ($define! go
+        ($lambda (patterns parts vars lets)
+          ($if (null? patterns)
+            ($let ((out (then vars)))
+              ($if (null? lets) out (%code (list $let (reverse lets) (%code-of out)))))
+            ($let ((p (car patterns)) (part (car parts)))
+              ($cond
+                ((car part) (go (cdr patterns) (cdr parts) (%match p (cdr part) vars job) lets))
+                ((symbol? (cdr part))
+                  (go (cdr patterns) (cdr parts) (%match-code p part vars job) lets))
+                (#t
+                  ($let ((name (%fresh job ($if (symbol? p) p ($quote it)))))
+                    (go (cdr patterns) (cdr parts) (%match-code p (%code name) vars job)
+                      (cons (list name (cdr part)) lets)))))))))
+      (go patterns parts vars ())))
+  ($define! %match-code
+    ($lambda (p part vars job)
+      ($cond ((symbol? p) (cons (cons p part) vars)) ((ignore? p) vars)
+             (#t (%stop job (list ($quote pattern) p))))))
+  ($define! %match
+    ($lambda (p v vars job)
+      ($cond ((symbol? p) (cons (cons p (%known v)) vars)) ((ignore? p) vars)
+             (($and? (pair? p) (pair? v)) (%match (cdr p) (cdr v) (%match (car p) (car v) vars job) job))
+             (($and? (null? p) (null? v)) vars)
+             (#t (%stop job (list ($quote pattern) p))))))
+  ; The formals of a call as patterns and parts.  Formals past the last pair take a
+  ; list, which can be made only when all of it is known.
+  ($define! %formals
+    ($lambda (formals parts job)
+      ($cond
+        ((null? formals) ($if (null? parts) (cons () ()) (%stop job (list ($quote arguments) parts))))
+        ((pair? formals)
+          ($if (null? parts) (%stop job (list ($quote arguments) formals))
+            ($let (((ps . qs) (%formals (cdr formals) (cdr parts) job)))
+              (cons (cons (car formals) ps) (cons (car parts) qs)))))
+        ((%all-known? parts) (cons (list formals) (list (%known (%each cdr parts)))))
+        (#t (%stop job (list ($quote pattern) formals))))))
+
+  ($define! %pe-call
+    ($lambda (f parts path maybe? job)
+      ($let ((r (%record f)) (known? (%all-known? parts)))
+        ($define! plain ($lambda () (%code (cons f (%each %code-of parts)))))
+        ($define! no-functions?
+          ($lambda (parts) ($if (null? parts) #t ($if (combiner? (cdr (car parts))) #f (no-functions? (cdr parts))))))
+        ($cond
+          ((null? r)
+            ; What is pure ends, so it may run even where it may not be needed.  If it
+            ; signals an error, that is left for when it is.  A function given to it
+            ; might not end, so then it waits.
+            ($if ($and? known? (%in? f (car %pure))
+                        ($or? (not? maybe?) (no-functions? parts)))
+              ($let ((answer (%try f (%each cdr parts)))) ($if (null? answer) (plain) (%known (car answer))))
+              (plain)))
+          ; Plain evaluation is quicker than this, when all is known and needed.
+          (($and? known? (not? maybe?) (null? (%bad-value f f (%seen job))))
+            ($let ((answer (%try f (%each cdr parts)))) ($if (null? answer) (plain) (%known (car answer)))))
+          ((=? (caddr job) 0) (plain))
+          (#t
+            ($let ((outer (%find r path)))
+              ($cond
+                (($or? (null? outer) (not? maybe?) (%shorter? parts (cdr outer))) (%unfold r parts path maybe? job))
+                (known? (plain))
+                (#t (%loop r parts path job)))))))))
+  ($define! %try
+    ($lambda (f args)
+      (with-error-handler
+        ($lambda () ($if (%all-pure? args) (list (apply f args)) ()))
+        ($lambda (#ignore) ()))))
+  ($define! %all-pure?
+    ($lambda (args)
+      ($cond ((null? args) #t) (($and? (combiner? (car args)) (pair? (open-why (car args)))) #f)
+             (#t (%all-pure? (cdr args))))))
+  ; Whether a known list is a tail of what it was in the call around this one.  That
+  ; can go on only as long as the list.
+  ($define! %shorter?
+    ($lambda (parts outer)
+      ($cond
+        (($or? (null? parts) (null? outer)) #f)
+        (($and? (car (car parts)) (car (car outer)) (%tail? (cdr (car parts)) (cdr (car outer)))) #t)
+        (#t (%shorter? (cdr parts) (cdr outer))))))
+  ($define! %tail?
+    ($lambda (x list) ($cond ((not? (pair? list)) #f) ((eq? x (cdr list)) #t) (#t (%tail? x (cdr list))))))
+  ($define! %unfold
+    ($lambda (r parts path maybe? job)
+      ($let* (((#ignore formals body env . #ignore) r) ((ps . qs) (%formals formals parts job)))
+        (set-car! (cddr job) (- (caddr job) 1))
+        ($if (%in? r (car (%seen job))) #inert (%see! r (%seen job)))
+        (%bind ps qs () job ($lambda (vars) (%pe-body body vars env (cons (cons r parts) path) maybe? job))))))
+  ; A function for r with these known parts, made once.
+  ($define! %most-made 16)
+  ($define! %loop
+    ($lambda (r parts path job)
+      ($define! same-parts?
+        ($lambda (as bs)
+          ($cond ((null? as) (null? bs)) ((null? bs) #f)
+                 (($and? (car (car as)) (car (car bs))) ($and? (%same? (cdr (car as)) (cdr (car bs))) (same-parts? (cdr as) (cdr bs))))
+                 (($or? (car (car as)) (car (car bs))) #f) (#t (same-parts? (cdr as) (cdr bs))))))
+      ($define! find
+        ($lambda (made)
+          ($cond ((null? made) ())
+                 (($and? (eq? r (car (car made))) (same-parts? parts (cadr (car made)))) (car made))
+                 (#t (find (cdr made))))))
+      ($define! unknowns ($lambda (parts) (filter ($lambda (p) (not? (car p))) parts)))
+      ($let ((row (find (cadddr job))) (args (%each cdr (unknowns parts))))
+        ($cond
+          ((pair? row) (%code (cons (caddr row) args)))
+          ((<? %most-made (length (cadddr job))) (%code (cons (car r) (%each %code-of parts))))
+          (#t
+            ($let* ((name (%fresh job ($quote loop))) (row (list r parts name ()))
+                    (inner (%each ($lambda (p) ($if (car p) p (%code (%fresh job ($quote x))))) parts)))
+              (set-car! (cdddr job) (cons row (cadddr job)))
+              (set-car! (cdddr row)
+                (list $lambda (%each cdr (unknowns inner)) (%code-of (%unfold r inner path #t job))))
+              (%code (cons name args))))))))
+
+  ; (#t code watch), or (#f reason) when f stays as it is.
+  ($define! specialize-source
+    ($lambda (f args)
+      ($let ((r (%record f)))
+        ($if (null? r) (list #f (list ($quote not-open) f))
+          ($let/cc out
+            ($let* ((job (list () 0 5000 () (%nothing-seen)))
+                    (parts (%each ($lambda (a) ($if (eq? a unknown) (%code (%fresh job ($quote x))) (%known a))) args))
+                    (bad ($if (%all-still? (%each cdr (filter car parts))) () (list ($quote can-change) ($quote arguments)))))
+              (set-car! job (extend-continuation out ($lambda (why) (list #f why))))
+              ($if (pair? bad) (list #f bad)
+                ($let* ((body (%code-of (%unfold r parts () #f job)))
+                        (whole (list $lambda (%each cdr (filter ($lambda (p) (not? (car p))) parts)) body)))
+                  (list #t
+                    ($if (null? (cadddr job)) whole
+                      (list $letrec (%each ($lambda (row) (list (caddr row) (cadddr row))) (cadddr job)) whole))
+                    (%watch (%seen job)))))))))))
+  ; The code of (specialize f args) as text, with names for the combiners in it.
+  ($define! %shown
+    ($quote ($if $let $letrec $lambda $sequence $quote $and? $or? + - * / = < <= > >= cons car cdr cadr cddr
+             caddr list list* length append equal? eq? pair? null? not? string=? string-append substring
+             string-length string-ref number->string symbol->string map filter apply join mod div eval)))
+  ($define! %here (get-current-environment))
+  ($define! specialize-text
+    ($lambda (f args)
+      ($define! named
+        ($lambda (x names)
+          ($cond ((null? names) ($quote <function>)) ((eq? x (eval (car names) %here)) (car names))
+                 (#t (named x (cdr names))))))
+      ($define! read
+        ($lambda (x)
+          ($cond ((pair? x) (cons (read (car x)) (read (cdr x)))) ((combiner? x) (named x %shown))
+                 ((environment? x) ($quote <environment>)) (#t x))))
+      ($let (((#ignore x . #ignore) (specialize-source f args))) (show (read x)))))
+  ; f of the arguments that are unknown.  When f cannot be specialized, or what was read
+  ; has changed, this is f, given the known ones when it is called, so the answer is the
+  ; same either way.
+  ($define! specialize
+    ($lambda (f args)
+      ($define! fill
+        ($lambda (args more)
+          ($cond ((null? args) more)
+                 ((eq? (car args) unknown) (cons (car more) (fill (cdr args) (cdr more))))
+                 (#t (cons (car args) (fill (cdr args) more))))))
+      ($define! plain ($lambda more (apply f (fill args more))))
+      ($let (((ok? code . watch) (specialize-source f args)))
+        ($if (not? ok?) plain
+          ($let ((quick (eval code (make-environment))) (watch (car watch)))
+            ($lambda more (apply ($if (%holds? watch) quick plain) more)))))))
+)

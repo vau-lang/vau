@@ -1,0 +1,3 @@
+($let ()
+  ($define! inc ($lambda (x) (+ x 1)))
+  (list (inc 4) (car (list 1 2)) (* 6 7) (/ 1 2)))

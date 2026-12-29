@@ -1,0 +1,1504 @@
+; core-self.vau -- the R-1RK library features, in the order of the report.
+; Each heading names a report section and each entry its number.  A helper sits
+; before the first entry that needs it.  self.vau supplies the features listed
+; as "in self.vau".  Names that are not in the report live in src/lib/.
+
+; ==== Before section 4 ====
+; Every later definition uses $lambda (5.3.2), and list checks come next.
+; $quote is not a report feature.  The port code below uses it for its tags.
+
+($define! $quote ($vau (x) #ignore x))
+($define! $lambda %lambda-op)
+($define! %fail ($lambda () (car 1)))
+; In self.vau: %finite-list1? and %countable-list1?, the shape of one object
+; (3.9), and %copy-onto, a copy of a finite list with another tail.
+
+; ==== 4.1 Booleans ====
+; In self.vau: boolean?.
+
+; ==== 4.2 Equivalence under mutation (optional) ====
+; In self.vau: eq?.
+
+; ==== 4.4 Symbols ====
+; In self.vau: symbol?.
+
+; ==== 4.5 Control ====
+; In self.vau: inert?, $if.
+
+; ==== 4.6 Pairs and lists ====
+; In self.vau: pair?, null?, cons.
+
+; ==== 4.7 Pair mutation (optional) ====
+; In self.vau: set-car!, set-cdr!, copy-es-immutable.
+
+; ==== 4.8 Environments ====
+; In self.vau: environment?, ignore?, eval, make-environment.
+
+; ==== 4.9 Environment mutation (optional) ====
+; In self.vau: $define!.
+
+; ==== 4.10 Combiners ====
+; In self.vau: operative?, applicative?, $vau, wrap, unwrap.
+
+; ==== 5.1 Control ====
+
+; 5.1.1 $sequence
+($define! $sequence %sequence-op)
+
+; ==== 5.2 Pairs and lists ====
+
+; 5.2.1 list
+($define! list (wrap ($vau x #ignore x)))
+
+($define! %list*-go
+  ($lambda (x rest)
+    ($if (null? rest) x (cons x (%list*-go (car rest) (cdr rest))))))
+; 5.2.2 list*
+($define! list*
+  ($lambda (head . tail) (%list*-go head tail)))
+
+; ==== 5.4 Pairs and lists ====
+; In self.vau: car, cdr.
+
+; 5.4.2 caar, cadr, ... cddddr
+($define! caar ($lambda (x) (car (car x))))
+($define! cadr ($lambda (x) (car (cdr x))))
+($define! cdar ($lambda (x) (cdr (car x))))
+($define! cddr ($lambda (x) (cdr (cdr x))))
+($define! caaar ($lambda (x) (car (caar x))))
+($define! caadr ($lambda (x) (car (cadr x))))
+($define! cadar ($lambda (x) (car (cdar x))))
+($define! caddr ($lambda (x) (car (cddr x))))
+($define! cdaar ($lambda (x) (cdr (caar x))))
+($define! cdadr ($lambda (x) (cdr (cadr x))))
+($define! cddar ($lambda (x) (cdr (cdar x))))
+($define! cdddr ($lambda (x) (cdr (cddr x))))
+($define! caaaar ($lambda (x) (car (caaar x))))
+($define! caaadr ($lambda (x) (car (caadr x))))
+($define! caadar ($lambda (x) (car (cadar x))))
+($define! caaddr ($lambda (x) (car (caddr x))))
+($define! cadaar ($lambda (x) (car (cdaar x))))
+($define! cadadr ($lambda (x) (car (cdadr x))))
+($define! caddar ($lambda (x) (car (cddar x))))
+($define! cadddr ($lambda (x) (car (cdddr x))))
+($define! cdaaar ($lambda (x) (cdr (caaar x))))
+($define! cdaadr ($lambda (x) (cdr (caadr x))))
+($define! cdadar ($lambda (x) (cdr (cadar x))))
+($define! cdaddr ($lambda (x) (cdr (caddr x))))
+($define! cddaar ($lambda (x) (cdr (cdaar x))))
+($define! cddadr ($lambda (x) (cdr (cdadr x))))
+($define! cdddar ($lambda (x) (cdr (cddar x))))
+($define! cddddr ($lambda (x) (cdr (cdddr x))))
+
+; ==== 5.5 Combiners ====
+
+; 5.5.1 apply
+($define! apply
+  ($lambda (appv arg . opt)
+    ($if (applicative? appv)
+      ($if (%finite-list1? opt)
+        ($if (null? opt)
+          (eval (cons (unwrap appv) arg) (make-environment))
+          ($if (null? (cdr opt))
+            ($if (environment? (car opt))
+              (eval (cons (unwrap appv) arg) (car opt))
+              (%fail))
+            (%fail)))
+        (%fail))
+      (%fail))))
+
+; ==== 5.6 Control ====
+($define! %memq-node?
+  ($lambda (x xs)
+    ($if (null? xs) #f
+      ($if (eq? x (car xs)) #t (%memq-node? x (cdr xs))))))
+($define! %all?-go
+  ($lambda (p xs seen)
+    ($if (null? xs) #t
+      ($if (pair? xs)
+        ($if (%memq-node? xs seen) #t
+          ($if (p (car xs)) (%all?-go p (cdr xs) (cons xs seen)) #f))
+        #f))))
+; Only a list that is not finite needs the pairs seen so far.
+($define! %all?-finite
+  ($lambda (p xs)
+    ($if (null? xs) #t ($if (p (car xs)) (%all?-finite p (cdr xs)) #f))))
+($define! %all?
+  ($lambda (p xs)
+    ($if (%finite-list1? xs) (%all?-finite p xs) (%all?-go p xs ()))))
+; 5.6.1 $cond
+($define! $cond %cond-op)
+
+; ==== 5.7 Pairs and lists ====
+; Two walks one cycle length apart meet at the start of the cycle.
+($define! %metrics-prefix
+  ($lambda (behind ahead a c)
+    ($if (eq? behind ahead)
+      (list (+ a c) 0 a c)
+      (%metrics-prefix (cdr behind) (cdr ahead) (+ a 1) c))))
+($define! %skip
+  ($lambda (ls k) ($if (=? k 0) ls (%skip (cdr ls) (- k 1)))))
+; Linear time, as the 5.7.1 rationale suggests: slow stays put while fast walks
+; mark pairs, then slow jumps to fast and mark doubles.  When they meet, the
+; steps since the last jump are the cycle length.
+($define! %metrics-go
+  ($lambda (start slow fast n mark since)
+    ($if (pair? fast)
+      ($if (eq? slow fast)
+        (%metrics-prefix start (%skip start since) 0 since)
+        ($if (=? since mark)
+          (%metrics-go start fast (cdr fast) (+ n 1) (+ mark mark) 1)
+          (%metrics-go start slow (cdr fast) (+ n 1) mark (+ since 1))))
+      (list n ($if (null? fast) 1 0) n 0))))
+
+; 5.7.1 get-list-metrics
+($define! get-list-metrics
+  ($lambda (object)
+    ($if (pair? object)
+      (%metrics-go object object (cdr object) 1 1 1)
+      (list 0 ($if (null? object) 1 0) 0 0))))
+($define! %index?
+  ($lambda (k) ($and? (number? k) (exact? k) (integer? k) (>=? k 0))))
+($define! %list-tail-go
+  ($lambda (ls k)
+    ($if (=? k 0) ls
+      ($if (pair? ls)
+        (%list-tail-go (cdr ls) (- k 1))
+        (%fail)))))
+
+; 5.7.2 list-tail
+($define! list-tail
+  ($lambda (ls k)
+    ($if (%index? k) (%list-tail-go ls k) (%fail))))
+
+; ==== 5.8 Pair mutation (optional) ====
+
+; 5.8.1 encycle!
+($define! encycle!
+  ($lambda (ls k1 k2)
+    ($if ($and? (number? k1) (exact? k1) (integer? k1) (>=? k1 0))
+      ($if ($and? (number? k2) (exact? k2) (integer? k2) (>=? k2 0))
+        ($if (=? k2 0)
+          #inert
+          ($sequence
+            (set-cdr! (list-tail ls (+ k1 k2 -1)) (list-tail ls k1))
+            #inert))
+        (%fail))
+      (%fail))))
+
+; ==== 5.9 Combiners ====
+($define! %all-null?
+  ($lambda (lss)
+    ($if (null? lss) #t
+      ($if (null? (car lss)) (%all-null? (cdr lss)) #f))))
+($define! %any-null?
+  ($lambda (lss)
+    ($if (null? lss) #f
+      ($if (null? (car lss)) #t (%any-null? (cdr lss))))))
+($define! %cars
+  ($lambda (lss)
+    ($if (null? lss) ()
+      (cons (car (car lss)) (%cars (cdr lss))))))
+($define! %cdrs
+  ($lambda (lss)
+    ($if (null? lss) ()
+      (cons (cdr (car lss)) (%cdrs (cdr lss))))))
+($define! %map-go
+  ($lambda (appv lss env)
+    ($if (%all-null? lss) ()
+      ($if (%any-null? lss) (%fail)
+        (cons (apply appv (%cars lss) env)
+          (%map-go appv (%cdrs lss) env))))))
+($define! %map1-go
+  ($lambda (op ls env)
+    ($if (null? ls) ()
+      (cons (eval (cons op (cons (car ls) ())) env)
+        (%map1-go op (cdr ls) env)))))
+($define! %map-cyclic
+  ($lambda (appv lss env)
+    ($let ()
+      ($define! acc
+        ($lambda (input (k1 k2) base-result head tail sum)
+          ($define! aux
+            ($lambda (input count)
+              ($if (=? count 0)
+                base-result
+                (sum (head input)
+                     (aux (tail input) (- count 1))))))
+          (aux input (+ k1 k2))))
+      ($define! enlist
+        ($lambda (input ms head tail)
+          ($define! result (acc input ms () head tail cons))
+          (apply encycle! (list* result ms))
+          result))
+      ($define! mss (cddr (get-list-metrics lss)))
+      ($define! cars ($lambda (lss) (enlist lss mss caar cdr)))
+      ($define! cdrs ($lambda (lss) (enlist lss mss cdar cdr)))
+      ($define! result-metrics
+        (acc lss mss (cddr (get-list-metrics (car lss)))
+             ($lambda (lss) (cddr (get-list-metrics (car lss))))
+             cdr
+             ($lambda ((j1 j2) (k1 k2))
+               (list (max j1 k1)
+                     ($cond ((=? j2 0) k2)
+                            ((=? k2 0) j2)
+                            (#t (lcm j2 k2)))))))
+      (enlist lss result-metrics
+              ($lambda (lss) (apply appv (cars lss) env))
+              cdrs))))
+
+; 5.9.1 map
+($define! map
+  (wrap ($vau (appv . lss) env
+    ($if (null? lss)
+      (%fail)
+      ($if (applicative? appv)
+        ($if (%all? %countable-list1? lss)
+          ($if (%all? %finite-list1? lss)
+            ($if (null? (cdr lss))
+              (%map1-go (unwrap appv) (car lss) env)
+              (%map-go appv lss env))
+            (%map-cyclic appv lss env))
+          (%fail))
+        (%fail))))))
+
+; ==== 5.10 Environments ====
+; 5.10.1 $let
+($define! $let %let-op)
+
+; ==== 6.1 Booleans ====
+
+; 6.1.1 not?
+($define! not? ($lambda (x) ($if x #f #t)))
+($define! %bool1
+  ($lambda (x)
+    ($if (eq? x #t) #t
+      ($if (eq? x #f) #f (%fail)))))
+($define! %and?-go
+  ($lambda (xs seen result)
+    ($if (null? xs) result
+      ($if (pair? xs)
+        ($if (%memq-node? xs seen) result
+          (%and?-go (cdr xs) (cons xs seen)
+            ($if (%bool1 (car xs)) result #f)))
+        (%fail)))))
+
+($define! %and?-finite
+  ($lambda (xs result)
+    ($if (null? xs) result
+      (%and?-finite (cdr xs) ($if (%bool1 (car xs)) result #f)))))
+
+; 6.1.2 and?
+($define! and?
+  ($lambda xs
+    ($if (%finite-list1? xs) (%and?-finite xs #t) (%and?-go xs () #t))))
+($define! %or?-go
+  ($lambda (xs seen result)
+    ($if (null? xs) result
+      ($if (pair? xs)
+        ($if (%memq-node? xs seen) result
+          (%or?-go (cdr xs) (cons xs seen)
+            ($if (%bool1 (car xs)) #t result)))
+        (%fail)))))
+
+($define! %or?-finite
+  ($lambda (xs result)
+    ($if (null? xs) result
+      (%or?-finite (cdr xs) ($if (%bool1 (car xs)) #t result)))))
+
+; 6.1.3 or?
+($define! or?
+  ($lambda xs
+    ($if (%finite-list1? xs) (%or?-finite xs #f) (%or?-go xs () #f))))
+
+; 6.1.4 $and?
+($define! $and? %and?-op)
+
+; 6.1.5 $or?
+($define! $or? %or?-op)
+
+; ==== 6.2 Combiners ====
+($define! %combiner1? ($lambda (x) ($if (applicative? x) #t (operative? x))))
+
+; 6.2.1 combiner?
+($define! combiner? ($lambda xs (%all? %combiner1? xs)))
+
+; ==== 6.3 Pairs and lists ====
+($define! %length-go
+  ($lambda (ls n)
+    ($if (pair? ls) (%length-go (cdr ls) (+ n 1)) n)))
+($define! %cyclic?
+  ($lambda (x) ($if (%countable-list1? x) (not? (%finite-list1? x)) #f)))
+
+; 6.3.1 length
+($define! length
+  ($lambda (object)
+    ($if (%cyclic? object) #e+infinity (%length-go object 0))))
+
+; 6.3.2 list-ref
+($define! list-ref ($lambda (ls k) (car (list-tail ls k))))
+($define! %append-set-last!
+  ($lambda (ls tail)
+    ($let ((next (cdr ls)))
+      ($if (pair? next)
+        (%append-set-last! next tail)
+        (set-cdr! ls tail)))))
+($define! %append-aux1
+  ($lambda (k lss tail)
+    ($if (>? k 0)
+      (%copy-onto (car lss) (%append-aux1 (- k 1) (cdr lss) tail))
+      tail)))
+($define! %append-check-go
+  ($lambda (input count last-ok?)
+    ($if (=? count 0)
+      #t
+      ($if ($and? (=? count 1) last-ok?)
+        #t
+        ($if (%finite-list1? (car input))
+          (%append-check-go (cdr input) (- count 1) last-ok?)
+          (%fail))))))
+
+; A finite list of lists: each is checked and copied but the last.
+($define! %append-finite
+  ($lambda (lss)
+    ($if (null? (cdr lss)) (car lss)
+      ($if (%finite-list1? (car lss))
+        (%copy-onto (car lss) (%append-finite (cdr lss)))
+        (%fail)))))
+; A cyclic list of lists: the result has a cycle of its own.
+($define! %append-cyclic
+  ($lambda (lss)
+    ($let* ((m (get-list-metrics lss)) (a (caddr m)) (c (cadddr m)))
+      (%append-check-go lss (car m) #f)
+      ($let ((cycle (%append-aux1 c (list-tail lss a) ())))
+        ($if (pair? cycle) (%append-set-last! cycle cycle) #inert)
+        (%append-aux1 a lss cycle)))))
+
+; 6.3.3 append
+($define! append
+  ($lambda lss
+    ($if (null? lss) ()
+      ($if (%finite-list1? lss) (%append-finite lss)
+        ($if (%countable-list1? lss) (%append-cyclic lss) (%fail))))))
+($define! %list-neighbors-go
+  ($lambda (ls n)
+    ($if (>? n 0)
+      (cons (list (car ls) (cadr ls))
+        (%list-neighbors-go (cdr ls) (- n 1)))
+      ())))
+
+; 6.3.4 list-neighbors
+($define! list-neighbors
+  ($lambda (ls)
+    ($let ((m (get-list-metrics ls)))
+      ($if ($or? (>? (cadddr m) 0) (>? (cadr m) 0))
+        ($let ((p (car m)) (a (caddr m)) (c (cadddr m)))
+          ($if (=? c 0)
+            (%list-neighbors-go ls (- a 1))
+            ($let ((res (%list-neighbors-go ls p)))
+              (encycle! res a c)
+              res)))
+        (%fail)))))
+($define! %filter-go
+  ($lambda (op ls)
+    ($if (null? ls) ()
+      ($if (eval (cons op (cons (car ls) ())) (make-environment))
+        (cons (car ls) (%filter-go op (cdr ls)))
+        (%filter-go op (cdr ls))))))
+
+; 6.3.5 filter
+($define! filter
+  ($lambda (accept? ls)
+    ($if (applicative? accept?)
+      ($if (%finite-list1? ls)
+        (%filter-go (unwrap accept?) ls)
+        ($if (%countable-list1? ls)
+          (apply append
+            (map ($lambda (x)
+                   ($if (apply accept? (list x)) (list x) ()))
+                 ls))
+          (%fail)))
+      (%fail))))
+; The caller may name its own test, which must not see this environment.
+($define! %test-of
+  ($lambda (opt default)
+    ($if (null? opt) default
+      ($if ($and? (%finite-list1? opt) (null? (cdr opt)) (applicative? (car opt)))
+        ($lambda (a b) (apply (car opt) (list a b)))
+        (%fail)))))
+; Every record is tested, so a malformed one signals an error wherever it is.
+($define! %assoc-do
+  ($lambda (object alist same?)
+    ($let ((hits (filter ($lambda (record) (same? object (car record))) alist)))
+      ($if (null? hits) () (car hits)))))
+
+; 6.3.6 assoc
+($define! assoc
+  ($lambda (object alist . opt)
+    (%assoc-do object alist (%test-of opt %equal2?))))
+
+; The tail that starts at the first match, or nil.  Mark and doubling end the
+; walk on a cyclic list after every element has been tested.
+($define! %find-go
+  ($lambda (match? ls mark n limit)
+    ($if (null? ls) ()
+      ($if (match? (car ls)) ls
+        ($if (eq? (cdr ls) mark) ()
+          ($if (=? n limit)
+            (%find-go match? (cdr ls) (cdr ls) 1 (+ limit limit))
+            (%find-go match? (cdr ls) mark (+ n 1) limit)))))))
+($define! %find
+  ($lambda (match? ls)
+    ($if (%countable-list1? ls) (%find-go match? ls ls 1 1) (%fail))))
+($define! %member-do
+  ($lambda (object ls same?)
+    (pair? (%find ($lambda (x) (same? object x)) ls))))
+
+; 6.3.7 member?
+($define! member?
+  ($lambda (object ls . opt)
+    (%member-do object ls (%test-of opt %equal2?))))
+
+; 6.3.8 finite-list?
+($define! finite-list? ($lambda args (%all? %finite-list1? args)))
+
+; 6.3.9 countable-list?
+($define! countable-list? ($lambda args (%all? %countable-list1? args)))
+($define! %reduce-acyclic
+  ($lambda (ls bin id env)
+    ($if (null? ls)
+      id
+      ($if (null? (cdr ls))
+        (car ls)
+        (apply bin
+          (list (car ls) (%reduce-acyclic (cdr ls) bin id env))
+          env)))))
+($define! %reduce-n
+  ($lambda (ls bin n env)
+    ($if (=? n 1)
+      (car ls)
+      (apply bin
+        (list (car ls) (%reduce-n (cdr ls) bin (- n 1) env))
+        env))))
+
+; 6.3.10 reduce
+($define! reduce
+  (wrap ($vau (ls bin id . opt) env
+    ($let ((m (get-list-metrics ls)))
+      ($if ($or? (>? (cadddr m) 0) (>? (cadr m) 0))
+        ($if (=? (cadddr m) 0)
+          (%reduce-acyclic ls bin id env)
+          ($if (%finite-list1? opt)
+            ($if (null? (cdr opt))
+              (%fail)
+              ($if (null? (cddr opt))
+                (%fail)
+                ($if (null? (cdddr opt))
+                  ($let ((pre (car opt))
+                        (in (cadr opt))
+                        (post (caddr opt)))
+                    ($let ((a (caddr m)) (c (cadddr m)))
+                      ($let ((reduced-cycle
+                              (apply post
+                                (list
+                                  (%reduce-n
+                                    (map
+                                      ($lambda (x) (apply pre (list x) env))
+                                      (list-tail ls a))
+                                    in c env))
+                                env)))
+                        ($if (=? a 0)
+                          reduced-cycle
+                          (apply bin
+                            (list (%reduce-n ls bin a env) reduced-cycle)
+                            env)))))
+                  (%fail))))
+            (%fail)))
+        (%fail))))))
+
+; ==== 6.4 Pair mutation (optional) ====
+($define! %set-last!
+  ($lambda (ls tail)
+    ($if (pair? (cdr ls)) (%set-last! (cdr ls) tail) (set-cdr! ls tail))))
+; The report's example (append! x x) repeats one list and forms a cycle, so a
+; repeated argument is allowed. Two distinct arguments that share a last pair
+; are an error (§6.4.1).
+($define! %append!-lp-seen?
+  ($lambda (x lp seen)
+    ($if (null? seen) #f
+      ($if (eq? lp (cdr (car seen)))
+        ($if (eq? x (car (car seen)))
+          (%append!-lp-seen? x lp (cdr seen))
+          #t)
+        (%append!-lp-seen? x lp (cdr seen))))))
+($define! %append!-last-pair
+  ($lambda (x m seen)
+    ($if ($and? (=? (cadr m) 1) (=? (cadddr m) 0))
+      ($if (pair? x)
+        ($let ((lp (list-tail x (- (car m) 1))))
+          ($if (%append!-lp-seen? x lp seen)
+            (%fail)
+            (cons (cons x lp) seen)))
+        seen)
+      seen)))
+($define! %append!-check-go
+  ($lambda (input n i cyclic-lss? seen)
+    ($if (>=? i n)
+      seen
+      ($let ((x (car input)) (mx (get-list-metrics (car input))))
+        ($if (=? i 0)
+          ($if ($and? (pair? x) (=? (cadr mx) 1) (=? (cadddr mx) 0))
+            (%append!-check-go (cdr input) n (+ i 1) cyclic-lss?
+              (%append!-last-pair x mx seen))
+            (%fail))
+          ($if ($and? (not? cyclic-lss?) (=? i (- n 1)))
+            ($if (%countable-list1? x)
+              (%append!-check-go (cdr input) n (+ i 1) cyclic-lss?
+                (%append!-last-pair x mx seen))
+              (%fail))
+            ($if ($and? (=? (cadr mx) 1) (=? (cadddr mx) 0))
+              (%append!-check-go (cdr input) n (+ i 1) cyclic-lss?
+                (%append!-last-pair x mx seen))
+              (%fail))))))))
+
+; 6.4.1 append!
+($define! append!
+  ($lambda lss
+    ($if (%countable-list1? lss)
+      ($let ((ml (get-list-metrics lss)))
+        ($if (=? (car ml) 0)
+          (%fail)
+          ($sequence
+            (%append!-check-go lss (car ml) 0 (>? (cadddr ml) 0) ())
+            ($let ((ne (filter ($lambda (x) (not? (null? x))) lss)))
+              ($if (null? ne)
+                #inert
+                ($sequence
+                  (map ($lambda (ln) (%set-last! (car ln) (cadr ln)))
+                       (list-neighbors ne))
+                  #inert))))))
+      (%fail))))
+($define! %seen-get
+  ($lambda (x alist)
+    ($if (null? alist) ()
+      ($if (eq? x (car (car alist)))
+        (car alist)
+        (%seen-get x (cdr alist))))))
+($define! %copy-pairs
+  ($lambda (x box)
+    ($if (pair? x)
+      ($let ((hit (%seen-get x (car box))))
+        ($if (pair? hit)
+          (cdr hit)
+          ($let ((y (cons () ())))
+            (set-car! box (cons (cons x y) (car box)))
+            (set-car! y (%copy-pairs (car x) box))
+            (set-cdr! y (%copy-pairs (cdr x) box))
+            y)))
+      x)))
+($define! %copy-sequence
+  ($lambda (x)
+    ($let ((box (cons () ())))
+      (%copy-pairs x box))))
+
+; 6.4.2 copy-es
+($define! copy-es
+  ($lambda (x) (%copy-sequence x)))
+
+; 6.4.3 assq
+($define! assq
+  ($lambda (object alist . opt)
+    (%assoc-do object alist (%test-of opt eq?))))
+
+; 6.4.4 memq?
+($define! memq?
+  ($lambda (object ls . opt)
+    (%member-do object ls (%test-of opt eq?))))
+
+; ==== 6.6 Equivalence up to mutation ====
+($define! %seen-pair?
+  ($lambda (a b seen)
+    ($if (null? seen) #f
+      ($if (eq? a (car (car seen)))
+        ($if (eq? b (cdr (car seen))) #t
+          (%seen-pair? a b (cdr seen)))
+        (%seen-pair? a b (cdr seen))))))
+($define! %equal-container
+  ($lambda (a b elements seen)
+    ($if (%seen-pair? a b seen)
+      #t
+      ($let ((xs (elements a)) (ys (elements b)))
+        ($if (= (length xs) (length ys))
+          (%equal-aux xs ys (cons (cons a b) seen))
+          #f)))))
+($define! %no-primary-value (+ #e+infinity #e-infinity))
+($define! %no-primary?
+  ($lambda (x)
+    ($if (eq? x %no-primary-value) #t
+      ($if (eq? x #undefined) #t #f))))
+($define! %vector-tools (make-encapsulation-type))
+($define! %vector1? (cadr %vector-tools))
+($define! %vector-open (caddr %vector-tools))
+($define! %vector-list ($lambda (v) (car (%vector-open v))))
+($define! %bytevector-tools (make-encapsulation-type))
+($define! %bytevector1? (cadr %bytevector-tools))
+($define! %bytevector-open (caddr %bytevector-tools))
+($define! %bytevector-list ($lambda (bv) (car (%bytevector-open bv))))
+($define! %equal-aux
+  ($lambda (a b seen)
+    ($if (eq? a b)
+      #t
+      ($if (pair? a)
+        ($if (pair? b)
+          ($if (%seen-pair? a b seen)
+            #t
+            ($let ((seen2 (cons (cons a b) seen)))
+              ($if (%equal-aux (car a) (car b) seen2)
+                (%equal-aux (cdr a) (cdr b) seen2)
+                #f)))
+          #f)
+        ($if (pair? b)
+          #f
+          ($if (%vector1? a)
+            ($if (%vector1? b)
+              (%equal-container a b %vector-list seen)
+              #f)
+            ($if (%bytevector1? a)
+              ($if (%bytevector1? b)
+                (%equal-container a b %bytevector-list seen)
+                #f)
+              ($if (symbol? a)
+                ($if (symbol? b)
+                  (string-ci=? (symbol->string a) (symbol->string b))
+                  #f)
+                ($if (%real-number? a)
+                  ($if (%real-number? b)
+                    ($if (%no-primary? a)
+                      #f
+                      ($if (%no-primary? b)
+                        #f
+                        ($if (= a b) (eq? (exact? a) (exact? b)) #f)))
+                    #f)
+                  ($if (string? a)
+                    ($if (string? b) (string=? a b) #f)
+                    ($if (char? a)
+                      ($if (char? b) (char=? a b) #f)
+                      ($if (%cplx1? a)
+                        ($if (%cplx1? b)
+                          (%equal-aux (%cplx-open a) (%cplx-open b) seen)
+                          #f)
+                        #f))))))))))))
+($define! %equal2? ($lambda (a b) (%equal-aux a b ())))
+($define! %equal-chain-go
+  ($lambda (a xs seen)
+    ($if (null? xs) #t
+      ($if (pair? xs)
+        ($if (%memq-node? xs seen) #t
+          ($if (%equal2? a (car xs))
+            (%equal-chain-go a (cdr xs) (cons xs seen))
+            #f))
+        #f))))
+
+; 6.6.1 equal?
+($define! equal?
+  ($lambda xs
+    ($if (null? xs) #t (%equal-chain-go (car xs) (cdr xs) ()))))
+
+; ==== 6.7 Environments ====
+($define! %binds-all?
+  ($lambda (env ss)
+    ($if (null? ss)
+      #t
+      ($sequence
+        (eval (car ss) env)
+        (%binds-all? env (cdr ss))))))
+
+; 6.7.1 $binds?
+($define! $binds?
+  ($vau (exp . ss) dynamic
+    (guard-dynamic-extent ()
+      ($lambda ()
+        (%binds-all? (eval exp dynamic) ss))
+      (list (list error-continuation
+        ($lambda (#ignore divert) (apply divert #f)))))))
+
+; 6.7.2 get-current-environment
+($define! get-current-environment (wrap ($vau () e e)))
+
+; 6.7.3 make-kernel-standard-environment
+($define! make-kernel-standard-environment
+  ($lambda () (make-environment %std-env)))
+; 6.7.4 $let*
+($define! $let* %let*-op)
+
+; 6.7.5 $letrec
+($define! $letrec %letrec-op)
+
+; 6.7.6 $letrec*
+($define! $letrec* %letrec*-op)
+
+; 6.7.7 $let-redirect
+($define! $let-redirect %let-redirect-op)
+
+; 6.7.8 $let-safe
+($define! $let-safe
+  ($vau (bindings . body) env
+    (eval
+      (list* $let-redirect (make-kernel-standard-environment) bindings body)
+      env)))
+
+; 6.7.9 $remote-eval
+($define! $remote-eval
+  ($vau (exp env-exp) dynamic
+    (eval exp (eval env-exp dynamic))))
+
+; 6.7.10 $bindings->environment
+($define! $bindings->environment
+  ($vau bindings denv
+    (eval
+      (list $let-redirect
+        (make-environment)
+        bindings
+        (list get-current-environment))
+      denv)))
+
+; ==== 6.8 Environment mutation (optional) ====
+
+; 6.8.1 $set!
+($define! $set!
+  ($vau (exp1 formals exp2) env
+    ($let ((e1 (eval exp1 env)))
+      ($let ((v (eval exp2 env)))
+        (%env-bind-pattern! e1 formals v)))))
+
+; 6.8.2 $provide!
+($define! $provide!
+  ($vau (symbols . body) env
+    (eval
+      (list $define! symbols
+        (list $let ()
+          (list* $sequence body)
+          (list* list symbols)))
+      env)))
+
+; 6.8.3 $import!
+($define! $import!
+  ($vau (exp . symbols) env
+    (eval
+      (list $set! env symbols (cons list symbols))
+      (eval exp env))))
+
+; ==== 6.9 Control ====
+
+; 6.9.1 for-each
+($define! for-each
+  (wrap ($vau args env
+    ($if (null? args)
+      (%fail)
+      ($sequence
+        (apply map args env)
+        #inert)))))
+
+; ==== 7.2 Primitive features ====
+; In self.vau: continuation?, call/cc, extend-continuation, guard-
+;   continuation, root-continuation, error-continuation.
+
+; 7.2.5 continuation->applicative
+($define! continuation->applicative
+  ($lambda (c)
+    ($if (continuation? c)
+      (wrap ($vau args #ignore (apply-continuation c args)))
+      (%fail))))
+
+; ==== 7.3 Library features ====
+; In self.vau: apply-continuation, guard-dynamic-extent.
+
+; 7.3.2 $let/cc
+($define! $let/cc
+  ($vau (symbol . body) env
+    ($if (symbol? symbol)
+      ($if (%finite-list1? body)
+        (eval
+          (list call/cc (cons $lambda (cons (list symbol) body)))
+          env)
+        (%fail))
+      (%fail))))
+
+; 7.3.4 exit
+($define! exit
+  ($lambda () (apply-continuation root-continuation #inert)))
+
+; ==== 8.1 Primitive features ====
+; In self.vau: make-encapsulation-type.
+
+; ==== 9.1 Library features ====
+($define! %promise-tools (make-encapsulation-type))
+($define! %promise1? (cadr %promise-tools))
+
+; 9.1.1 promise?
+($define! promise? ($lambda xs (%all? %promise1? xs)))
+($define! %promise-open (caddr %promise-tools))
+($define! %force-link
+  ($lambda (x y)
+    (set-car! x (car (%promise-open y)))
+    (%force-promise x)))
+($define! %force-memoize
+  ($lambda (x y)
+    (set-car! (car x) y)
+    (set-cdr! (car x) ())
+    y))
+($define! %force-handle
+  ($lambda (x y)
+    ($if (null? (cdr (car x)))
+      (car (car x))
+      ($if (%promise1? y)
+        (%force-link x y)
+        (%force-memoize x y)))))
+($define! %force-promise
+  ($lambda (x)
+    ($if (null? (cdr (car x)))
+      (car (car x))
+      (%force-handle x (eval (car (car x)) (cdr (car x)))))))
+
+; 9.1.2 force
+($define! force
+  ($lambda (x)
+    ($if (%promise1? x) (%force-promise (%promise-open x)) x)))
+($define! %promise-seal (car %promise-tools))
+
+; 9.1.3 $lazy
+($define! $lazy
+  ($vau (exp) env
+    (%promise-seal (list (cons exp env)))))
+
+; 9.1.4 memoize
+($define! memoize
+  ($lambda (value)
+    (%promise-seal (list (cons value ())))))
+
+; ==== 10.1 Primitive features ====
+; In self.vau: make-keyed-dynamic-variable.
+
+; ==== 11.1 Primitive features ====
+; In self.vau: make-keyed-static-variable.
+
+; ==== 12.5 Number features ====
+($define! %real-number? number?)
+($define! %cplx-tools (make-encapsulation-type))
+($define! %cplx1? (cadr %cplx-tools))
+
+($define! %number1?
+  ($lambda (x) ($if (%real-number? x) #t (%cplx1? x))))
+
+; 12.5.1 number?, finite?, integer?
+($define! number? ($lambda xs (%all? %number1? xs)))
+($define! %finite1?
+  ($lambda (x)
+    ($if (%real-number? x)
+      ($if (%no-primary? x) #f
+        ($if (< x #e+infinity)
+          ($if (> x #e-infinity) #t #f)
+          #f))
+      #f)))
+($define! integer?
+  ($lambda xs
+    (%all? ($lambda (x)
+      ($if (%real-number? x)
+        ($if (%finite1? x) (= x (quotient x 1)) #f)
+        #f)) xs)))
+($define! finite?
+  ($lambda xs
+    (%all? ($lambda (x)
+      ($if (number? x)
+        ($if (%no-primary? x) (%fail)
+          ($if (%finite1? x) #t #f))
+        (%fail))) xs)))
+
+; 12.5.2 =?
+($define! =? =)
+
+; 12.5.3 <?, <=?, >=?, >?
+($define! <? <)
+($define! <=? <=)
+($define! >? >)
+($define! >=? >=)
+; 12.5.4 +, 12.5.5 *, 12.5.6 -: in self.vau, with strictness in the primitive.
+
+; 12.5.7 zero?
+($define! zero?
+  ($lambda xs
+    (%all? ($lambda (x)
+      ($if (number? x) (=? x 0) (%fail))) xs)))
+($define! %check-div
+  ($lambda (a b)
+    ($if (number? a)
+      ($if (number? b)
+        ($if (%finite1? a)
+          ($if (=? b 0) (%fail) #t)
+          (%fail))
+        (%fail))
+      (%fail))))
+($define! %div-floor
+  ($lambda (a b)
+    ($let ((q (quotient a b)))
+      ($let ((r (- a (* b q))))
+        ($if (=? r 0) q
+          ($if (<? r 0)
+            ($if (>? b 0) (- q 1) q)
+            ($if (<? b 0) (- q 1) q)))))))
+($define! %divmod
+  ($lambda (a b shifted)
+    ($let ((aa ($if shifted (+ a (/ b 2)) a)))
+      ($let ((n (%div-floor aa b)))
+        (list n (- a (* b n)))))))
+
+; 12.5.8 div, mod, div-and-mod
+($define! div
+  ($lambda (a b)
+    ($sequence (%check-div a b)
+      (car (%divmod a b #f)))))
+($define! mod
+  ($lambda (a b)
+    ($sequence (%check-div a b)
+      (cadr (%divmod a b #f)))))
+($define! div-and-mod
+  ($lambda (a b)
+    ($sequence (%check-div a b)
+      (%divmod a b #f))))
+
+; 12.5.9 div0, mod0, div0-and-mod0
+($define! div0
+  ($lambda (a b)
+    ($sequence (%check-div a b)
+      (car (%divmod a b #t)))))
+($define! mod0
+  ($lambda (a b)
+    ($sequence (%check-div a b)
+      (cadr (%divmod a b #t)))))
+($define! div0-and-mod0
+  ($lambda (a b)
+    ($sequence (%check-div a b)
+      (%divmod a b #t))))
+
+; 12.5.10 positive?, negative?
+($define! positive?
+  ($lambda xs
+    (%all? ($lambda (x)
+      ($if (number? x) (>? x 0) (%fail))) xs)))
+($define! negative?
+  ($lambda xs
+    (%all? ($lambda (x)
+      ($if (number? x) (<? x 0) (%fail))) xs)))
+
+; 12.5.11 odd?, even?
+($define! odd?
+  ($lambda xs
+    (%all? ($lambda (x)
+      ($if (integer? x) (=? (mod x 2) 1) (%fail))) xs)))
+($define! even?
+  ($lambda xs
+    (%all? ($lambda (x)
+      ($if (integer? x) (=? (mod x 2) 0) (%fail))) xs)))
+
+; 12.5.12 abs
+($define! abs ($lambda (x) ($if (< x 0) (- 0 x) x)))
+($define! %max2 ($lambda (a b) ($if (> a b) a b)))
+($define! %max-all
+  ($lambda (acc xs)
+    ($if (null? xs) acc (%max-all (%max2 acc (car xs)) (cdr xs)))))
+
+; 12.5.13 max, min
+($define! max
+  ($lambda xs
+    ($if (null? xs) #e-infinity (%max-all (car xs) (cdr xs)))))
+($define! %min2 ($lambda (a b) ($if (< a b) a b)))
+($define! %min-all
+  ($lambda (acc xs)
+    ($if (null? xs) acc (%min-all (%min2 acc (car xs)) (cdr xs)))))
+($define! min
+  ($lambda xs
+    ($if (null? xs) #e+infinity (%min-all (car xs) (cdr xs)))))
+($define! %no-primary-result
+  ($lambda () ($if (get-strict-arithmetic?) (%fail) %no-primary-value)))
+($define! %gcd2
+  ($lambda (a b)
+    ($if (=? b 0) a (%gcd2 b (remainder a b)))))
+($define! %lcm-arg-ok?
+  ($lambda (x)
+    ($if (number? x)
+      ($if (%no-primary? x) #f
+        ($if (integer? x) #t ($if (%finite1? x) #f #t)))
+      #f)))
+($define! %gcd-scan
+  ($lambda (acc has-zero has-inf xs)
+    ($if (null? xs)
+      ($if (eq? acc #f)
+        ($if has-zero (%no-primary-result) #e+infinity)
+        (abs acc))
+      ($let ((x (car xs)))
+        ($if (number? x)
+          ($if (integer? x)
+            ($if (=? x 0)
+              (%gcd-scan acc #t has-inf (cdr xs))
+              (%gcd-scan
+                ($if (eq? acc #f) (abs x) (%gcd2 acc (abs x)))
+                has-zero has-inf (cdr xs)))
+            ($if (%lcm-arg-ok? x)
+              (%gcd-scan acc has-zero #t (cdr xs))
+              (%fail)))
+          (%fail))))))
+
+; 12.5.14 lcm, gcd
+($define! gcd ($lambda xs (%gcd-scan #f #f #f xs)))
+($define! %has-zero-arg?
+  ($lambda (xs)
+    ($if (null? xs) #f
+      ($if (number? (car xs))
+        ($if (=? (car xs) 0) #t (%has-zero-arg? (cdr xs)))
+        (%has-zero-arg? (cdr xs))))))
+($define! %lcm-go
+  ($lambda (acc xs)
+    ($if (null? xs) acc
+      ($let ((x (car xs)))
+        ($if (number? x)
+          ($if (integer? x)
+            ($if (=? x 0)
+              (%no-primary-result)
+              (%lcm-go
+                (quotient (* acc (abs x)) (%gcd2 acc (abs x)))
+                (cdr xs)))
+            ($if (%finite1? x) (%fail) #e+infinity))
+          (%fail))))))
+($define! %all-lcm-ok?
+  ($lambda (xs)
+    ($if (null? xs) #t
+      ($if (%lcm-arg-ok? (car xs)) (%all-lcm-ok? (cdr xs)) #f))))
+($define! lcm
+  ($lambda xs
+    ($if (%all-lcm-ok? xs)
+      ($if (%has-zero-arg? xs)
+        (%no-primary-result)
+        (%lcm-go 1 xs))
+      (%fail))))
+
+; ==== 12.6 Inexact features (optional) ====
+; In self.vau: exact?, inexact?, get-real-internal-bounds, get-real-exact-
+;   bounds, get-real-internal-primary, get-real-exact-primary, make-
+;   inexact, real->inexact, real->exact.
+
+; 12.6.1 exact?, inexact?, robust?, undefined?
+($define! robust? ($lambda xs (%all? exact? xs)))
+($define! undefined?
+  ($lambda xs
+    (%all? ($lambda (x) (eq? x #undefined)) xs)))
+($define! %strict-arith-get (cadr %strict-arith))
+($define! %kdv-or
+  ($lambda (getter fallback)
+    (guard-dynamic-extent ()
+      ($lambda () (getter))
+      (list (list error-continuation
+        ($lambda (#ignore divert) (apply divert fallback)))))))
+
+; 12.6.6 with-strict-arithmetic, get-strict-arithmetic?
+($define! get-strict-arithmetic?
+  ($lambda () (%kdv-or %strict-arith-get #f)))
+($define! %strict-arith-bind (car %strict-arith))
+($define! with-strict-arithmetic
+  ($lambda (flag combiner)
+    ($if (boolean? flag) (%strict-arith-bind flag combiner) (%fail))))
+
+; ==== 12.7 Narrow inexact features (optional) ====
+($define! %narrow-arith (make-keyed-dynamic-variable))
+($define! %narrow-arith-get (cadr %narrow-arith))
+
+; 12.7.1 with-narrow-arithmetic, get-narrow-arithmetic?
+($define! get-narrow-arithmetic?
+  ($lambda () (%kdv-or %narrow-arith-get #f)))
+($define! %narrow-arith-bind (car %narrow-arith))
+($define! with-narrow-arithmetic
+  ($lambda (flag combiner)
+    ($if (boolean? flag) (%narrow-arith-bind flag combiner) (%fail))))
+
+; ==== 12.8 Rational features (optional) ====
+; In self.vau: numerator, denominator, floor, ceiling, truncate, round,
+;   rationalize, simplest-rational.
+
+; 12.8.1 rational?
+($define! rational?
+  ($lambda xs
+    (%all? ($lambda (x) (%finite1? x)) xs)))
+
+; 12.8.2 /: in self.vau, with strictness in the primitive.
+
+; ==== 12.9 Real features (optional) ====
+; In self.vau: exp, log, sin, cos, tan, asin, acos, atan, sqrt, expt.
+($define! %cplx-open (caddr %cplx-tools))
+
+; 12.9.1 real?
+($define! real?
+  ($lambda xs
+    (%all? ($lambda (x)
+      ($if (%real-number? x)
+        ($if (eq? x #undefined) #f #t)
+        ($if (%cplx1? x)
+          ($let ((p (%cplx-open x))) (=? (cdr p) 0))
+          #f))) xs)))
+
+; ==== 12.10 Complex features (optional) ====
+
+; 12.10.1 complex?
+($define! complex?
+  ($lambda xs
+    (%all? ($lambda (x)
+      ($if (number? x) ($if (eq? x #undefined) #f #t) #f)) xs)))
+($define! %cplx-seal (car %cplx-tools))
+
+; 12.10.2 make-rectangular, real-part, imag-part
+($define! make-rectangular ($lambda (r i) (%cplx-seal (cons r i))))
+($define! real-part
+  ($lambda (z)
+    ($if (%real-number? z) z (car (%cplx-open z)))))
+($define! imag-part
+  ($lambda (z)
+    ($if (%real-number? z) 0 (cdr (%cplx-open z)))))
+
+; 12.10.3 make-polar, magnitude, angle
+($define! make-polar
+  ($lambda (r theta)
+    ($let ((rr (* r (cos theta)))
+          (ii (* r (sin theta))))
+      ($if (=? ii 0) rr (make-rectangular rr ii)))))
+($define! magnitude
+  ($lambda (z)
+    ($if (%real-number? z)
+      ($if (eq? z #undefined) (%fail) (abs z))
+      ($if (%cplx1? z)
+        ($let ((p (%cplx-open z)))
+          (sqrt (+ (* (car p) (car p)) (* (cdr p) (cdr p)))))
+        (%fail)))))
+($define! angle
+  ($lambda (z)
+    ($if (%real-number? z)
+      ($if (eq? z #undefined) (%fail) (atan 0 z))
+      ($if (%cplx1? z)
+        ($let ((p (%cplx-open z))) (atan (cdr p) (car p)))
+        (%fail)))))
+
+; ==== 13.1 Primitive features ====
+; In self.vau: string->symbol.
+
+; ==== 15.1 Primitive features ====
+($define! %port-tools (make-encapsulation-type))
+($define! %port1? (cadr %port-tools))
+
+; 15.1.1 port?
+($define! port? ($lambda xs (%all? %port1? xs)))
+($define! %port-open (caddr %port-tools))
+($define! %in-port1?
+  ($lambda (p)
+    ($if (%port1? p) (eq? (car (%port-open p)) ($quote in)) #f)))
+
+; 15.1.2 input-port?, output-port?
+($define! input-port? ($lambda xs (%all? %in-port1? xs)))
+($define! %out-port1?
+  ($lambda (p)
+    ($if (%port1? p) (eq? (car (%port-open p)) ($quote out)) #f)))
+($define! output-port? ($lambda xs (%all? %out-port1? xs)))
+($define! %parse-with-args
+  ($lambda (args)
+    ($if (null? args) (%fail)
+      ($if (null? (cdr args)) (%fail)
+        ($if (null? (cddr args))
+          (list #f (car args) (cadr args))
+          ($if (null? (cdddr args))
+            (list (car args) (cadr args) (caddr args))
+            (%fail)))))))
+($define! %cap-tools (make-encapsulation-type))
+($define! %cap1? (cadr %cap-tools))
+($define! %cap-open (caddr %cap-tools))
+($define! %cap-member?
+  ($lambda (x xs)
+    ($if (null? xs) #f
+      ($if (equal? x (car xs)) #t (%cap-member? x (cdr xs))))))
+($define! %cap-any?
+  ($lambda (wanted owned)
+    ($if (null? wanted) #f
+      ($if (%cap-member? (car wanted) owned) #t
+        (%cap-any? (cdr wanted) owned)))))
+($define! %cap-require
+  ($lambda (cap wanted)
+    ($if (%cap1? cap)
+      ($if (%cap-any? wanted (cdr (%cap-open cap)))
+        cap
+        (%fail))
+      (%fail))))
+($define! %files (list ()))
+($define! %file-find
+  ($lambda (name alist)
+    ($if (null? alist) #f
+      ($if (equal? name (car (car alist))) (car alist)
+        (%file-find name (cdr alist))))))
+($define! %file-get
+  ($lambda (name)
+    ($let ((hit (%file-find name (car %files))))
+      ($if (eq? hit #f)
+        (%seed-file-read name)
+        (cdr hit)))))
+($define! %port-seal (car %port-tools))
+($define! %make-port
+  ($lambda (kind name text textual string-port)
+    (%port-seal (list kind name (list text) (list #t) textual string-port))))
+($define! %bad-file-char?
+  ($lambda (c)
+    ($if (char=? c #\!) #t
+      ($if (char=? c #\@) #t
+        ($if (char=? c #\#) #t
+          ($if (char=? c #\$) #t
+            ($if (char=? c #\%) #t
+              ($if (char=? c #\^) #t
+                ($if (char=? c #\&) #t
+                  (char=? c #\*))))))))))
+($define! %valid-file-scan
+  ($lambda (s i n)
+    ($if (= i n) #t
+      ($if (%bad-file-char? (string-ref s i)) #f
+        (%valid-file-scan s (+ i 1) n)))))
+($define! %valid-file-name?
+  ($lambda (name)
+    ($if (string? name)
+      ($if (= (string-length name) 0) #f
+        (%valid-file-scan name 0 (string-length name)))
+      #f)))
+($define! %open-input-port
+  ($lambda (cap name)
+    ($sequence
+      ($if (eq? cap #f)
+        #inert
+        (%cap-require cap
+          (list ($quote file-read) ($quote file-write) ($quote file-bytes))))
+      ($if (%valid-file-name? name) #inert (%fail))
+      ($let ((text (%file-get name)))
+        ($if (eq? text #f) (%fail)
+          (%make-port ($quote in) name text #t #f))))))
+($define! %current-in-tools (make-keyed-dynamic-variable))
+($define! %current-in-bind (car %current-in-tools))
+; Close the port, then let control go on to where it was going (7.2.5).
+($define! %close-and-pass
+  ($lambda (p closer) ($lambda (v #ignore) ($sequence (closer p) v))))
+($define! %call-with-port
+  ($lambda (p appv closer env)
+    ($let ((r (guard-dynamic-extent ()
+                ($lambda () (eval (list appv p) env))
+                ; Errors are outside the normal extent (7.2.7), and system
+                ; errors have an extent of their own.
+                (map ($lambda (k) (list k (%close-and-pass p closer)))
+                  (list root-continuation error-continuation system-error-continuation)))))
+      (closer p)
+      r)))
+
+; 15.1.3 with-input-from-file, with-output-to-file
+($define! with-input-from-file
+  (wrap ($vau args env
+    ($let ((a (%parse-with-args args)))
+      ($let ((p (%open-input-port (car a) (cadr a))))
+        (%call-with-port p
+          ($lambda (port)
+            (%current-in-bind port
+              ($lambda () (eval (list (caddr a)) env))))
+          close-input-file env))))))
+($define! %open-output-port
+  ($lambda (cap name)
+    ($sequence
+      ($if (eq? cap #f)
+        #inert
+        (%cap-require cap (list ($quote file-write))))
+      ($if (%valid-file-name? name) #inert (%fail))
+      (%make-port ($quote out) name "" #t #f))))
+($define! %current-out-tools (make-keyed-dynamic-variable))
+($define! %current-out-bind (car %current-out-tools))
+($define! with-output-to-file
+  (wrap ($vau args env
+    ($let ((a (%parse-with-args args)))
+      ($let ((p (%open-output-port (car a) (cadr a))))
+        (%call-with-port p
+          ($lambda (port)
+            (%current-out-bind port
+              ($lambda () (eval (list (caddr a)) env))))
+          close-output-file env))))))
+($define! %default-in (%make-port ($quote in) #f "" #t #f))
+($define! %current-in-get (cadr %current-in-tools))
+($define! %with-default
+  ($lambda (accessor default)
+    (guard-dynamic-extent ()
+      ($lambda () (accessor))
+      (list (list error-continuation
+        ($lambda (#ignore divert) (apply divert default)))))))
+
+; 15.1.4 get-current-input-port, get-current-output-port
+($define! get-current-input-port
+  ($lambda () (%with-default %current-in-get %default-in)))
+($define! %default-out (%make-port ($quote out) #f "" #t #f))
+($define! %current-out-get (cadr %current-out-tools))
+($define! get-current-output-port
+  ($lambda () (%with-default %current-out-get %default-out)))
+($define! %parse-file-args
+  ($lambda (args)
+    ($if (null? args) (%fail)
+      ($if (null? (cdr args))
+        (list #f (car args))
+        ($if (null? (cddr args))
+          (list (car args) (cadr args))
+          (%fail))))))
+
+; 15.1.5 open-input-file, open-output-file
+($define! open-input-file
+  ($lambda args
+    ($let ((a (%parse-file-args args)))
+      (%open-input-port (car a) (cadr a)))))
+($define! open-output-file
+  ($lambda args
+    ($let ((a (%parse-file-args args)))
+      (%open-output-port (car a) (cadr a)))))
+($define! %port-open-cell
+  ($lambda (p) (list-ref (%port-open p) 3)))
+
+; 15.1.6 close-input-file, close-output-file
+($define! close-input-file
+  ($lambda (p)
+    ($if (%in-port1? p)
+      ($sequence (set-car! (%port-open-cell p) #f) #t)
+      (%fail))))
+($define! %file-set!
+  ($lambda (name text)
+    (($lambda (hit)
+       ($if (eq? hit #f)
+         (set-car! %files (cons (cons name text) (car %files)))
+         (set-cdr! hit text)))
+     (%file-find name (car %files)))
+    (%seed-file-write name text)
+    #inert))
+($define! %port-text-cell
+  ($lambda (p) (caddr (%port-open p))))
+($define! %port-text
+  ($lambda (p) (car (%port-text-cell p))))
+($define! close-output-file
+  ($lambda (p)
+    ($if (%out-port1? p)
+      ($if (car (%port-open-cell p))
+        ($let ((name (cadr (%port-open p))))
+          ($if (eq? name #f)
+            ($sequence (set-car! (%port-open-cell p) #f) #t)
+            ($sequence
+              (%file-set! name (%port-text p))
+              (set-car! (%port-open-cell p) #f)
+              #t)))
+        #t)
+      (%fail))))
+($define! %eof-tools (make-encapsulation-type))
+($define! %eof-seal (car %eof-tools))
+($define! %eof (%eof-seal #f))
+($define! %textual1?
+  ($lambda (x) ($if (%port1? x) (list-ref (%port-open x) 4) #f)))
+($define! %check-text-in-port
+  ($lambda (p)
+    ($if (%in-port1? p)
+      ($if (%textual1? p)
+        ($if (car (%port-open-cell p)) p (%fail))
+        (%fail))
+      (%fail))))
+($define! %read-port-step
+  ($lambda (p)
+    ($let ((q (%check-text-in-port p)))
+      ($let ((cell (%port-text-cell q)))
+        ($let ((r (%seed-read-one (car cell))))
+          ($if (car r)
+            ($sequence
+              (set-car! cell (caddr r))
+              (list #t (cadr r)))
+            (list #f)))))))
+
+; 15.1.7 read
+($define! read
+  ($lambda args
+    ($let ((p ($if (null? args) (get-current-input-port) (car args))))
+      ($let ((r (%read-port-step p)))
+        ($if (car r) (cadr r) %eof)))))
+($define! %check-text-out-port
+  ($lambda (p)
+    ($if (%out-port1? p)
+      ($if (%textual1? p)
+        ($if (car (%port-open-cell p)) p (%fail))
+        (%fail))
+      (%fail))))
+($define! %out-append
+  ($lambda (text p)
+    ($let ((q (%check-text-out-port p)))
+      ($let ((cell (%port-text-cell q)))
+        (set-car! cell
+          (string->immutable-string (string-append (car cell) text)))
+        #inert))))
+
+; 15.1.8 write
+($define! write
+  ($lambda (object . rest)
+    ($let ((p ($if (null? rest) (get-current-output-port) (car rest))))
+      (%out-append (%write-to-string object) p))))
+
+; ==== 15.2 Library features ====
+
+; 15.2.1 call-with-input-file, call-with-output-file
+($define! call-with-input-file
+  (wrap ($vau args env
+    ($let ((a (%parse-with-args args)))
+      ($let ((p (%open-input-port (car a) (cadr a))))
+        (%call-with-port p (caddr a) close-input-file env))))))
+($define! call-with-output-file
+  (wrap ($vau args env
+    ($let ((a (%parse-with-args args)))
+      ($let ((p (%open-output-port (car a) (cadr a))))
+        (%call-with-port p (caddr a) close-output-file env))))))
+($define! %load-port
+  ($lambda (p env)
+    ($let ((r (%read-port-step p)))
+      ($if (car r)
+        ($sequence
+          (eval (cadr r) env)
+          (%load-port p env))
+        #inert))))
+($define! %load-file
+  ($lambda (cap name env)
+    ($let ((p (%open-input-port cap name)))
+      ($sequence
+        (%load-port p env)
+        (close-input-file p)
+        #inert))))
+
+; 15.2.2 load
+($define! load
+  (wrap ($vau args env
+    ($if (null? args) (%fail)
+      ($if (null? (cdr args))
+        (%load-file #f (car args) env)
+        ($if (%cap1? (car args))
+          ($if (null? (cddr args))
+            (%load-file (car args) (cadr args) env)
+            ($if (null? (cdddr args))
+              (%load-file (car args) (cadr args) (caddr args))
+              (%fail)))
+          ($if (null? (cddr args))
+            (%load-file #f (car args) (cadr args))
+            (%fail))))))))
+; 15.2.3 get-module
+; The report's derivation.  A capability, when given, goes on to load.
+($define! get-module
+  ($lambda (first . rest)
+    ($let (((source . opt)
+            ($if ($and? (%cap1? first) (pair? rest))
+              (cons (list first (car rest)) (cdr rest))
+              (cons (list first) rest)))
+           (env (make-kernel-standard-environment)))
+      ($if (null? opt) #inert
+        ($let (((parameters) opt))
+          ($set! env module-parameters parameters)))
+      (eval (cons load source) env)
+      env)))

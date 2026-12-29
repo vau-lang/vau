@@ -1,0 +1,101 @@
+; changes.vau checks: a file is cut and made again, and two actors edit it.
+($let ()
+  ($import! (get-module "src/modules/changes.vau")
+    pieces record-text record-join join-changes changes->text heads clashes standing writes-of join-pieces)
+  ($import! (get-module "src/modules/git-changes.vau") changes->git)
+  ($define! same-text? ($lambda (text) (string=? text (apply string-append (map cadr (pieces text))))))
+  ($define! read-file
+    ($lambda (name) (file-bytes (make-capability (list ($quote file-bytes))) name)))
+  ($define! core (read-file "src/kernel/core-self.vau"))
+  ($define! first (record-text () "ada" core))
+
+  ($define! base "; top\n\n; one\n($define! a 1)\n\n($define! b 2) ; two\n($define! c 3)\n")
+  ($define! c0 (record-text () "ada" base))
+  ($define! by ($lambda (actor text) (record-text c0 actor text)))
+  ($define! both ($lambda (x y) (join-changes (by "ada" x) (by "bo" y))))
+  ; ada changes a; bo changes c, and puts d before it.
+  ($define! apart
+    (both "; top\n\n; one\n($define! a 10)\n\n($define! b 2) ; two\n($define! c 3)\n"
+          "; top\n\n; one\n($define! a 1)\n\n($define! b 2) ; two\n($define! d 4)\n($define! c 30)\n"))
+  ($define! one ($lambda (v) (string-append "; top\n\n; one\n($define! a 1)\n\n($define! b " v ") ; two\n($define! c 3)\n")))
+  ($define! clash (both (one "20") (one "21")))
+  ($define! gone "; top\n\n; one\n($define! a 1)\n($define! c 3)\n")
+  (list
+    (list ($quote cut)
+      (and? (equal? (map car (pieces "; h\n\n; k\n($define! (x y) \"(;\\\"\") ; t\n(f #\\()(f)\n"))
+                    (list "; h" "(x y)" "f" "f#2"))
+            (same-text? base) (same-text? "") (same-text? "; only") (same-text? "\n\n") (same-text? "(a") (same-text? "a \"b")))
+    (list ($quote core-self-comes-back)
+      (and? (string=? core (changes->text first))
+            ; the same text again is no change
+            (eq? c0 (record-text c0 "ada" base))))
+    (list ($quote apart)
+      (and? (string=? (changes->text apart)
+              "; top\n\n; one\n($define! a 10)\n\n($define! b 2) ; two\n($define! d 4)\n($define! c 30)\n")
+            (null? (clashes apart))
+            ; only what was changed is written
+            (=? 1 (length (writes-of (cadr (by "ada" (one "20"))))))))
+    ; What an editor does when the file changed under text that is not saved, and git in a merge.
+    (list ($quote yours-and-the-files)
+      ($let ((j ($lambda (yours theirs) (join-pieces (pieces base) (pieces yours) (pieces theirs))))
+             (put ($lambda (n) (string-append "($define! d " n ")\n"))))
+        (and? (equal? (j (one "20") (string-append base "($define! d 4)\n"))
+                (list (string-append (one "20") "($define! d 4)\n")))
+              (equal? (j base (one "21")) (list (one "21"))) (equal? (j (one "20") base) (list (one "20")))
+              (equal? (j (one "20") (one "21"))
+                (list (one "20") (list "b" "\n($define! b 20) ; two\n" "\n($define! b 21) ; two\n")))
+              ; Taken out by one and changed by the other, it stays.
+              (equal? (j gone (one "21")) (list (one "21") (list "b" "" "\n($define! b 21) ; two\n")))
+              (equal? (j (one "20") gone) (list (one "20") (list "b" "\n($define! b 20) ; two\n" "")))
+              ; One name put in two places by the two is a clash, told once.
+              (equal? (cdr (j (string-append (put "4") base) (string-append base (put "5"))))
+                (list (list "d" (put "4") (put "5")))))))
+    ; Forms of one name: which is which does not move with the count.
+    (list ($quote one-name)
+      ($let ((j ($lambda (yours theirs) (join-pieces (pieces "(f 1)\n(f 2)\n(f 3)\n") (pieces yours) (pieces theirs)))))
+        (and? (equal? (j "(f 2)\n(f 3)\n" "(f 1)\n(f 2)\n(f 30)\n") (list "(f 2)\n(f 30)\n"))
+              (equal? (j "(f 0)\n(f 1)\n(f 2)\n(f 3)\n" "(f 1)\n(f 3)\n") (list "(f 0)\n(f 1)\n(f 3)\n")))))
+    (list ($quote order-of-joining)
+      (equal? (join-changes (by "ada" (one "20")) (by "bo" (one "21")))
+              (join-changes (by "bo" (one "21")) (by "ada" (one "20")))))
+    (list ($quote clash)
+      (and? (string=? (changes->text clash) (one "21"))
+            (equal? (clashes clash) (list (list "b" ($quote text) (list "ada" 2) (list "bo" 2))))
+            ; a join is agreement on what was seen, and a later write settles it
+            (null? (clashes (record-text (record-join clash "ada") "ada" (one "22"))))
+            (string=? (one "22") (changes->text (record-text (record-join clash "ada") "ada" (one "22"))))
+            (null? (clashes (both (one "20") (one "20"))))))
+    (list ($quote joined)
+      ($let ((j (record-join clash "ada")))
+        (and? (equal? (heads clash) (list (list "ada" 2) (list "bo" 2)))
+              (equal? (heads j) (list (list "ada" 3)))
+              (eq? j (record-join j "ada")))))
+    (list ($quote taken-out)
+      (and? (string=? gone (changes->text (by "ada" gone)))
+            (pair? (clashes (both gone (one "21"))))
+            (string=? base (changes->text (record-text (by "ada" gone) "bo" base)))))
+    (list ($quote moved)
+      ($let ((m "; top\n\n($define! c 3)\n; one\n($define! a 1)\n\n($define! b 2) ; two\n"))
+        (string=? m (changes->text (by "ada" m)))))
+    ; A message and a time are only for a person to read.
+    (list ($quote note)
+      (and? (string=? (one "20") (changes->text (record-text c0 "ada" (one "20") "twenty" 7)))
+            (equal? (writes-of (cadr (record-text c0 "ada" (one "20") "twenty" 7)))
+                    (writes-of (cadr (record-text c0 "ada" (one "20")))))))
+    (list ($quote for-git)
+      (and? (string=? (changes->git (record-text () "ada" "($define! a \"é\")") "a.vau")
+              (string-append "commit refs/vau/a.vau/actor/ada\nmark :1\nauthor ada <ada@vau.invalid> 1 +0000\n"
+                "committer vau <vau@vau.invalid> 1 +0000\ndata 2\na\n\nM 100644 inline a.vau\ndata 17\n($define! a \"é\")\n"
+                "M 100644 inline change\ndata 65\n(\"ada\" 1 () ((\"a\" place 1) (\"a\" text \"($define! a \\\"é\\\")\")) ())\n\n\n"
+                "reset refs/vau/a.vau/main\nfrom :1\n\ndone\n"))
+            ; one order of joining or the other, the same text
+            (string=? (changes->git (record-join clash "ada") "f")
+              (changes->git (record-join (both (one "20") (one "21")) "ada") "f"))))
+    ; Two pieces put in one place: both stay, in the same order for all.
+    (list ($quote one-place)
+      ($let* ((put ($lambda (d) (string-append base "($define! " d " 0)\n")))
+              (j (both (put "x") (put "w"))) (t (changes->text j)))
+        (and? (string=? t (string-append base "($define! w 0)\n($define! x 0)\n"))
+              (string=? (string-append base "($define! w 0)\n($define! m 0)\n($define! x 0)\n")
+                (changes->text (record-text j "ada"
+                  (string-append base "($define! w 0)\n($define! m 0)\n($define! x 0)\n")))))))))

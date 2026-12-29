@@ -1,0 +1,14 @@
+; history.vau -- the versions of a file as text for git fast-import.
+; Run by make changes, which writes each version and their list, build/changes/list.vau:
+; (file (version seconds message) ...).  The actor is git, since who wrote each
+; version is known there and not here.
+($import! (get-module "src/modules/changes.vau") record-text)
+($import! (get-module "src/modules/git-changes.vau") changes->git)
+($define! cap (make-capability (list ($quote file-bytes))))
+($define! (file . versions) (read (open-input-file "build/changes/list.vau")))
+($define! go
+  ($lambda (changes versions)
+    ($if (null? versions) changes
+      ($let (((name at says) (car versions)))
+        (go (record-text changes "git" (file-bytes cap name) says at) (cdr versions))))))
+(changes->git (go () versions) file)

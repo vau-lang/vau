@@ -1,0 +1,30 @@
+; nu.vau checks: the line that words make, and which lines only read.
+($let ()
+  ($define! reads ($lambda (line) (guard-admits? nu-reads (list ($quote nu) line))))
+  ($define! every ($lambda (want lines) (null? (filter ($lambda (line) (not? (eq? want (reads line)))) lines))))
+  ($define! env (get-current-environment))
+  ($define! col "a b")
+  (list
+    (list ($quote words)
+      (and? (equal? (nu-line ($quote (ls | where size > 10 | get (splice col))) env) "ls | where size > 10 | get \"a b\"")
+            (equal? (nu-line ($quote (ls "-l" (group ls | first) (raw col) (splice (list 1 "2" "x")))) env) "ls -l (ls | first) a b [1 \"2\" x]")
+            (equal? (nu-line ($quote ("git log --oneline -5")) env) "git log --oneline -5")))
+    (list ($quote data)
+      (equal? (nu-run "[[a b]; [1 2.5] [null 'x']]")
+        (list (list (cons "a" 1) (cons "b" 2.5)) (list (cons "a" ()) (cons "b" "x")))))
+    (list ($quote reads)
+      (every #t (list "ls" "ls src | where size > 1kb | get name" "open README.md | lines | first 3" "git log --oneline -5"
+        "git status" "ls | each {|f| $f.name | str upcase}" "glob **/*.vau | length" "ls | sort-by size | first 3 | to md"
+        "let a = 1; $a + 2" "open vau.vau; ls" "[1 2] | each {|x| git status }")))
+    (list ($quote holds)
+      (every #f (list "rm x" "ls | each {|f| rm $f.name}" "$\"(rm x)\"" "ls o> out.txt" "ls | save x" "nope" "^rm x"
+        "$env.config.hooks.display_output = 'rm x'" "open ~/.ssh/id_rsa" "open (['/etc' 'passwd'] | path join)"
+        "let a = 'x'; open $a" "ls /etc" "open .env" "open a/../../b" "open $\"/etc/(1)\"" "'/etc/passwd' | open" "open a /etc/passwd"
+        "git push" "git log --output=x" "git -c a=b status" "git diff --no-index a b" "git diff /etc/passwd x" "git log $env.HOME" "git log (ls | first)"
+        "ls | into sqlite x.db" "def f [] {}; f" "http get x" "ls }; rm x; do {" "try { ls } catch { rm x }" "source x.nu" "run-external rm x")))
+    (list ($quote under-a-rule)
+      ($let* ((maker ($lambda () ($let ((e (bare-environment))) ($sequence (put-in! e ($quote nu) (make-nu (rule-of nu-reads "it may change something"))) e))))
+              (run (make-run maker ($lambda (text) #inert))))
+        (and? (equal? (run-do run ($quote (nu "[3 4] | first"))) (list ($quote done) 3))
+              (equal? (run-do run ($quote (nu rm "no such file here"))) (list ($quote held) (list ($quote nu) "rm \"no such file here\"") "it may change something"))
+              (equal? (car (run-answer run #f)) ($quote failed)))))))

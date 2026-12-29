@@ -1,0 +1,32 @@
+; lists.vau -- list and tree tools shared by the extensions.
+; Not in the report.  Load with get-module (R-1RK 15.2.3) and take names with
+; $import! (6.8.3):
+;   ($define! lists-module (get-module "src/modules/lists.vau"))
+;   ($import! lists-module every? last)
+
+; Is p true of every element?  Stops at the first #f.
+($define! every?
+  ($lambda (p xs)
+    ($if (null? xs) #t
+      ($if (p (car xs)) (every? p (cdr xs)) #f))))
+
+; The last element of a nonempty list.
+($define! last
+  ($lambda (xs)
+    ($if (null? (cdr xs)) (car xs) (last (cdr xs)))))
+
+; A place in a tree is a list of 0 (car) and 1 (cdr) steps.
+($define! tree-ref
+  ($lambda (tree place)
+    ($if (null? place) tree
+      ($if (= (car place) 0)
+        (tree-ref (car tree) (cdr place))
+        (tree-ref (cdr tree) (cdr place))))))
+
+; A copy of the tree with v at place.  The original is unchanged.
+($define! tree-put
+  ($lambda (tree place v)
+    ($if (null? place) v
+      ($if (= (car place) 0)
+        (cons (tree-put (car tree) (cdr place) v) (cdr tree))
+        (cons (car tree) (tree-put (cdr tree) (cdr place) v))))))

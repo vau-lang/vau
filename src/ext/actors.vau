@@ -1,0 +1,130 @@
+; actors.vau -- portable actors in Kernel, after Dale Schumacher (2012).
+; Uses only public R-1RK bindings and exports CREATE actor-object? $behavior
+; behavior? SEND! RUN!.  The event queue is a pair-based mutable FIFO.
+
+($provide!
+ (CREATE actor-object? $behavior behavior? SEND! RUN!)
+
+  ; ---- opaque actor and behavior types -----------------------------------
+
+  ($define! actor-tools (make-encapsulation-type))
+  ($define! actor-seal (car actor-tools))
+  ($define! actor-object? (car (cdr actor-tools)))
+  ($define! actor-open (car (cdr (cdr actor-tools))))
+
+  ($define! behavior-tools (make-encapsulation-type))
+  ($define! behavior-seal (car behavior-tools))
+  ($define! behavior? (car (cdr behavior-tools)))
+  ($define! behavior-open (car (cdr (cdr behavior-tools))))
+
+  ; ---- behaviors --------------------------------------------------------
+
+  ; A behavior is an encapsulated ordinary applicative.  On delivery it
+  ; builds a fresh child of the definition environment, installs the
+  ; message pattern and SELF/BECOME! there, and evaluates the body.
+  ($define! $behavior
+    ($vau (msg-ptrn . body) env
+      (behavior-seal
+        ($lambda (self become message)
+          ($let ((child (make-environment env)))
+            ($sequence
+              (eval
+                (list $set! child msg-ptrn (list $quote message))
+                child)
+              ($set! child (SELF BECOME!) (list self become))
+              (eval (cons $sequence body) child)))))))
+
+  ; The actor stores a state pair (behavior . handler).  The handler is an
+  ; ordinary applicative of the message arguments; replacing the state pair
+  ; with one set-car! is the atomic BECOME!.
+  ($define! compile-handler
+    ($lambda (behavior actor become)
+      ($let ((behavior-fn (behavior-open behavior)))
+        ($lambda message
+          (apply behavior-fn (list actor become message))))))
+
+  ($define! make-become
+    ($lambda (actor)
+      ($lambda (new-behavior)
+        (replace-behavior! actor new-behavior))))
+
+  ($define! replace-behavior!
+    ($lambda (actor new-behavior)
+      ($if (behavior? new-behavior)
+        ($let ((new-handler
+               (compile-handler new-behavior actor (make-become actor))))
+          ($sequence
+            (set-car! (actor-open actor)
+                      (cons new-behavior new-handler))
+            #inert))
+        (behavior-open new-behavior))))
+
+  ($define! CREATE
+    ($lambda (behavior)
+      ($if (behavior? behavior)
+        ($let* ((record (cons () ()))
+                (actor (actor-seal record))
+                (become (make-become actor))
+                (handler (compile-handler behavior actor become)))
+          ($sequence
+            (set-car! record (cons behavior handler))
+            actor))
+        (behavior-open behavior))))
+
+  ; ---- mutable pair FIFO event queue ------------------------------------
+
+  ($define! event-queue (cons () ()))
+
+  ($define! enqueue-event!
+    ($lambda (event)
+      ($let ((node (cons event ())))
+        ($if (null? (car event-queue))
+          ($sequence
+            (set-car! event-queue node)
+            (set-cdr! event-queue node)
+            #inert)
+          ($sequence
+            (set-cdr! (cdr event-queue) node)
+            (set-cdr! event-queue node)
+            #inert)))))
+
+  ($define! dequeue-event!
+    ($lambda ()
+      ($let* ((front (car event-queue))
+              (event (car front))
+              (next (cdr front)))
+        ($sequence
+          (set-car! event-queue next)
+          ($if (null? next)
+            (set-cdr! event-queue ())
+            #inert)
+          event))))
+
+  ; ---- asynchronous send and tail-recursive run -------------------------
+
+  ($define! SEND!
+    ($lambda (actor . message)
+      ($if (actor-object? actor)
+        ($sequence
+          (enqueue-event! (cons actor message))
+          #inert)
+        (actor-open actor))))
+
+  ($define! dispatch-event!
+    ($lambda (event)
+      ($let* ((actor (car event))
+              (message (cdr event))
+              (state (car (actor-open actor)))
+              (handler (cdr state)))
+        (apply handler message))))
+
+  ($define! drain-events!
+    ($lambda ()
+      ($if (null? (car event-queue))
+        #inert
+        ($let ((ignored (dispatch-event! (dequeue-event!))))
+          (drain-events!)))))
+
+  ($define! RUN!
+    ($lambda ()
+      (drain-events!))))

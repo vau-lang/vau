@@ -1,0 +1,11 @@
+; modules.vau -- the shared modules, each loaded once.
+; Take names from them with $import!, as in
+;   ($import! text-module show wrap)
+; get-module starts each one in a fresh standard environment (R-1RK 15.2.3),
+; so the core must be published first.  %vau-root is vau's own folder, bound by
+; the host, so this works from any working directory.
+
+($define! lists-module
+  (get-module (string-append %vau-root "/src/modules/lists.vau")))
+($define! text-module
+  (get-module (string-append %vau-root "/src/modules/text.vau")))

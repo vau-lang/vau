@@ -1,0 +1,704 @@
+($provide!
+ (make-point point? point-x point-y point-glyph
+  make-datum datum? datum-points datum-style datum-children
+  string-points term-datum datum-at datum-glyphs
+  rate linear smoothstep smooth there_and_back
+  make-anim make-anim-rate anim? anim-frame anim-run anim-locus
+  anim-from anim-to anim-rate anim-begin anim-finish
+  make-scene scene? scene-time scene-run scene-term scene-row scene-channels
+  channels-hold? rheomode-hold?
+  environment-datum row-datum scene-lines
+  plot-before plot-after plot-locus plot-run plot-anim
+  plot-scene plot-render plot-channels
+  make-scale scale? scale-lo scale-hi scale-n scale-at scale-col scale-invert scale-ticks
+  make-series series? series-style series-points series-glyph series-label
+  series-line series-points-from
+  make-plot plot? plot-width plot-height plot-xlo plot-xhi plot-ylo plot-yhi
+  plot-title plot-series plot-xscale plot-yscale
+  plot-grid plot-lines plot-svg plot-html plot-page
+  trajectory trajectory-at trajectory-values trajectory-series
+  trajectory-falls? trajectory-rises?)
+
+  ($import! lists-module every? tree-ref tree-put)
+  ($import! text-module clip fit join pad repeat show)
+
+  ($define! %line
+    ($lambda (s) (fit s 58)))
+  ($define! %map-line
+    ($lambda (ls) (map ($lambda (s) (%line s)) ls)))
+
+  ($define! %point1?
+    ($lambda (p) ($and? (pair? p) (eq? (car p) ($quote point)))))
+  ($define! make-point
+    ($lambda (x y g) (list ($quote point) x y g)))
+  ($define! point? ($lambda xs (every? %point1? xs)))
+  ($define! point-x ($lambda (p) (list-ref p 1)))
+  ($define! point-y ($lambda (p) (list-ref p 2)))
+  ($define! point-glyph ($lambda (p) (list-ref p 3)))
+
+  ($define! %datum1?
+    ($lambda (d) ($and? (pair? d) (eq? (car d) ($quote datum)))))
+  ($define! make-datum
+    ($lambda (points style children)
+      (list ($quote datum) points style children)))
+  ($define! datum? ($lambda xs (every? %datum1? xs)))
+  ($define! datum-points ($lambda (d) (list-ref d 1)))
+  ($define! datum-style ($lambda (d) (list-ref d 2)))
+  ($define! datum-children ($lambda (d) (list-ref d 3)))
+
+  ($define! %chars
+    ($lambda (s i n x y)
+      ($if (< i n)
+        (cons (make-point (+ x i) y (substring s i (+ i 1)))
+              (%chars s (+ i 1) n x y))
+        ())))
+  ($define! string-points
+    ($lambda (s x y) (%chars s 0 (string-length s) x y)))
+
+  ($define! term-datum
+    ($lambda (t)
+      ($if (pair? t)
+        (make-datum () ($quote pair)
+          (list (term-datum (car t)) (term-datum (cdr t))))
+        (make-datum (string-points (show t) 0 0) ($quote leaf) ()))))
+  ($define! datum-at
+    ($lambda (d p)
+      ($if (null? p) d
+        ($if (= (car p) 0)
+          (datum-at (car (datum-children d)) (cdr p))
+          (datum-at (cadr (datum-children d)) (cdr p))))))
+  ($define! %glyphs
+    ($lambda (pts)
+      ($if (null? pts) ""
+        (string-append (point-glyph (car pts)) (%glyphs (cdr pts))))))
+  ($define! datum-glyphs ($lambda (d) (%glyphs (datum-points d))))
+
+  ($define! %locus-join
+    ($lambda (p)
+      ($if (null? p) ""
+        ($if (null? (cdr p)) (number->string (car p))
+          (string-append (number->string (car p)) " " (%locus-join (cdr p)))))))
+  ($define! %locus-str
+    ($lambda (p) (string-append "(" (%locus-join p) ")")))
+
+  ($define! environment-datum
+    ($lambda (term locus)
+      ($let ((t1 (string-append "term " (show term)))
+            (t2 (string-append "at " (%locus-str locus) " = [" (show (tree-ref term locus)) "]")))
+        (make-datum
+          (append (string-points t1 0 0) (string-points t2 0 1))
+          ($quote environment)
+          (list (term-datum term))))))
+  ($define! row-datum
+    ($lambda (locus value t run)
+      ($let ((r0 (string-append "T=" (number->string t) "/" (number->string run)))
+            (r1 (string-append "locus " (%locus-str locus)))
+            (r2 (string-append "value [" (show value) "]")))
+        (make-datum
+          (append (string-points r0 0 0)
+                  (append (string-points r1 0 1) (string-points r2 0 2)))
+          ($quote row) ()))))
+
+  ($define! rate
+    ($lambda (t)
+      ($if (< t 0) 0 ($if (< 1 t) 1 t))))
+  ($define! linear ($lambda (t) (rate t)))
+  ($define! %smooth-u
+    ($lambda (u) (* (* u u) (- 3 (* 2 u)))))
+  ($define! smoothstep ($lambda (t) (%smooth-u (rate t))))
+  ($define! smooth smoothstep)
+  ($define! %triangle
+    ($lambda (u) ($if (< u 1/2) (* 2 u) (* 2 (- 1 u)))))
+  ($define! there_and_back
+    ($lambda (t) (smoothstep (%triangle (rate t)))))
+
+  ($define! %anim1?
+    ($lambda (a) ($and? (pair? a) (eq? (car a) ($quote anim)))))
+  ($define! make-anim
+    ($lambda (from to locus fn run)
+      (make-anim-rate from to locus fn run linear)))
+  ($define! make-anim-rate
+    ($lambda (from to locus fn run rate-fn)
+      (list ($quote anim) from to locus fn run rate-fn)))
+  ($define! anim? ($lambda xs (every? %anim1? xs)))
+  ($define! anim-frame
+    ($lambda (a t) ((list-ref a 4) t)))
+  ($define! anim-run ($lambda (a) (list-ref a 5)))
+  ($define! anim-locus ($lambda (a) (list-ref a 3)))
+  ($define! anim-from ($lambda (a) (list-ref a 1)))
+  ($define! anim-to ($lambda (a) (list-ref a 2)))
+  ($define! anim-rate ($lambda (a) (list-ref a 6)))
+  ($define! anim-begin
+    ($lambda (a)
+      ($if (equal? (anim-frame a 0) (anim-from a))
+        ($quote ok) ($quote miss))))
+  ($define! anim-finish
+    ($lambda (a)
+      ($if (equal? (anim-frame a (anim-run a)) (anim-to a))
+        ($quote ok) ($quote miss))))
+
+  ($define! %scene1?
+    ($lambda (s) ($and? (pair? s) (eq? (car s) ($quote scene)))))
+  ($define! make-scene
+    ($lambda (t run locus anim channels)
+      (list ($quote scene) t run locus anim channels)))
+  ($define! scene? ($lambda xs (every? %scene1? xs)))
+  ($define! scene-time ($lambda (s) (list-ref s 1)))
+  ($define! scene-run ($lambda (s) (list-ref s 2)))
+  ($define! %scene-locus ($lambda (s) (list-ref s 3)))
+  ($define! %scene-anim ($lambda (s) (list-ref s 4)))
+  ($define! scene-channels ($lambda (s) (list-ref s 5)))
+  ($define! scene-term
+    ($lambda (s) (anim-frame (%scene-anim s) (scene-time s))))
+  ($define! scene-row
+    ($lambda (s)
+      ($let ((t (scene-time s))
+            (run (scene-run s))
+            (locus (%scene-locus s)))
+        (list locus (+ 1 (* 8 (/ t run))) t run))))
+
+  ($define! %pairing-law
+    ($lambda (term row)
+      ($if (equal? (tree-ref term (car row)) (cadr row))
+        ($quote ok) ($quote miss))))
+  ($define! %closure-law
+    ($lambda (term row)
+      ($let ((locus (car row)) (value (cadr row)))
+        ($if ($and? (equal? (tree-put term locus (tree-ref term locus)) term)
+                    (equal? (tree-ref (tree-put term locus value) locus) value))
+          ($quote ok) ($quote miss)))))
+  ($define! %check-chan
+    ($lambda (ch term row)
+      (list (channel-name ch) (channel-check ch term row))))
+  ($define! %check-all
+    ($lambda (chs term row)
+      ($if (null? chs) ()
+        (cons (%check-chan (car chs) term row)
+              (%check-all (cdr chs) term row)))))
+  ($define! channels-hold?
+    ($lambda (s)
+      (%check-all (scene-channels s) (scene-term s) (scene-row s))))
+  ($define! %all-true?
+    ($lambda (rs)
+      ($if (null? rs) #t
+        ($if (eq? (cadr (car rs)) ($quote ok)) (%all-true? (cdr rs)) #f))))
+  ($define! rheomode-hold?
+    ($lambda (s) (%all-true? (channels-hold? s))))
+
+  ($define! %set-char
+    ($lambda (s col ch)
+      (string-append (substring s 0 col) ch (substring s (+ col 1) (string-length s)))))
+  ($define! %pts-row
+    ($lambda (pts y)
+      ($if (null? pts) ()
+        ($if (= (point-y (car pts)) y)
+          (cons (car pts) (%pts-row (cdr pts) y))
+          (%pts-row (cdr pts) y)))))
+  ($define! %paint
+    ($lambda (line pts)
+      ($if (null? pts) line
+        (%paint (%set-char line (point-x (car pts)) (point-glyph (car pts))) (cdr pts)))))
+  ($define! %datum-line
+    ($lambda (d y w)
+      (clip (%paint (repeat " " w) (%pts-row (datum-points d) y)) w)))
+  ($define! %datum-lines
+    ($lambda (d y h w)
+      ($if (< y h)
+        (cons (%datum-line d y w) (%datum-lines d (+ y 1) h w))
+        ())))
+  ($define! %join-panes
+    ($lambda (ls rs)
+      ($if (null? ls) ()
+        (cons (string-append (pad (car ls) 26) " | " (pad (car rs) 28))
+              (%join-panes (cdr ls) (cdr rs))))))
+  ($define! %chan-lines
+    ($lambda (rs)
+      ($if (null? rs) ()
+        (cons (string-append "channel " (show (car (car rs))) " "
+                             (show (cadr (car rs))))
+              (%chan-lines (cdr rs))))))
+  ($define! scene-lines
+    ($lambda (s)
+      ($let ((t (scene-time s))
+            (run (scene-run s))
+            (locus (%scene-locus s))
+            (term (scene-term s))
+            (row (scene-row s)))
+        ($let ((head (string-append "environment T=" (number->string t) "/" (number->string run) "  | journal"))
+              (left (environment-datum term locus))
+              (right (row-datum locus (cadr row) t run))
+              (checks (channels-hold? s)))
+          (join "\n"
+            (append (list (%line head))
+              (append (%join-panes (%datum-lines left 0 5 26) (%datum-lines right 0 5 28))
+                (append (list (%line (repeat "-" 58)))
+                  (append (%map-line (%chan-lines checks))
+                    (list (%line (string-append "rheomode " ($if (rheomode-hold? s) "ok" "miss")))))))))))))
+
+  ($define! plot-before ($quote (a (b 1) (c 2))))
+  ($define! plot-after ($quote (a (b 9) (c 2))))
+  ($define! plot-locus (list 1 0 1 0))
+  ($define! plot-run 8)
+  ($define! %value-at
+    ($lambda (t run)
+      ($if (= run 0) 9 (+ 1 (* 8 (/ t run))))))
+  ($define! plot-anim
+    (make-anim plot-before plot-after plot-locus
+      ($lambda (t) (tree-put plot-before plot-locus (%value-at t plot-run)))
+      plot-run))
+  ($define! %plot-channels
+    (list
+      (make-channel ($quote pairing) %pairing-law)
+      (make-channel ($quote closure) %closure-law)))
+  ($define! plot-scene
+    ($lambda (t) (make-scene t plot-run plot-locus plot-anim %plot-channels)))
+  ($define! plot-render
+    ($lambda (t) (scene-lines (plot-scene t))))
+  ($define! plot-channels
+    ($lambda (t) (channels-hold? (plot-scene t))))
+
+   ; ---- plotting: scales, series, plots, evaluation ----
+
+   ($define! %plot-abs
+     ($lambda (x) ($if (< x 0) (- 0 x) x)))
+   ($define! %plot-max
+     ($lambda (a b) ($if (< a b) b a)))
+   ($define! %plot-int
+     ($lambda (x) (real->exact (round x))))
+   ($define! %plot-span
+     ($lambda (lo hi) ($if (= lo hi) 1 (- hi lo))))
+   ($define! %plot-set-nth
+     ($lambda (xs i v)
+       ($if (= i 0)
+         (cons v (cdr xs))
+         (cons (car xs) (%plot-set-nth (cdr xs) (- i 1) v)))))
+
+   ; a scale maps [lo, hi] onto n columns, 0 .. n-1
+   ($define! make-scale
+     ($lambda (lo hi n) (list ($quote scale) lo hi n)))
+   ($define! %plot-scale1?
+     ($lambda (s)
+       ($and? (pair? s) (eq? (car s) ($quote scale)) (equal? (length s) 4))))
+   ($define! scale? ($lambda xs (every? %plot-scale1? xs)))
+   ($define! scale-lo ($lambda (s) (list-ref s 1)))
+   ($define! scale-hi ($lambda (s) (list-ref s 2)))
+   ($define! scale-n ($lambda (s) (list-ref s 3)))
+   ($define! scale-at
+     ($lambda (s v)
+       ($let ((lo (scale-lo s)) (hi (scale-hi s)) (n (scale-n s)))
+         ($if (= lo hi) 0
+           (/ (* (- v lo) (- n 1)) (- hi lo))))))
+   ($define! scale-col
+     ($lambda (s v) (%plot-int (scale-at s v))))
+   ($define! scale-invert
+     ($lambda (s col)
+       ($let ((lo (scale-lo s)) (hi (scale-hi s)) (n (scale-n s)))
+         ($if (= n 1) lo
+           (+ lo (/ (* col (- hi lo)) (- n 1)))))))
+
+   ($define! %plot-pow10
+     ($lambda (e)
+       ($if (= e 0) 1
+         ($if (< e 0) (/ 1 (%plot-pow10 (- 0 e))) (* 10 (%plot-pow10 (- e 1)))))))
+   ($define! %plot-log10
+     ($lambda (x) (/ (log (* x 1.0)) (log 10.0))))
+   ($define! %plot-nice-step
+     ($lambda (span k)
+       ($let* ((raw (/ (* span 1.0) k))
+               (e (%plot-int (%plot-log10 raw)))
+               (mag (%plot-pow10 e))
+               (norm (/ raw (* mag 1.0)))
+               (f ($cond ((< norm 1.5) 1) ((< norm 3) 2) ((< norm 7) 5) (#t 10))))
+         (* f mag))))
+   ($define! %plot-ticks-go
+     ($lambda (v step hi acc)
+       ($if (> (* v 1.0) (+ (* hi 1.0) (/ (* step 1.0) 1000)))
+         (reverse acc)
+         (%plot-ticks-go (+ v step) step hi (cons v acc)))))
+   ($define! scale-ticks
+     ($lambda (s k)
+       ($let* ((lo (scale-lo s)) (hi (scale-hi s))
+               (step (%plot-nice-step (- hi lo) k))
+               (first (* (%plot-int (ceiling (/ (* lo 1.0) (* step 1.0)))) step)))
+         (%plot-ticks-go first step hi ()))))
+
+   ($define! %plot-fmt
+     ($lambda (x digits)
+       ($if (= digits 0)
+         (number->string (%plot-int x))
+         ($let* ((p (%plot-pow10 digits))
+                 (r (/ (round (* (* x 1.0) (* p 1.0))) (* p 1.0))))
+           (number->string r)))))
+   ($define! %plot-tick-fmt
+     ($lambda (x)
+       ($if (= x (%plot-int x)) (%plot-fmt x 0) (%plot-fmt x 2))))
+
+   ($define! make-series
+     ($lambda args
+       ($let* ((style (car args))
+               (points (cadr args))
+               (glyph (caddr args))
+               (label ($if (null? (cdddr args)) "" (cadddr args))))
+         (list ($quote series) style points glyph label))))
+   ($define! %plot-series1?
+     ($lambda (s)
+       ($and? (pair? s) (eq? (car s) ($quote series)) (equal? (length s) 5))))
+   ($define! series? ($lambda xs (every? %plot-series1? xs)))
+   ($define! series-style ($lambda (s) (list-ref s 1)))
+   ($define! series-points ($lambda (s) (list-ref s 2)))
+   ($define! series-glyph ($lambda (s) (list-ref s 3)))
+   ($define! series-label ($lambda (s) (list-ref s 4)))
+   ($define! series-line
+     ($lambda (f x0 x1 n glyph)
+       ($letrec ((go ($lambda (i acc)
+         ($if (= i n) (reverse acc)
+           ($let ((x ($if (= n 1) x0
+                        (+ x0 (* (- x1 x0) (/ i (- n 1)))))))
+             (go (+ i 1) (cons (list x (f x)) acc)))))))
+         (make-series ($quote line) (go 0 ()) glyph))))
+   ($define! series-points-from
+     ($lambda (rows glyph)
+       (make-series ($quote points) rows glyph)))
+
+   ($define! make-plot
+     ($lambda (width height xlo xhi ylo yhi title series)
+       (list ($quote plot) width height xlo xhi ylo yhi title series)))
+   ($define! %plot1?
+     ($lambda (p)
+       ($and? (pair? p) (eq? (car p) ($quote plot)) (equal? (length p) 9))))
+   ($define! plot? ($lambda xs (every? %plot1? xs)))
+   ($define! plot-width ($lambda (p) (list-ref p 1)))
+   ($define! plot-height ($lambda (p) (list-ref p 2)))
+   ($define! plot-xlo ($lambda (p) (list-ref p 3)))
+   ($define! plot-xhi ($lambda (p) (list-ref p 4)))
+   ($define! plot-ylo ($lambda (p) (list-ref p 5)))
+   ($define! plot-yhi ($lambda (p) (list-ref p 6)))
+   ($define! plot-title ($lambda (p) (list-ref p 7)))
+   ($define! plot-series ($lambda (p) (list-ref p 8)))
+   ($define! plot-xscale
+     ($lambda (p) (make-scale (plot-xlo p) (plot-xhi p) (plot-width p))))
+   ($define! plot-yscale
+     ($lambda (p) (make-scale (plot-ylo p) (plot-yhi p) (plot-height p))))
+
+   ($define! %plot-blank
+     ($lambda (w h)
+       ($if (< h 1) () (cons (repeat " " w) (%plot-blank w (- h 1))))))
+   ($define! %plot-put
+     ($lambda (rows r c ch)
+       ($if ($if (< r 0) #t
+              ($if (>= r (length rows)) #t
+                ($if (< c 0) #t (>= c (string-length (car rows))))))
+         rows
+         (%plot-set-nth rows r (%set-char (list-ref rows r) c ch)))))
+   ($define! %plot-col ($lambda (p x) (scale-col (plot-xscale p) x)))
+   ($define! %plot-row
+     ($lambda (p y) (- (plot-height p) 1 (scale-col (plot-yscale p) y))))
+   ($define! %plot-put-point
+     ($lambda (rows p x y ch)
+       (%plot-put rows (%plot-row p y) (%plot-col p x) ch)))
+   ($define! %plot-put-seg
+     ($lambda (rows p r0 c0 r1 c1 ch)
+       ($let* ((dr (- r1 r0)) (dc (- c1 c0))
+               (n (%plot-max (%plot-abs dr) (%plot-abs dc))))
+         ($letrec ((go ($lambda (i rows)
+           ($if (> i n) rows
+             ($let* ((u ($if (= n 0) 0 (/ i n)))
+                     (r (%plot-int (+ r0 (* dr u))))
+                     (c (%plot-int (+ c0 (* dc u)))))
+               (go (+ i 1) (%plot-put rows r c ch)))))))
+           (go 0 rows)))))
+   ($define! %plot-put-line
+     ($lambda (rows p pts ch)
+       ($if (null? pts) rows
+         ($if (null? (cdr pts))
+           (%plot-put-point rows p (car (car pts)) (cadr (car pts)) ch)
+           (%plot-put-line
+             (%plot-put-seg rows p
+               (%plot-row p (cadr (car pts))) (%plot-col p (car (car pts)))
+               (%plot-row p (cadr (cadr pts))) (%plot-col p (car (cadr pts))) ch)
+             p (cdr pts) ch)))))
+   ($define! %plot-put-points
+     ($lambda (rows p pts ch)
+       ($if (null? pts) rows
+         (%plot-put-points
+           (%plot-put-point rows p (car (car pts)) (cadr (car pts)) ch)
+           p (cdr pts) ch))))
+   ($define! %plot-base-value
+     ($lambda (p)
+       ($let ((ylo (plot-ylo p)) (yhi (plot-yhi p)))
+         ($cond ((< ylo 0) ylo) ((> yhi 0) yhi) (#t 0)))))
+   ($define! %plot-put-bars
+     ($lambda (rows p pts ch)
+       ($let ((base (%plot-row p (%plot-base-value p))))
+         ($if (null? pts) rows
+           (%plot-put-bars
+             (%plot-put-seg rows p base (%plot-col p (car (car pts)))
+                                (%plot-row p (cadr (car pts)))
+                                (%plot-col p (car (car pts))) ch)
+             p (cdr pts) ch)))))
+   ($define! %plot-put-series
+     ($lambda (rows p s)
+       ($let ((style (series-style s))
+             (pts (series-points s))
+             (ch (series-glyph s)))
+         ($cond
+           ((eq? style ($quote line)) (%plot-put-line rows p pts ch))
+           ((eq? style ($quote bars)) (%plot-put-bars rows p pts ch))
+           (#t (%plot-put-points rows p pts ch))))))
+   ($define! %plot-put-all
+     ($lambda (rows p ss)
+       ($if (null? ss) rows
+         (%plot-put-all (%plot-put-series rows p (car ss)) p (cdr ss)))))
+   ($define! %plot-put-axes
+     ($lambda (rows p)
+       ($let* ((w (plot-width p)) (h (plot-height p)))
+         ($let ((rows1
+           ($if ($if (<= (plot-xlo p) 0) (>= (plot-xhi p) 0) #f)
+             ($let ((c (%plot-col p 0)))
+               ($if ($if (< c 0) #t (>= c w)) rows
+                 ($letrec ((go ($lambda (r rows)
+                   ($if (>= r h) rows
+                     (go (+ r 1) (%plot-put rows r c "|"))))))
+                   (go 0 rows))))
+             rows)))
+           ($if ($if (<= (plot-ylo p) 0) (>= (plot-yhi p) 0) #f)
+             ($let ((r (%plot-row p 0)))
+               ($if ($if (< r 0) #t (>= r h)) rows1
+                 ($letrec ((go ($lambda (c rows)
+                   ($if (>= c w) rows
+                     (go (+ c 1) (%plot-put rows r c "-"))))))
+                   (go 0 rows1))))
+             rows1)))))
+   ($define! plot-grid
+     ($lambda (p)
+       ($let* ((rows (%plot-blank (plot-width p) (plot-height p)))
+               (rows (%plot-put-axes rows p)))
+         (%plot-put-all rows p (plot-series p)))))
+
+   ($define! %plot-put-text
+     ($lambda (line col s)
+       ($if (= (string-length s) 0) line
+         ($if ($if (< col 0) #t (>= col (string-length line))) line
+           (%plot-put-text
+             (%set-char line col (substring s 0 1))
+             (+ col 1) (substring s 1 (string-length s)))))))
+   ($define! %plot-x-labels
+     ($lambda (p line ticks)
+       ($if (null? ticks) line
+         ($let* ((lab (%plot-tick-fmt (car ticks)))
+                 (c (- (%plot-col p (car ticks)) (%plot-int (/ (string-length lab) 2)))))
+           (%plot-x-labels p (%plot-put-text line (%plot-max 0 c) lab) (cdr ticks))))))
+   ($define! %plot-y-label-for-row
+     ($lambda (p ticks r)
+       ($if (null? ticks) ""
+         ($if (= (- (plot-height p) 1 (scale-col (plot-yscale p) (car ticks))) r)
+           (%plot-tick-fmt (car ticks))
+           (%plot-y-label-for-row p (cdr ticks) r)))))
+   ($define! %plot-y-rows
+     ($lambda (p ticks grid r)
+       ($if (null? grid) ()
+         (cons (string-append
+                 (pad (%plot-y-label-for-row p ticks r) 6) " | " (car grid))
+               (%plot-y-rows p ticks (cdr grid) (+ r 1))))))
+   ($define! %plot-legend
+     ($lambda (p)
+       ($letrec ((go ($lambda (ss acc)
+         ($if (null? ss) (reverse acc)
+           ($let ((lab (series-label (car ss))))
+             (go (cdr ss)
+               ($if (string=? lab "") acc
+                 (cons (string-append (series-glyph (car ss)) " " lab) acc))))))))
+         (join "   " (go (plot-series p) ())))))
+   ($define! plot-lines
+     ($lambda (p)
+       ($let* ((grid (plot-grid p))
+               (ticks (scale-ticks (plot-yscale p) 5))
+               (rows (%plot-y-rows p ticks grid 0))
+               (axis (string-append (repeat " " 6) " +" (repeat "-" (plot-width p))))
+               (xline (string-append (repeat " " 8)
+                         (%plot-x-labels p (repeat " " (plot-width p))
+                           (scale-ticks (plot-xscale p) 5))))
+               (title (plot-title p))
+               (legend (%plot-legend p)))
+         (append
+           ($if (string=? title "") () (list title))
+           rows
+           (list axis xline)
+           ($if (string=? legend "") () (list legend))))))
+
+   ; ---- SVG ----
+
+   ($define! %plot-layout
+     ($lambda (p)
+       ($let* ((w (plot-width p)) (h (plot-height p)))
+         (list 52 40 (* w 12) (* h 18)
+               (plot-xlo p) (plot-xhi p) (plot-ylo p) (plot-yhi p)))))
+   ($define! %plot-sx
+     ($lambda (L x)
+       ($let* ((ml (list-ref L 0)) (iw (list-ref L 2))
+               (lo (list-ref L 4)) (hi (list-ref L 5))
+               (sp (%plot-span lo hi)))
+         (+ ml (/ (* (- (* x 1.0) (* lo 1.0)) iw) (* sp 1.0))))))
+   ($define! %plot-sy
+     ($lambda (L y)
+       ($let* ((mt (list-ref L 1)) (ih (list-ref L 3))
+               (lo (list-ref L 6)) (hi (list-ref L 7))
+               (sp (%plot-span lo hi)))
+         (+ mt (/ (* (- (* hi 1.0) (* y 1.0)) ih) (* sp 1.0))))))
+   ($define! %plot-svg-point
+     ($lambda (L pt)
+       (string-append (%plot-fmt (%plot-sx L (car pt)) 1) "," (%plot-fmt (%plot-sy L (cadr pt)) 1))))
+   ($define! %plot-svg-pts
+     ($lambda (L pts)
+       (join " " (map ($lambda (pt) (%plot-svg-point L pt)) pts))))
+   ($define! %plot-colors
+     (list "#1f77b4" "#d62728" "#2ca02c" "#ff7f0e" "#9467bd" "#8c564b"))
+   ($define! %plot-color
+     ($lambda (i) (list-ref %plot-colors (mod i 6))))
+   ($define! %plot-svg-xticks
+     ($lambda (L p ticks)
+       ($if (null? ticks) ()
+         ($let* ((mt (list-ref L 1)) (ih (list-ref L 3))
+                 (x (%plot-fmt (%plot-sx L (car ticks)) 1))
+                 (y0 (number->string (+ mt ih)))
+                 (y1 (number->string (+ mt ih 5)))
+                 (ty (number->string (+ mt ih 19))))
+           (cons (string-append
+                   "<line x1=\"" x "\" y1=\"" y0 "\" x2=\"" x "\" y2=\"" y1 "\" stroke=\"#333\"/>"
+                   "<text x=\"" x "\" y=\"" ty "\" font-family=\"sans-serif\" font-size=\"11\" text-anchor=\"middle\" fill=\"#333\">"
+                   (%plot-tick-fmt (car ticks)) "</text>")
+             (%plot-svg-xticks L p (cdr ticks)))))))
+   ($define! %plot-svg-yticks
+     ($lambda (L p ticks)
+       ($if (null? ticks) ()
+         ($let* ((ml (list-ref L 0))
+                 (y (%plot-fmt (%plot-sy L (car ticks)) 1))
+                 (x0 (number->string (- ml 5)))
+                 (x1 (number->string ml))
+                 (tx (number->string (- ml 8))))
+           (cons (string-append
+                   "<line x1=\"" x0 "\" y1=\"" y "\" x2=\"" x1 "\" y2=\"" y "\" stroke=\"#333\"/>"
+                   "<text x=\"" tx "\" y=\"" y "\" font-family=\"sans-serif\" font-size=\"11\" text-anchor=\"end\" fill=\"#333\">"
+                   (%plot-tick-fmt (car ticks)) "</text>")
+             (%plot-svg-yticks L p (cdr ticks)))))))
+   ($define! %plot-svg-series
+     ($lambda (L p s i)
+       ($let ((style (series-style s))
+             (pts (series-points s))
+             (col (%plot-color i)))
+         ($cond
+           ((eq? style ($quote line))
+            ($if (null? pts) ()
+              (list (string-append
+                      "<polyline fill=\"none\" stroke=\"" col "\" stroke-width=\"1.5\" points=\""
+                      (%plot-svg-pts L pts) "\"/>"))))
+           ((eq? style ($quote bars))
+            ($let ((base (%plot-sy L (%plot-base-value p))))
+              (map ($lambda (pt)
+                ($let* ((x (%plot-sx L (car pt)))
+                        (y (%plot-sy L (cadr pt)))
+                        (top ($if (< y base) y base))
+                        (ht (%plot-abs (- base y))))
+                  (string-append
+                    "<rect x=\"" (%plot-fmt (- x 2) 1) "\" y=\"" (%plot-fmt top 1)
+                    "\" width=\"4\" height=\"" (%plot-fmt ht 1) "\" fill=\"" col "\"/>")))
+                pts)))
+           (#t
+            (map ($lambda (pt)
+              (string-append
+                "<circle cx=\"" (%plot-fmt (%plot-sx L (car pt)) 1)
+                "\" cy=\"" (%plot-fmt (%plot-sy L (cadr pt)) 1)
+                "\" r=\"3\" fill=\"" col "\"/>"))
+              pts))))))
+   ($define! %plot-svg-all-series
+     ($lambda (L p ss i)
+       ($if (null? ss) ()
+         (append (%plot-svg-series L p (car ss) i)
+                 (%plot-svg-all-series L p (cdr ss) (+ i 1))))))
+   ($define! %plot-svg-legend
+     ($lambda (p)
+       ($letrec ((go ($lambda (ss i acc)
+         ($if (null? ss) (reverse acc)
+           ($let ((lab (series-label (car ss))))
+             (go (cdr ss) (+ i 1)
+               ($if (string=? lab "") acc
+                 (cons (string-append
+                         "<text x=\"" (number->string (+ 52 (* 130 (length acc))))
+                         "\" y=\"32\" font-family=\"sans-serif\" font-size=\"11\" fill=\""
+                         (%plot-color i) "\">" (series-glyph (car ss)) " " lab "</text>")
+                       acc))))))))
+         (go (plot-series p) 0 ()))))
+   ($define! plot-svg
+     ($lambda (p)
+       ($let* ((L (%plot-layout p))
+              (ml (list-ref L 0)) (mt (list-ref L 1))
+              (iw (list-ref L 2)) (ih (list-ref L 3))
+              (w (+ ml iw 16)) (h (+ mt ih 36))
+              (title (plot-title p)))
+         (join "\n"
+           (append
+             (list
+               (string-append "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" (number->string w) "\" height=\"" (number->string h) "\" viewBox=\"0 0 " (number->string w) " " (number->string h) "\">")
+               (string-append "<rect x=\"0\" y=\"0\" width=\"" (number->string w) "\" height=\"" (number->string h) "\" fill=\"#ffffff\"/>")
+               ($if (string=? title "") ""
+                 (string-append "<text x=\"" (number->string ml) "\" y=\"18\" font-family=\"sans-serif\" font-size=\"14\" fill=\"#111\">" title "</text>"))
+               (string-append "<rect x=\"" (number->string ml) "\" y=\"" (number->string mt) "\" width=\"" (number->string iw) "\" height=\"" (number->string ih) "\" fill=\"none\" stroke=\"#333\" stroke-width=\"1\"/>"))
+             (%plot-svg-xticks L p (scale-ticks (plot-xscale p) 5))
+             (%plot-svg-yticks L p (scale-ticks (plot-yscale p) 5))
+             (%plot-svg-all-series L p (plot-series p) 0)
+             (%plot-svg-legend p)
+             (list "</svg>"))))))
+   ($define! plot-html
+     ($lambda (p)
+       (string-append
+         "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>"
+         (plot-title p)
+         "</title><style>body{font-family:system-ui,sans-serif;background:#f6f6f4;color:#222;margin:2rem}svg{background:#fff;max-width:100%;height:auto}pre{background:#eee;padding:1rem;line-height:1.35}</style></head><body>\n"
+         (plot-svg p)
+         "\n<pre>" (join "\n" (plot-lines p)) "</pre>\n</body></html>\n")))
+   ($define! plot-page
+     ($lambda (title plots)
+       (join "\n"
+         (append
+           (list "<!doctype html>"
+                 "<html><head><meta charset=\"utf-8\">"
+                 (string-append "<title>" title "</title>")
+                 "<style>body{font-family:system-ui,sans-serif;background:#f6f6f4;color:#222;margin:2rem}svg{background:#fff;max-width:100%;height:auto;margin:1rem 0;display:block}pre{background:#eee;padding:1rem;line-height:1.35}</style></head><body>"
+                 (string-append "<h1>" title "</h1>"))
+           (map ($lambda (p)
+                  (string-append
+                    (plot-svg p) "\n<pre>" (join "\n" (plot-lines p)) "</pre>"))
+                plots)
+           (list "</body></html>")))))
+
+   ; ---- evaluation: a state stepped n times, sampled at each step ----
+
+   ($define! trajectory
+     ($lambda (state step n sample)
+       ($letrec ((go ($lambda (i st acc)
+         ($if (> i n) (reverse acc)
+           ($if (= i n)
+             (reverse (cons (list i (sample st)) acc))
+             (go (+ i 1) (step st) (cons (list i (sample st)) acc)))))))
+         (go 0 state ()))))
+   ($define! trajectory-at
+     ($lambda (tr i)
+       ($if (null? tr) #f
+         ($if (= (car (car tr)) i) (cadr (car tr))
+           (trajectory-at (cdr tr) i)))))
+   ($define! trajectory-values
+     ($lambda (tr) (map ($lambda (row) (list-ref row 1)) tr)))
+   ($define! trajectory-series
+     ($lambda (tr glyph)
+       (make-series ($quote line) tr glyph "trajectory")))
+   ($define! %plot-monotone
+     ($lambda (xs falls)
+       ($if (null? xs) #t
+         ($if (null? (cdr xs)) #t
+           ($if ($if falls (<= (cadr xs) (car xs)) (>= (cadr xs) (car xs)))
+             (%plot-monotone (cdr xs) falls)
+             #f)))))
+   ($define! trajectory-falls?
+     ($lambda (tr) (%plot-monotone (trajectory-values tr) #t)))
+   ($define! trajectory-rises?
+     ($lambda (tr) (%plot-monotone (trajectory-values tr) #f))))

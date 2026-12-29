@@ -1,0 +1,711 @@
+; trees.vau -- the two trees of a program: what was written, and what ran.
+;
+; Source text shows the tree of nested static syntax.  Control moves in another
+; tree, of nested dynamic extents (R-1RK 7), and the two need not agree.  Shutt,
+; on guarded continuations (2012), asks the reader to imagine the picture; this
+; draws it.
+;
+; run-trees evaluates forms in a child of a standard environment where
+; $define!, $let/cc, guard-dynamic-extent, and apply-continuation keep a record.
+; A keyed dynamic variable holds the current place, and guards see control pass
+; in and out, so the picture is made with the features it shows.  The evaluator
+; and the ground environment are untouched.
+;
+; A place is (label flags io . children).  io is (given returned source): what a
+; call was given and what it answered, each (text . value) or (), the $define!
+; that made its combiner, and its number among the calls of the whole run.  The text is made
+; at that moment, since the value may be mutated later; it is cut short, so a
+; cyclic value is safe.  An operative is given its operands as written.
+;
+; What is not shown: combiners the program does not name with $define!, guards
+; made by guard-continuation, and calls past trees-limit, which run unrecorded.
+; A recorded call is not a tail call.
+;
+; T counts moves: a place opening, closing, or being marked is one move.  It is
+; not a clock.  trees-frame draws the run as it stood at T.
+;
+; A host that read the program knows the line of each list in it, and gives run-trees
+; a combiner: (where) is the line last evaluated, and (where n) sets it.  trees-line
+; is then the line control was on at T.
+($provide!
+ (run-trees trees-run? trees-wrote trees-ran trees-result trees-complete?
+  trees-moves trees-lines trees-text trees-frame trees-file trees-limit
+  trees-at trees-fold trees-eventful? trees-given trees-returned
+  trees-drawing trees-beside trees-call-span trees-call-text trees-outcome
+  trees-calls trees-all-calls trees-call? trees-same? trees-number trees-source trees-show
+  trees-changed? trees-point trees-pointed? trees-since trees-line)
+
+  ($import! text-module show join clip)
+
+  ($define! trees-limit 2000)
+  ; Every recorded call goes through what follows, so it keeps to the operations that are
+  ; quick here: car and cdr and not list-ref, eq? and string=? and not equal?, and the
+  ; predicates that take one object before those that take any number.
+  ($define! %fifth ($lambda (x) (car (cddddr x))))
+  ($define! %sixth ($lambda (x) (cadr (cddddr x))))
+  ($define! %has?
+    ($lambda (x xs)
+      ($if (null? xs) #f ($if (eq? x (car xs)) #t (%has? x (cdr xs))))))
+
+  ($define! %assq
+    ($lambda (x ps)
+      ($if (null? ps) () ($if (eq? x (car (car ps))) (car ps) (%assq x (cdr ps))))))
+
+  ; ---- what was written ---------------------------------------------------
+  ($define! %body
+    ($lambda (n xs) ($if ($or? (<=? n 0) (not? (pair? xs))) xs (%body (- n 1) (cdr xs)))))
+  ($define! %walk-all
+    ($lambda (xs)
+      ($if (pair? xs) (append (%walk (car xs)) (%walk-all (cdr xs))) ())))
+  ($define! %maker-body
+    ($lambda (x)
+      ($cond
+        ((not? (pair? x)) #f)
+        ((eq? (car x) ($quote $lambda)) (%body 2 x))
+        ((eq? (car x) ($quote $vau)) (%body 3 x))
+        (#t #f))))
+  ($define! %walk
+    ($lambda (x)
+      ($cond
+        ((not? (pair? x)) ())
+        ((eq? (car x) ($quote $quote)) ())
+        ((not? (eq? (%maker-body x) #f)) (%walk-all (%maker-body x)))
+        (($and? (eq? (car x) ($quote $define!)) (pair? (cdr x)) (symbol? (cadr x))
+                (pair? (cddr x)) (not? (eq? (%maker-body (caddr x)) #f)))
+          (list (list* (symbol->string (cadr x)) () ()
+                       (%walk-all (%maker-body (caddr x))))))
+        (($and? (eq? (car x) ($quote $let/cc)) (pair? (cdr x)) (symbol? (cadr x)))
+          (list (list* (symbol->string (cadr x)) () () (%walk-all (cddr x)))))
+        ((eq? (car x) ($quote guard-dynamic-extent))
+          (list (list* "guard" () () (%walk-all (cdr x)))))
+        (#t (%walk-all x)))))
+
+  ; ---- short text of a value ----------------------------------------------
+  ; At most about n characters.  Every pair spends some of n, so the walk ends.
+  ; name-of answers a name for an object the program named, or #f.
+  ($define! %brief
+    ($lambda (x n name-of)
+      ($cond
+        ((null? x) "()")
+        ((pair? x) ($if (<? n 1) "…" (%brief-items x "(" n name-of)))
+        ((string? x) (string-append "\"" ($if (<? n (string-length x))
+                       (string-append (clip x (max n 0)) "…") x) "\""))
+        ((symbol? x) (symbol->string x))
+        ((applicative? x) (%named x name-of "#combiner"))
+        ((number? x) (number->string x))
+        ((boolean? x) ($if x "#t" "#f"))
+        ((char? x) (string-append "#\\" (list->string (list x))))
+        ((inert? x) "#inert")
+        ((ignore? x) "#ignore")
+        ((environment? x) "#env")
+        ((operative? x) (%named x name-of "#combiner"))
+        (#t (%named x name-of "#object")))))
+  ($define! %named
+    ($lambda (x name-of other) ($let ((name (name-of x))) ($if (string? name) name other))))
+  ($define! %brief-items
+    ($lambda (x text n name-of)
+      ($if (null? x) (string-append text ")")
+        ($let ((left (- n (string-length text))) (sep ($if (=? (string-length text) 1) "" " ")))
+          ($if (<? left 1) (string-append text sep "…)")
+            ($if (pair? x)
+              (%brief-items (cdr x)
+                (string-append text sep (%brief (car x) left name-of)) n name-of)
+              (string-append text " . " (%brief x left name-of) ")")))))))
+
+  ; ---- what ran: places made while the program runs ----------------------
+  ; A place is sealed around (label moves children given source number), moves and children
+  ; newest first.  A move is (T . mark): open and again put control inside the
+  ; place; (done text . value), left, and error take it out; ran and (to name)
+  ; are notes.  clock holds (T calls where lines), lines having one for each move,
+  ; newest first.
+  ($define! (%seal #ignore %open) (make-encapsulation-type))
+  ($define! %tick!
+    ($lambda (clock)
+      ($let ((lines (cddr clock)))
+        (set-car! clock (+ (car clock) 1))
+        ($if (null? (car lines)) #inert (set-car! (cdr lines) (cons ((car lines)) (cadr lines))))
+        (car clock))))
+  ($define! %new-place
+    ($lambda (clock label given source)
+      (%seal (list label (list (cons (%tick! clock) ($quote open))) () given source #f))))
+  ($define! %mark!
+    ($lambda (clock p mark)
+      ($let ((cell (cdr (%open p))))
+        (set-car! cell (cons (cons (%tick! clock) mark) (car cell))))))
+  ($define! %child!
+    ($lambda (p c)
+      ($let ((cell (cddr (%open p)))) (set-car! cell (cons c (car cell))))))
+
+  ($define! (%with-place %place) (make-keyed-dynamic-variable))
+
+  ; Run body as a place under the current one.  Control that passes the guards
+  ; leaves its mark on the place and goes on unchanged.
+  ($define! %enter
+    ($lambda (clock label given source text-of body)
+      ($let ((calls (cdr clock)))
+        (set-car! calls (+ (car calls) 1))
+        ($if (<? trees-limit (car calls))
+          (body (%new-place (list 0 0 () ()) label () ()))
+          ; However control leaves, it is then on the line that made the call.
+          ($let* ((where (caddr clock)) (line ($if (null? where) 0 (where)))
+                  (p (%new-place clock label (given) source))
+                  (back ($lambda () ($if (null? where) #inert (where line))))
+                  (mark ($lambda (m) ($lambda (v #ignore) (%mark! clock p m) ($if (eq? m ($quote again)) #inert (back)) v))))
+            (%child! (%place) p)
+            (%with-place p
+              ($lambda ()
+                (guard-dynamic-extent
+                  (list (list root-continuation (mark ($quote again))))
+                  ($lambda ()
+                    ($let ((v (body p))) (%mark! clock p (list* ($quote done) (text-of v) v)) (back) v))
+                  (list (list error-continuation (mark ($quote error)))
+                        (list root-continuation (mark ($quote left))))))))))))
+
+  ($define! %q ($vau (x) #ignore x))
+
+  ($define! %run-environment
+    ($lambda (clock)
+      ($let ((env (make-kernel-standard-environment))
+             (seen (list ()))
+             (named (list ())))
+        ($define! name-of
+          ($lambda (x)
+            ($let ((k (%assq x (car named))))
+              ($if (null? k) ($let ((c (%assq x (car seen)))) ($if (null? c) #f (cdr c)))
+                (cdr k)))))
+        ($define! text-of ($lambda (v) (%brief v 24 name-of)))
+        ($define! nothing ($lambda () ()))
+        ($define! watch
+          ($lambda (label c source)
+            ($if ($or? (not? (combiner? c)) (pair? (%assq c (car seen))))
+              c
+              ($let* ((inner ($if (applicative? c) (unwrap c) c))
+                      (op ($vau args e
+                            (%enter clock label
+                              ($lambda () (cons (text-of args) args)) source text-of
+                              ($lambda (#ignore) (eval (cons inner args) e)))))
+                      (w ($if (applicative? c) (wrap op) op)))
+                (set-car! seen (cons (cons w label) (car seen)))
+                w))))
+        ($define! define
+          ($vau (tree x) e
+            ($let ((v (eval x e)))
+              (eval
+                (list $define! tree
+                  (list %q ($if (symbol? tree) (watch (symbol->string tree) v
+                                               (list ($quote $define!) tree x)) v)))
+                e))))
+        ($define! let/cc
+          ($vau (name . body) e
+            (%enter clock (symbol->string name) nothing () text-of
+              ($lambda (#ignore)
+                (eval
+                  (list* $let/cc name
+                    (list ($lambda (k) (set-car! named (cons (cons k (symbol->string name)) (car named))))
+                          name)
+                    body)
+                  e)))))
+        ($define! guard
+          ($lambda (entry body exit)
+            (%enter clock "guard" nothing () text-of
+              ($lambda (p)
+                ($let ((seen-by
+                        ($lambda (clauses)
+                          (map ($lambda ((selector interceptor))
+                                 (list selector
+                                   ($lambda args
+                                     (%mark! clock p ($quote ran))
+                                     (apply interceptor args))))
+                               clauses))))
+                  (guard-dynamic-extent (seen-by entry) body (seen-by exit)))))))
+        ($define! jump
+          ($lambda (k v)
+            ($let ((name (%assq k (car named))))
+              (%mark! clock (%place)
+                (list ($quote to) ($if (null? name) "elsewhere" (cdr name))))
+              (apply-continuation k v))))
+        (eval
+          (list $define!
+            ($quote ($define! $let/cc guard-dynamic-extent apply-continuation))
+            (list list define let/cc guard jump))
+          env)
+        (cons env name-of))))
+
+  ; ---- a run ---------------------------------------------------------------
+  ; Sealed around (written place result complete? moves name-of ended), where ended
+  ; is (tree calls lines), the run at its last move, the calls in it, and the line of each move.  Every picture
+  ; asks for these, so they are made once.
+  ($define! (%run-seal trees-run? %run-open) (make-encapsulation-type))
+  ; What was written is walked when it is first asked for, since a place that shows the
+  ; source has no use for it.
+  ($define! trees-wrote
+    ($lambda (r)
+      ($let ((cell (car (%run-open r))))
+        ($if (null? (cdr cell)) #inert
+          ($sequence (set-car! cell (list* "program" () () (%walk-all (cadr cell)))) (set-cdr! cell ())))
+        (car cell))))
+  ($define! %run-place ($lambda (r) (cadr (%run-open r))))
+  ; (value v), or (stopped) when control left the whole program.
+  ($define! trees-result ($lambda (r) (caddr (%run-open r))))
+  ($define! trees-complete? ($lambda (r) (cadddr (%run-open r))))
+  ($define! trees-moves ($lambda (r) (%fifth (%run-open r))))
+
+  ; Number the calls from the top down.  ps are newest first; the answer is the
+  ; next number.
+  ($define! %number!
+    ($lambda (ps n)
+      ($if (null? ps) n
+        ($let* ((n (%number! (cdr ps) n)) (parts (%open (car ps))))
+          ($if (null? (cadddr parts)) (%number! (caddr parts) n)
+            ($sequence
+              (set-car! (cdr (cddddr parts)) n)
+              (%number! (caddr parts) (+ n 1))))))))
+  ($define! run-trees
+    ($lambda (forms . where)
+      ($let* ((clock (list 0 0 ($if (null? where) () (car where)) ()))
+              (top (%new-place clock "program" () ()))
+              (made (%run-environment clock))
+              (stop ($lambda (#ignore divert) (apply divert (list ($quote stopped)))))
+              (result
+                (guard-dynamic-extent ()
+                  ($lambda ()
+                    (%with-place top
+                      ($lambda ()
+                        (list ($quote value) (eval (cons $sequence forms) (car made))))))
+                  ; Errors are outside the normal extent (R-1RK 7.2.7).
+                  (list (list root-continuation stop) (list error-continuation stop)))))
+        (%mark! clock top (list ($quote done)))
+        (%number! (caddr (%open top)) 0)
+        ($let ((ran (%as-it-ended top)))
+          (%run-seal
+            (list (list () forms) top result
+                  (<=? (cadr clock) trees-limit) (car clock) (cdr made)
+                  (list ran (trees-calls ran) (cadddr clock))))))))
+
+  ; Drawing walks the whole run for each picture, so these are single passes
+  ; over plain lists.
+  ;
+  ; A place's moves up to T: (opened returned . notes).  opened is the T at
+  ; which control last came in, or 0 when it is out.  returned is the last answer.
+  ; notes are oldest first, no repeats.
+  ($define! %at-moves
+    ($lambda (t moves opened returned notes)
+      ($if (null? moves) (cons ($if (eq? opened #f) 0 opened) (cons returned notes))
+        ($let ((at (car (car moves))) (mark (cdr (car moves))) (rest (cdr moves)))
+          ($if (<? t at) (%at-moves t rest opened returned notes)
+            ($if (pair? mark)
+              ($if (eq? (car mark) ($quote to))
+                (%at-moves t rest opened returned (cons mark (%without mark notes)))
+                (%at-moves t rest ($if (eq? opened #f) 0 opened)
+                  ($if (null? returned) (cdr mark) returned) notes))
+              (%at-moves t rest
+                ($if ($or? (not? (eq? opened #f)) (eq? mark ($quote ran))) opened
+                  ($if ($or? (eq? mark ($quote open)) (eq? mark ($quote again))) at 0))
+                returned
+                ($if (eq? mark ($quote open)) notes
+                  (cons mark (%without mark notes))))))))))
+  ; A mark is a symbol or (to name).
+  ($define! %same-mark?
+    ($lambda (a b)
+      ($if (pair? a) ($and? (pair? b) (string=? (cadr a) (cadr b))) (eq? a b))))
+  ($define! %without
+    ($lambda (x xs)
+      ($if (null? xs) ()
+        ($if (%same-mark? x (car xs)) (%without x (cdr xs))
+          (cons (car xs) (%without x (cdr xs)))))))
+  ; A place at T is (opened label notes io child ...).
+  ($define! %at
+    ($lambda (t p)
+      ($let* ((parts (%open p)) (seen (%at-moves t (cadr parts) #f () ())))
+        (cons (car seen) (cons (car parts) (cons (cddr seen)
+          (cons (list (cadddr parts) (cadr seen) (%fifth parts) (%sixth parts)) (%at-all t (caddr parts) ()))))))))
+  ; children are newest first; the answer is oldest first.  A place's first
+  ; move, its opening, is the last in its list.
+  ($define! %born
+    ($lambda (moves) ($if (null? (cdr moves)) (car (car moves)) (%born (cdr moves)))))
+  ($define! %at-all
+    ($lambda (t ps done)
+      ($if (null? ps) done
+        (%at-all t (cdr ps)
+          ($if (<? t (%born (cadr (%open (car ps))))) done
+            (cons (%at t (car ps)) done))))))
+  ; Control is in the place opened most recently and not yet left.
+  ($define! %latest
+    ($lambda (x best)
+      (%latest-all (cddddr x) ($if (<? best (car x)) (car x) best))))
+  ($define! %latest-all
+    ($lambda (xs best)
+      ($if (null? xs) best (%latest-all (cdr xs) (%latest (car xs) best)))))
+  ; The public form of a place: (label flags io . children).
+  ($define! %mark-here
+    ($lambda (here x)
+      (cons (cadr x)
+        (cons
+          ($if ($and? (<? 0 here) (=? here (car x))) (append (caddr x) (list ($quote here)))
+            (caddr x))
+          (cons (cadddr x) (%mark-all here (cddddr x)))))))
+  ($define! %mark-all
+    ($lambda (here xs)
+      ($if (null? xs) ()
+        (cons (%mark-here here (car xs)) (%mark-all here (cdr xs))))))
+  ; The run at its last move.  Control is out of every place then, so there is no T to
+  ; ask about and nothing to mark, and one pass gives the public form.
+  ($define! %as-it-ended
+    ($lambda (p)
+      ($let* ((parts (%open p)) ((returned . notes) (%notes (cadr parts) () ())))
+        (cons (car parts)
+          (cons notes
+            (cons (list (cadddr parts) returned (%fifth parts) (%sixth parts)) (%all-ended (caddr parts) ())))))))
+  ($define! %all-ended
+    ($lambda (ps done) ($if (null? ps) done (%all-ended (cdr ps) (cons (%as-it-ended (car ps)) done)))))
+  ; (last answer . notes) from moves that are newest first, as %at-moves gives them.
+  ($define! %notes
+    ($lambda (moves returned notes)
+      ($if (null? moves) (cons returned notes)
+        ($let ((mark (cdr (car moves))) (rest (cdr moves)))
+          ($cond
+            ((eq? mark ($quote open)) (%notes rest returned notes))
+            (($and? (pair? mark) (eq? (car mark) ($quote done)))
+              (%notes rest ($if (null? returned) (cdr mark) returned) notes))
+            (#t (%notes rest returned (cons mark (%without mark notes)))))))))
+  ; The run as it stood at T, from 1 to (trees-moves r).  At the last move
+  ; control is out of every place, so nothing is marked here.
+  ($define! %as-it-stood
+    ($lambda (place t) ($let ((x (%at t place))) (%mark-here (%latest x 0) x))))
+  ($define! trees-at
+    ($lambda (r t)
+      ($if (=? t (trees-moves r)) (trees-ran r) (%as-it-stood (%run-place r) t))))
+  ($define! trees-ran ($lambda (r) (car (caddr (cddddr (%run-open r))))))
+  ($define! trees-all-calls ($lambda (r) (cadr (caddr (cddddr (%run-open r))))))
+
+  ; The line control was on at T, or 0 when it is not known, or the run has ended.
+  ($define! trees-line
+    ($lambda (r t)
+      ($define! nth ($lambda (xs n) ($if (=? n 0) (car xs) (nth (cdr xs) (- n 1)))))
+      ($let ((lines (caddr (caddr (cddddr (%run-open r))))) (after (- (trees-moves r) t)))
+        ($if ($or? (null? lines) (<? after 1)) 0 (nth lines after)))))
+
+  ; ---- since another run ---------------------------------------------------
+  ; The run with a note on each call that answered otherwise in the run before: the same
+  ; call is the one in the same place, with the same name.  A note is (since text), and
+  ; like any mark it stands out when the rest is folded.
+  ($define! trees-since
+    ($lambda (before r)
+      ($define! answer ($lambda (x) ($let ((a (cadr (caddr x)))) ($if (null? a) "" (car a)))))
+      ($define! noted
+        ($lambda (x text) (cons (car x) (cons (cons (list ($quote since) text) (cadr x)) (cddr x)))))
+      ($define! all
+        ($lambda (xs olds)
+          ($if (null? xs) ()
+            (cons (one (car xs) ($if (null? olds) () (car olds)))
+              (all (cdr xs) ($if (null? olds) () (cdr olds)))))))
+      ($define! one
+        ($lambda (x old)
+          ($let* ((same? ($and? (pair? old) (string=? (car x) (car old))))
+                  (x (cons (car x) (cons (cadr x) (cons (caddr x)
+                       (all (cdddr x) ($if same? (cdddr old) ())))))))
+            ($cond ((not? (trees-call? x)) x) ((not? same?) (noted x "new"))
+                   ((string=? (answer x) (answer old)) x)
+                   (#t (noted x (string-append "was " (answer old))))))))
+      ($let ((tree (one (trees-ran r) (trees-ran before))) (parts (%run-open r)))
+        (%run-seal
+          (list (car parts) (cadr parts) (caddr parts) (cadddr parts) (%fifth parts) (%sixth parts)
+            (list tree (trees-calls tree) (caddr (caddr (cddddr parts)))))))))
+
+  ; ---- folding -------------------------------------------------------------
+  ; pick says whether one place, (label flags io . children), matters by itself.
+  ; trees-fold keeps every place picked and the path down to it.  Each stretch
+  ; of other calls becomes one line that says how many it holds, and a call that
+  ; only leads to the same call with the same marks becomes one line, name ×n,
+  ; that shows the outermost.  When there are marks the innermost keeps its own
+  ; line, since that is where they began.  A place picked for more than its marks stays alone.
+  ;
+  ; trees-eventful? is the plain rule: control did more here than return, or is
+  ; here now.  Another pick, such as a model's, takes the same argument.
+  ($define! trees-eventful? ($lambda (x) (pair? (cadr x))))
+  ; What a call was given, a list of arguments, and what it returned, a list of
+  ; one value.  () for a place that is no call, or has not returned.
+  ($define! trees-given
+    ($lambda (x) ($if (null? (caddr x)) () ($let ((g (car (caddr x)))) ($if (null? g) () (cdr g))))))
+  ($define! trees-returned
+    ($lambda (x)
+      ($if (null? (caddr x)) ()
+        ($let ((v (cadr (caddr x)))) ($if (null? v) () (list (cdr v)))))))
+
+  ; The $define! that made the combiner called, or ().
+  ($define! trees-source
+    ($lambda (x) ($if (null? (caddr x)) () (caddr (caddr x)))))
+  ; Whether a place is a call.  A guard or a $let/cc was given nothing.
+  ($define! trees-call?
+    ($lambda (x) ($if (null? (caddr x)) #f (pair? (car (caddr x))))))
+  ; A tree is made anew each time, but what a call was given is recorded once.
+  ($define! trees-same?
+    ($lambda (x y)
+      ($and? (trees-call? x) (trees-call? y) (eq? (car (caddr x)) (car (caddr y))))))
+  ($define! trees-number ($lambda (x) ($if (trees-call? x) (cadddr (caddr x)) -1)))
+  ; The calls of a tree from the top down, as (n end place): numbers n to end
+  ; are the call and all the calls under it.
+  ($define! trees-calls
+    ($lambda (tree)
+      ($let ((next (list 0)) (found (list ())))
+        ($define! go
+          ($lambda (xs)
+            ($if (null? xs) #inert
+              ($sequence
+                ($if (trees-call? (car xs))
+                  ($let ((entry (list (car next) 0 (car xs))))
+                    (set-car! next (+ (car next) 1))
+                    (set-car! found (cons entry (car found)))
+                    (go (cdddr (car xs)))
+                    (set-car! (cdr entry) (- (car next) 1)))
+                  (go (cdddr (car xs))))
+                (go (cdr xs))))))
+        (go (cdddr tree))
+        (reverse (car found)))))
+  ; The tree with a pointer at call n.  The flag also keeps the call and the way
+  ; down to it when the tree is folded.
+  ($define! trees-point
+    ($lambda (n x)
+      (cons (car x)
+        (cons ($if ($and? (trees-call? x) (=? n (trees-number x)))
+                (append (cadr x) (list ($quote pointer))) (cadr x))
+          (cons (caddr x) (map ($lambda (c) (trees-point n c)) (cdddr x)))))))
+  ($define! trees-pointed? ($lambda (x) (%has? ($quote pointer) (cadr x))))
+
+  ; While folding, a kept place is (#t times place . below), and a stretch is
+  ; (#f n . first): n calls held back, the first of them in first.  times is 0
+  ; for a place that stays alone.
+  ($define! %hold
+    ($lambda (n first rest) ($if (=? n 0) rest (cons (cons #f (cons n first)) rest))))
+  ; Folding a list or a place answers a number, how many calls it holds, when
+  ; nothing in it was picked.  any? says whether an earlier one was kept.
+  ($define! %fold-all
+    ($lambda (pick nodes n first any?)
+      ($if (null? nodes) ($if any? (%hold n first ()) n)
+        ($let ((x (%fold pick (car nodes))))
+          ($if (pair? x)
+            (%hold n first (cons x (%fold-all pick (cdr nodes) 0 () #t)))
+            (%fold-all pick (cdr nodes) (+ n x) ($if (=? n 0) (car nodes) first) any?))))))
+  ($define! %fold
+    ($lambda (pick x)
+      ($let ((below (%fold-all pick (cdddr x) 0 () #f)) (picked? (pick x)))
+        ($if ($and? picked? (null? (cadr x)))
+          (cons #t (cons 0 (cons x (%below x below))))
+          ($if ($or? (pair? below) picked?) (%squeeze x (%below x below)) (+ below 1))))))
+  ($define! %below
+    ($lambda (x below)
+      ($if (pair? below) below
+        (%hold below ($if (null? (cdddr x)) () (cadddr x)) ()))))
+  ; Join x to its one kept child when they read the same, unless there are
+  ; marks and that child is the last to read so.  Stretches beside the child are counted with those below.
+  ($define! %squeeze
+    ($lambda (x below)
+      ($let ((only (%only-kept below ())))
+        ($if ($and? (%reads-same? x only)
+               ($or? (null? (cadr x)) (<? 1 (cadr only))
+                 (%reads-same? (caddr only) (%only-kept (cdddr only) ()))))
+          (cons #t (cons (+ (cadr only) 1) (cons x
+            (%hold-more (%held below 0) (cdddr only)))))
+          (cons #t (cons 1 (cons x below)))))))
+  ($define! %reads-same?
+    ($lambda (x kept)
+      ($and? (pair? kept) (<? 0 (cadr kept)) (equal? (car (caddr kept)) (car x))
+             (equal? (cadr (caddr kept)) (cadr x)))))
+  ($define! %only-kept
+    ($lambda (below found)
+      ($if (null? below) found
+        ($if (car (car below))
+          ($if (null? found) (%only-kept (cdr below) (car below)) ())
+          (%only-kept (cdr below) found)))))
+  ($define! %held
+    ($lambda (below n)
+      ($if (null? below) n
+        (%held (cdr below) ($if (car (car below)) n (+ n (cadr (car below))))))))
+  ($define! %hold-more
+    ($lambda (n below)
+      ($if ($and? (pair? below) (not? (car (car below))))
+        (%hold (+ n (cadr (car below))) (cddr (car below)) (cdr below))
+        (%hold n () below))))
+  ; Back to (label flags io . children).  One call held back is shown as it is,
+  ; since a line about it would save nothing.
+  ($define! %shown
+    ($lambda (x)
+      ($if (car x)
+        ($let ((times (cadr x)) (place (caddr x)))
+          (cons
+            ($if (<? times 2) (car place)
+              (string-append (car place) " ×" (number->string times)))
+            (cons (cadr place) (cons (caddr place) (%shown-all (cdddr x))))))
+        ($if ($and? (=? (cadr x) 1) (pair? (cddr x))) (cddr x)
+          (list
+            (string-append "… " (number->string (cadr x))
+              ($if (=? (cadr x) 1) " call folded" " calls folded"))
+            () ())))))
+  ($define! %shown-all
+    ($lambda (xs)
+      ($if (null? xs) () (cons (%shown (car xs)) (%shown-all (cdr xs))))))
+  ($define! trees-fold
+    ($lambda (pick x)
+      (cons (car x) (cons (cadr x) (cons (caddr x)
+        (%shown-all (%below x (%fold-all pick (cdddr x) 0 () #f))))))))
+
+  ; ---- the picture ---------------------------------------------------------
+  ; Lines of spans; see span.vau.  The text of a call has the place (call n).
+  ($define! %flag-line
+    ($lambda (f)
+      ($cond
+        (($and? (pair? f) (eq? (car f) ($quote since))) ())
+        ((pair? f)
+          ($if (eq? (car f) ($quote to)) (list " " (span "→" ($quote arrow)) " " (cadr f))
+            (list " " (span (cadr f) (caddr f)))))
+        ((eq? f ($quote ran)) (list " " (span "✓ ran" ($quote good))))
+        ((eq? f ($quote left)) (list " " (span "↑ left" ($quote warn))))
+        ((eq? f ($quote again)) (list " " (span "↻ entered again" ($quote again))))
+        ((eq? f ($quote here)) (list " " (span "◀" ($quote now))))
+        ((eq? f ($quote pointer)) (list " " (span "[]" ($quote now))))
+        ; It is after the answer; see %node-line.
+        (#t (list " " (span "✗ error" ($quote bad)))))))
+  ($define! %flags-line ($lambda (flags) ($if (null? flags) () (apply append (map %flag-line flags)))))
+  ; label, or as a call (label argument ...) ⇒ answer when values are shown.  In
+  ; a narrow room the call is cut short, so that its marks and answer stay.
+  ; The answer, and after it what it was.
+  ($define! %since-line
+    ($lambda (flags answer)
+      ($cond ((null? flags) (list answer))
+             (($and? (pair? (car flags)) (eq? (car (car flags)) ($quote since)))
+               (list (span answer ($quote changed)) "  " (span (cadr (car flags)) ($quote rule))))
+             (#t (%since-line (cdr flags) answer)))))
+  ($define! %node-line
+    ($lambda (x values? room)
+      ($let* ((io ($if values? (caddr x) ()))
+              (given ($if (null? io) () (car io)))
+              (answer ($if (null? io) () (cadr io)))
+              (call ($if (null? given) (car x) (%call-text (car x) (car given))))
+              (after
+                (append (%flags-line (cadr x))
+                  ($if (null? answer) ()
+                    (list* " " (span "⇒" ($quote arrow)) " " (%since-line (cadr x) (car answer))))))
+              (left (- room (line-length after))))
+        (cons
+          (trees-call-span x
+            ($if ($or? (null? given) (<=? (string-length call) left)) call
+              (string-append (clip call (max (string-length (car x)) (- left 1))) "…")))
+          after))))
+  ($define! trees-call-span
+    ($lambda (x text)
+      ($if (trees-call? x) (span text () (list ($quote call) (trees-number x))) text)))
+  ; Join a name to the text of its operands: a list, or anything else.
+  ($define! %call-text
+    ($lambda (label text)
+      ($if (string=? text "()") (string-append "(" label ")")
+        ($if (string=? (substring text 0 1) "(")
+          (string-append "(" label " " (substring text 1 (string-length text)))
+          (string-append "(" label " . " text ")")))))
+  ; The lines of a tree, before those in rest, each as (pointed? . line).
+  ($define! %branch-lines
+    ($lambda (nodes prefix values? room rest)
+      ($if (null? nodes) rest
+        ($let ((last? (null? (cdr nodes))) (x (car nodes)))
+          (cons
+            (cons (trees-pointed? x)
+              (cons (span (string-append prefix ($if last? "└─ " "├─ ")) ($quote rule))
+                (%node-line x values? (- room 3))))
+            (%branch-lines (cdddr x) (string-append prefix ($if last? "   " "│  "))
+              values? (- room 3)
+              (%branch-lines (cdr nodes) prefix values? room rest)))))))
+  ($define! %tree-lines
+    ($lambda (x values? room)
+      (cons (cons (trees-pointed? x) (%node-line x values? room))
+        (%branch-lines (cdddr x) "" values? room ()))))
+  ($define! %widest
+    ($lambda (lines n)
+      ($if (null? lines) n
+        ($let ((wide (line-length (cdr (car lines)))))
+          (%widest (cdr lines) ($if (<? n wide) wide n))))))
+  ($define! %beside
+    ($lambda (left right wide width)
+      ($if ($and? (null? left) (null? right)) ()
+        (cons
+          (line-clip
+            (append
+              (line-pad (line-clip ($if (null? left) () (cdr (car left))) wide) wide)
+              ($cond ((null? right) (list "   "))
+                     ((car (car right)) (cons (span " ▸ " ($quote now)) (cdr (car right))))
+                     (#t (cons "   " (cdr (car right))))))
+            width)
+          (%beside ($if (null? left) () (cdr left))
+                   ($if (null? right) () (cdr right)) wide width)))))
+  ($define! %result-text
+    ($lambda (r)
+      ($if (eq? (car r) ($quote value))
+        (string-append "result: " (show (cadr r)))
+        "stopped: control left the program before it finished")))
+
+  ; Any tree of this run, drawn beside the source.
+  ($define! trees-beside
+    ($lambda (r width ran values?)
+      ($let* ((title ($lambda (text) (list #f (span text ($quote head)))))
+              (left (cons (title "WHAT YOU WROTE") (%tree-lines (trees-wrote r) #f width)))
+              (wide (min (%widest left 0)
+                         (max 14 (div width 2))))
+              (right (cons (title "WHAT RAN") (%tree-lines ran values? (- width (+ wide 3))))))
+        (append
+          (%beside left right wide width)
+          ($if (trees-complete? r) ()
+            (list (list (clip (string-append "only the first " (number->string trees-limit)
+                                " calls are recorded") width))))))))
+  ; What ran and nothing else, for a place where the source is already on screen.
+  ($define! %alone
+    ($lambda (width ran values?)
+      (map ($lambda ((here? . line))
+             (line-clip (cons ($if here? (span "▸ " ($quote now)) "  ") line) width))
+        (%branch-lines (cdddr ran) "" values? (- width 2) ()))))
+  ; A call and its outcome in more room than the tree gives, about n characters
+  ; for each.  A value mutated since then keeps its short text from the time.
+  ($define! trees-show ($lambda (r v n) (%brief v n (%sixth (%run-open r)))))
+  ($define! %changed?
+    ($lambda (r io) (not? (string=? (trees-show r (cdr io) 24) (car io)))))
+  ($define! %long-text
+    ($lambda (r io n) ($if (%changed? r io) (car io) (trees-show r (cdr io) n))))
+  ; Whether what a call was given reads differently now.
+  ($define! trees-changed? ($lambda (r x) (%changed? r (car (caddr x)))))
+  ($define! trees-call-text
+    ($lambda (r x n)
+      ($let ((given (car (caddr x))))
+        ($if (null? given) (car x) (%call-text (car x) (%long-text r given n))))))
+  ($define! trees-outcome
+    ($lambda (r x n)
+      ($let ((answer (cadr (caddr x))) (marks (%flags-line (cadr x))))
+        ($if (null? answer) ($if (null? marks) (list "did not return") (cdr marks))
+          (append (list (span "⇒" ($quote arrow)) " " (%long-text r answer n)) marks)))))
+  ; The picture at T.  options are a pick to fold by, values to show what
+  ; each call was given and returned, alone to leave out what was written, and the
+  ; number of a call to point at, in any order.
+  ($define! trees-drawing
+    ($lambda (r width t . options)
+      ($let* ((picks (filter applicative? options))
+              (points (filter number? options))
+              (ran ($if (null? points) (trees-at r t)
+                     (trees-point (car points) (trees-at r t)))))
+        (append
+          (($if (%has? ($quote alone) options) %alone ($lambda args (apply trees-beside (cons r args))))
+            width ($if (null? picks) ran (trees-fold (car picks) ran))
+            (%has? ($quote values) options))
+          (list ()
+            (list (clip ($if (<? t (trees-moves r)) "running" (%result-text (trees-result r)))
+                    width)))))))
+  ($define! trees-frame
+    ($lambda args (join "\n" (map line-text (apply trees-drawing args)))))
+  ($define! trees-lines
+    ($lambda (r width) (map line-text (trees-drawing r width (trees-moves r)))))
+  ($define! trees-text ($lambda (r width) (join "\n" (trees-lines r width))))
+
+  ($define! %read-all
+    ($lambda (port)
+      ($let ((x (read port)))
+        ($if (eof-object? x) () (cons x (%read-all port))))))
+  ($define! trees-file
+    ($lambda (path)
+      ($let* ((port (open-input-file path)) (forms (%read-all port)))
+        (close-input-file port)
+        (run-trees forms)))))

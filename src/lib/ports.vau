@@ -1,0 +1,268 @@
+; ports.vau -- capabilities, text and byte ports, and file tools beyond R-1RK section 15.
+; Not in the report.  Loads beside core-self.vau and shares its helpers.
+
+($define! %cap-seal (car %cap-tools))
+($define! make-capability
+  ($lambda (grants)
+    (%cap-seal (cons ($quote capability) grants))))
+($define! capability? ($lambda xs (%all? %cap1? xs)))
+($define! capability-admits?
+  ($lambda (cap grant)
+    ($if (%cap1? cap) (%cap-member? grant (cdr (%cap-open cap))) #f)))
+($define! %file-entry
+  ($lambda (name) (%file-find name (car %files))))
+($define! %port-string1?
+  ($lambda (p) ($if (%port1? p) (list-ref (%port-open p) 5) #f)))
+($define! %port-open1?
+  ($lambda (p) ($if (%port1? p) (car (%port-open-cell p)) #f)))
+($define! %binary1?
+  ($lambda (x) ($if (%port1? x) (not? (list-ref (%port-open x) 4)) #f)))
+($define! textual-port? ($lambda xs (%all? %textual1? xs)))
+($define! binary-port? ($lambda xs (%all? %binary1? xs)))
+($define! port-open? ($lambda xs (%all? %port-open1? xs)))
+($define! %check-out-port
+  ($lambda (p)
+    ($if (%out-port1? p)
+      ($if (car (%port-open-cell p)) p (%fail))
+      (%fail))))
+($define! %check-binary-in-port
+  ($lambda (p)
+    ($if (%in-port1? p)
+      ($if (%binary1? p)
+        ($if (car (%port-open-cell p)) p (%fail))
+        (%fail))
+      (%fail))))
+($define! %check-binary-out-port
+  ($lambda (p)
+    ($if (%out-port1? p)
+      ($if (%binary1? p)
+        ($if (car (%port-open-cell p)) p (%fail))
+        (%fail))
+      (%fail))))
+($define! open-input-string
+  ($lambda (text)
+    ($if (string? text)
+      ; read takes only a string that cannot change under it
+      (%make-port ($quote in) #f (string->immutable-string text) #t #t)
+      (%fail))))
+($define! open-output-string
+  ($lambda () (%make-port ($quote out) #f "" #t #t)))
+($define! get-output-string
+  ($lambda (p)
+    ($if (%out-port1? p)
+      ($if (%port-string1? p)
+        ($if (car (%port-open-cell p)) (%port-text p) (%fail))
+        (%fail))
+      (%fail))))
+($define! close-input-port close-input-file)
+($define! close-output-port close-output-file)
+($define! open-input-bytevector
+  ($lambda (bv)
+    ($if (bytevector? bv)
+      ($let ((n (bytevector-length bv)))
+        ($let ((bytes (%bv-to-list bv 0 n ())))
+          (%make-port ($quote in) #f bytes #f #f)))
+      (%fail))))
+($define! open-output-bytevector
+  ($lambda () (%make-port ($quote out) #f () #f #f)))
+($define! get-output-bytevector
+  ($lambda (p)
+    ($if (%out-port1? p)
+      ($if (%binary1? p)
+        ($if (car (%port-open-cell p))
+          ($let ((bytes (car (%port-text-cell p))))
+            ($let ((n (length bytes)))
+              ($let ((bv (make-bytevector n 0)))
+                (%list-to-bv bytes bv 0))))
+          (%fail))
+        (%fail))
+      (%fail))))
+($define! read-u8
+  ($lambda args
+    ($let ((p ($if (null? args) (get-current-input-port) (car args))))
+      ($let ((q (%check-binary-in-port p)))
+        ($let ((cell (%port-text-cell q)))
+          ($let ((xs (car cell)))
+            ($if (null? xs) %eof
+              ($sequence
+                (set-car! cell (cdr xs))
+                (car xs)))))))))
+($define! peek-u8
+  ($lambda args
+    ($let ((p ($if (null? args) (get-current-input-port) (car args))))
+      ($let ((q (%check-binary-in-port p)))
+        ($let ((xs (car (%port-text-cell q))))
+          ($if (null? xs) %eof (car xs)))))))
+($define! write-u8
+  ($lambda (byte . rest)
+    ($let ((p ($if (null? rest) (get-current-output-port) (car rest))))
+      ($let ((q (%check-binary-out-port p)))
+        ($if (integer? byte)
+          ($if (>= byte 0)
+            ($if (<= byte 255)
+              ($sequence
+                (set-car! (%port-text-cell q)
+                  (cons byte (car (%port-text-cell q))))
+                #inert)
+              (%fail))
+            (%fail))
+          (%fail))))))
+($define! display
+  ($lambda (object . rest)
+    ($let ((p ($if (null? rest) (get-current-output-port) (car rest))))
+      (%out-append
+        ($if (string? object) object
+          ($if (char? object) (string object) (%write-to-string object)))
+        p))))
+($define! write-char
+  ($lambda (object . rest)
+    ($if (char? object)
+      ($let ((p ($if (null? rest) (get-current-output-port) (car rest))))
+        (%out-append (string object) p))
+      (%fail))))
+($define! newline
+  ($lambda rest
+    ($let ((p ($if (null? rest) (get-current-output-port) (car rest))))
+      (%out-append "\n" p))))
+($define! flush-output-port
+  ($lambda rest
+    ($let ((p ($if (null? rest) (get-current-output-port) (car rest))))
+      (%check-out-port p)
+      #inert)))
+($define! %eof1? (cadr %eof-tools))
+($define! eof-object? ($lambda xs (%all? %eof1? xs)))
+($define! eof-object ($lambda () %eof))
+($define! %bv-to-list-go
+  ($lambda (bv i acc)
+    ($if (< i 0) acc
+      (%bv-to-list-go bv (- i 1) (cons (bytevector-u8-ref bv i) acc)))))
+($define! %bv-to-list
+  ($lambda (bv i n acc)
+    (%bv-to-list-go bv (- n 1) acc)))
+($define! %list-to-bv
+  ($lambda (xs bv i)
+    ($if (null? xs) bv
+      ($sequence
+        (bytevector-u8-set! bv i (car xs))
+        (%list-to-bv (cdr xs) bv (+ i 1))))))
+($define! read-char
+  ($lambda args
+    ($let ((p ($if (null? args) (get-current-input-port) (car args))))
+      ($let ((q (%check-text-in-port p)))
+        ($let ((c (%seed-cell-read-char (%port-text-cell q))))
+          ($if (eq? c #f) %eof c))))))
+($define! peek-char
+  ($lambda args
+    ($let ((p ($if (null? args) (get-current-input-port) (car args))))
+      ($let ((q (%check-text-in-port p)))
+        ($let ((c (%seed-cell-peek-char (%port-text-cell q))))
+          ($if (eq? c #f) %eof c))))))
+($define! char-ready?
+  ($lambda args
+    ($let ((p ($if (null? args) (get-current-input-port) (car args))))
+      (%check-text-in-port p)
+      #t)))
+($define! %file-remove
+  ($lambda (name alist)
+    ($if (null? alist) ()
+      ($if (equal? name (car (car alist)))
+        (cdr alist)
+        (cons (car alist) (%file-remove name (cdr alist)))))))
+($define! file-exists?
+  ($lambda (name)
+    ($if (%valid-file-name? name)
+      ($if (eq? (%file-get name) #f) #f #t)
+      #f)))
+($define! delete-file
+  ($lambda (name)
+    ($if (%valid-file-name? name)
+      ($if (eq? (%file-get name) #f)
+        (%fail)
+        ($sequence
+          (set-car! %files (%file-remove name (car %files)))
+          (%seed-file-delete name)
+          #inert))
+      (%fail))))
+($define! rename-file
+  ($lambda (old new)
+    ($if (%valid-file-name? old)
+      ($if (%valid-file-name? new)
+        ($let ((entry (%file-entry old)))
+          ($if (eq? entry #f)
+            (%raise-system-rename old new)
+            ($sequence
+              (set-car! %files (%file-remove old (car %files)))
+              (%file-set! new (cdr entry))
+              #inert)))
+        (%fail))
+      (%fail))))
+($define! file-write
+  ($lambda (cap name text)
+    ($sequence
+      (%cap-require cap (list ($quote file-write)))
+      (%file-set! name text)
+      #inert)))
+($define! file-bytes
+  ($lambda (cap name)
+    ($sequence
+      (%cap-require cap (list ($quote file-bytes)))
+      ($let ((text (%file-get name)))
+        ($if (eq? text #f) (%fail) text)))))
+($define! string
+  ($lambda chars (list->string chars)))
+($define! %s2v-go
+  ($lambda (s v i n)
+    ($if (= i n) v
+      ($sequence
+        (vector-set! v i (string-ref s i))
+        (%s2v-go s v (+ i 1) n)))))
+($define! string->vector
+  ($lambda (s)
+    ($if (string? s)
+      ($let ((n (string-length s)))
+        ($let ((v (make-vector n)))
+          (%s2v-go s v 0 n)))
+      (%fail))))
+($define! %v2s-go
+  ($lambda (v i acc)
+    ($if (< i 0) acc
+      (%v2s-go v (- i 1) (cons (vector-ref v i) acc)))))
+($define! vector->string
+  ($lambda (v)
+    ($if (vector? v)
+      ($let ((n (vector-length v)))
+        ($let ((cs (%v2s-go v (- n 1) ())))
+          ($let ((s (list->string cs)))
+            ($if (string? s) (string-copy s) (%fail)))))
+      (%fail))))
+($define! %s2bv-go
+  ($lambda (cs bv i)
+    ($if (null? cs) bv
+      ($let ((k (char->integer (car cs))))
+        ($if (> k 255) (%fail)
+          ($sequence
+            (bytevector-u8-set! bv i k)
+            (%s2bv-go (cdr cs) bv (+ i 1))))))))
+($define! string->bytevector
+  ($lambda (s)
+    ($if (string? s)
+      ($let ((cs (string->list s)))
+        ($let ((bv (make-bytevector (length cs) 0)))
+          (%s2bv-go cs bv 0)))
+      (%fail))))
+($define! %bv2s-go
+  ($lambda (bv i acc)
+    ($if (< i 0) acc
+      (%bv2s-go bv (- i 1) (cons (integer->char (bytevector-u8-ref bv i)) acc)))))
+($define! bytevector->string
+  ($lambda (bv)
+    ($if (bytevector? bv)
+      ($let ((n (bytevector-length bv)))
+        ($let ((cs (%bv2s-go bv (- n 1) ())))
+          ($let ((s (list->string cs)))
+            ($if (string? s) (string-copy s) (%fail)))))
+      (%fail))))
+($define! %mutable-string1? ($lambda (x) (%seed-mutable-string? x)))
+($define! %immutable-string1? ($lambda (x) (%seed-immutable-string? x)))
+($define! mutable-string? ($lambda xs (%all? %mutable-string1? xs)))
+($define! immutable-string? ($lambda xs (%all? %immutable-string1? xs)))

@@ -1,0 +1,419 @@
+; trees-view.vau -- a program's run as a surface: the tree, the questions, and
+; the cards.
+;
+; The state is one value: the run, T, the call pointed at, and the answers.  A
+; key goes through the keymap to a command, and a command gives a new state.
+; The host only runs the file, sends keys and ticks, and draws the frame.
+;
+; frame:  lines, lines of spans that fit rows; foot, the problem, where it
+; stands, and the keys; time, the bar, or () when there is none; locus, (call n) or (); lens, tree, ask, or card.
+($provide! (trees-surface trees-view? make-trees-view trees-view-reload
+            trees-view-problem trees-view-ref trees-view-line
+            trees-calls-page trees-card-page trees-ask-page)
+
+  ($import! text-module clip join pad)
+
+  ($define! (%seal trees-view? %open) (make-encapsulation-type))
+  ($define! trees-view-ref ($lambda (v field) (%get (%open v) field)))
+  ($define! %get
+    ($lambda (fields name)
+      ($if (eq? name (car (car fields))) (cdr (car fields)) (%get (cdr fields) name))))
+  ; v with fields changed: (%with v field value ...).
+  ($define! %with
+    ($lambda (v . changes)
+      ($define! put
+        ($lambda (fields changes)
+          ($if (null? changes) fields
+            (put (map ($lambda (f)
+                        ($if (eq? (car f) (car changes)) (cons (car f) (cadr changes)) f))
+                   fields)
+              (cddr changes)))))
+      (%seal (put (%open v) changes))))
+
+  ; run is a run, or () when the file has not run yet.  fold is auto until the
+  ; person chooses.  alone is given to leave out the tree of what was written.
+  ; A run taller than the pane is folded, if that leaves something.
+  ($define! make-trees-view
+    ($lambda (run name fold? values? . alone)
+      (%seal
+        (list (cons ($quote alone) alone) (cons ($quote run) run) (cons ($quote name) name)
+          (cons ($quote last) (%last-move run)) (cons ($quote t) (min 1 (%last-move run)))
+          (cons ($quote playing) (<? 0 (%last-move run)))
+          (cons ($quote height) (%height run alone)) (cons ($quote eventful) (%eventful? run))
+          (cons ($quote fold) ($if fold? #t ($quote auto))) (cons ($quote values) values?)
+          (cons ($quote asking) #f) (cons ($quote answers) ())
+          (cons ($quote turned) #f) (cons ($quote at) -1) (cons ($quote choice) -1)
+          (cons ($quote problem) "")))))
+  ; The file ran again.  What the person chose to see stays; answers go, since
+  ; they were about the old run.
+  ($define! trees-view-reload
+    ($lambda (v run)
+      (%with v ($quote run) run ($quote last) (%last-move run) ($quote t) (%last-move run)
+        ($quote playing) #f ($quote height) (%height run (trees-view-ref v ($quote alone)))
+        ($quote eventful) (%eventful? run) ($quote answers) ()
+        ($quote at) -1 ($quote choice) -1 ($quote problem) "")))
+  ; The file did not run.  The last picture stays, with the reason.
+  ($define! trees-view-problem ($lambda (v text) (%with v ($quote problem) text)))
+
+  ($define! %last-move ($lambda (run) ($if (null? run) 0 (trees-moves run))))
+  ; Lines the whole picture takes: both titles share one, and the result two.
+  ($define! %height
+    ($lambda (run alone)
+      ($define! count
+        ($lambda (x) (apply + (cons 1 (map count (cdddr x))))))
+      ($if (null? run) 0
+        (+ 3 ($if (pair? alone) (count (trees-ran run)) (max (count (trees-wrote run)) (count (trees-ran run))))))))
+
+  ; Whether anything would stand out if the rest were folded.
+  ($define! %eventful?
+    ($lambda (run)
+      ($define! any?
+        ($lambda (xs)
+          ($cond ((null? xs) #f) ((trees-eventful? (car xs)) #t) ((any? (cdddr (car xs))) #t)
+                 (#t (any? (cdr xs))))))
+      ($if (null? run) #f (any? (cdddr (trees-ran run))))))
+
+  ($define! %asked
+    ($lambda (v) ($if (trees-view-ref v ($quote asking)) (trees-view-ref v ($quote answers)) #f)))
+  ($define! %folded?
+    ($lambda (v rows)
+      ($let ((fold (trees-view-ref v ($quote fold))))
+        ($if (eq? fold ($quote auto))
+          ($if (eq? rows #f) #f
+            ($and? (trees-view-ref v ($quote eventful))
+                   (<? (%room rows) (trees-view-ref v ($quote height)))))
+          fold))))
+  ($define! %places
+    ($lambda (v)
+      (append ($if (trees-view-ref v ($quote turned)) ($quote (card)) ())
+        ($if (trees-view-ref v ($quote asking)) ($quote (ask))
+          ($if (trees-view-ref v ($quote turned)) () ($quote (tree))))
+        ($quote (any)))))
+
+  ; ---- commands ------------------------------------------------------------
+  ($define! %move
+    ($lambda (v key)
+      ($let (((at choice)
+               (card-move (trees-view-ref v ($quote run)) (trees-view-ref v ($quote t)) (%asked v)
+                 (trees-view-ref v ($quote at)) (trees-view-ref v ($quote choice))
+                 (trees-view-ref v ($quote turned)) key)))
+        (%with v ($quote at) at ($quote choice) choice))))
+  ($define! %go
+    ($lambda (v t)
+      (%with v ($quote playing) #f
+        ($quote t) (max (min 1 (trees-view-ref v ($quote last)))
+                        (min (trees-view-ref v ($quote last)) t)))))
+  ($define! %fresh
+    ($lambda (v answers) (%with v ($quote answers) answers ($quote at) -1 ($quote choice) -1)))
+  ; The answer is for the call on screen, if that call is in question.
+  ($define! %judge
+    ($lambda (v answer)
+      ($let* ((v (%move v ($quote stay))) (answers (trees-view-ref v ($quote answers)))
+              (n (trees-view-ref v ($quote at))))
+        ($if ($or? (<? n 0) (<? (ask-judge (trees-view-ref v ($quote run)) answers n) 0)) v
+          (%fresh v (append answers (list (list n answer))))))))
+  ($define! %but-last
+    ($lambda (xs) ($if ($or? (null? xs) (null? (cdr xs))) () (cons (car xs) (%but-last (cdr xs))))))
+  ($define! %do
+    ($lambda (v command rows)
+      ($let ((t (trees-view-ref v ($quote t))) (last (trees-view-ref v ($quote last))))
+        ($define! is? ($lambda names (pair? (filter ($lambda (n) (eq? n command)) names))))
+        ($cond
+          ((null? (trees-view-ref v ($quote run))) v)
+          ((is? ($quote later)) (%go v (+ t 1)))
+          ((is? ($quote earlier)) (%go v (- t 1)))
+          ((is? ($quote finish)) (%go v last))
+          ((is? ($quote start)) (%with (%go v 1) ($quote playing) #t))
+          ((is? ($quote play))
+            ($if (trees-view-ref v ($quote playing)) (%with v ($quote playing) #f)
+              (%with ($if (<? t last) v (%go v 1)) ($quote playing) #t)))
+          ((is? ($quote fold)) (%with v ($quote fold) (not? (%folded? v rows))))
+          ((is? ($quote values)) (%with v ($quote values) (not? (trees-view-ref v ($quote values)))))
+          ((is? ($quote up) ($quote down) ($quote in) ($quote out))
+            (%move (%with v ($quote playing) #f) command))
+          ((is? ($quote turn))
+            ($let ((v (%move v ($quote stay))))
+              (%with v ($quote playing) #f
+                ($quote turned) ($and? (not? (trees-view-ref v ($quote turned)))
+                                       (<=? 0 (trees-view-ref v ($quote at)))))))
+          ; On leaving, the pointer stays at the call that was asked about.
+          ((is? ($quote ask))
+            ($let* ((v (%move v ($quote stay))) (asking (not? (trees-view-ref v ($quote asking))))
+                    (v (%with v ($quote playing) #f ($quote asking) asking)))
+              ($if asking (%fresh v ()) (%with v ($quote answers) ()))))
+          ((is? ($quote yes) ($quote no) ($quote skip)) (%judge v command))
+          ((is? ($quote undo)) (%fresh v (%but-last (trees-view-ref v ($quote answers)))))
+          (#t v)))))
+  ($define! %tick
+    ($lambda (v)
+      ($let ((t (+ (trees-view-ref v ($quote t)) 1)) (last (trees-view-ref v ($quote last))))
+        ($if (trees-view-ref v ($quote playing))
+          (%with v ($quote t) (min t last) ($quote playing) (<? t last))
+          v))))
+  ; Go to a place: (call n), or (move t).
+  ($define! %visit
+    ($lambda (v place)
+      ($if ($and? (pair? place) (eq? (car place) ($quote move)) (pair? (cdr place)) (integer? (cadr place)))
+        (%go v (cadr place))
+      ($if ($and? (pair? place) (eq? (car place) ($quote call)) (pair? (cdr place))
+                  (integer? (cadr place)) (<=? 0 (cadr place))
+                  (trees-run? (trees-view-ref v ($quote run)))
+                  (<? (cadr place)
+                      (length (trees-all-calls (trees-view-ref v ($quote run))))))
+        (%with v ($quote playing) #f ($quote at) (cadr place) ($quote choice) -1)
+        ()))))
+
+  ; ---- the frame -----------------------------------------------------------
+  ($define! %foot-lines 4)
+  ($define! %room ($lambda (rows) (max 1 (- rows %foot-lines))))
+  ($define! %take
+    ($lambda (n xs) ($if ($or? (null? xs) (<? n 1)) () (cons (car xs) (%take (- n 1) (cdr xs))))))
+  ($define! %drop
+    ($lambda (n xs) ($if ($or? (null? xs) (<? n 1)) xs (%drop (- n 1) (cdr xs)))))
+  ($define! %now?
+    ($lambda (line)
+      ($if (null? line) #f ($if (string=? (span-text (car line)) "◀") #t (%now? (cdr line))))))
+  ; n of the lines, with the one that shows place among them, or else the one that
+  ; control is on.  The last keep
+  ; lines are a question, and always stay.
+  ($define! %fit
+    ($lambda (lines n place keep)
+      ($let* ((all (length lines)) (keep ($if (<? (+ keep 2) n) keep 0))
+              (top (%take (- all keep) lines)) (room (- n (+ keep 1))))
+        ($define! find
+          ($lambda (ls i)
+            ($if (null? ls) 0 ($if ($if (null? place) (%now? (car ls)) (line-shows? (car ls) place)) i (find (cdr ls) (+ i 1))))))
+        ($if (<=? all n) lines
+          ($let* ((at (find top 0))
+                  (from ($if (<? at room) 0
+                          (min (- at (div room 2)) (- (length top) room)))))
+            (append (%take room (%drop from top))
+              (list (list "… taller than this pane"))
+              (%drop (- all keep) lines)))))))
+  ($define! %legend
+    ($lambda (v rows)
+      ($let ((turned (trees-view-ref v ($quote turned))) (asking (trees-view-ref v ($quote asking))))
+        (key-legend keymap (%places v)
+          (append
+            ($if asking ($quote (("right" yes) ("wrong" no) ("skip" skip) ("undo" undo))) ())
+            ($if turned
+              ($quote (("choose" up down) ("in" in) ("out" out) ("turn back" turn)))
+              ($quote (("point" up down) ("turn over" turn))))
+            (list (list ($if asking "leave" "ask") ($quote ask)))
+            ($if ($or? asking turned) ()
+              (list (list ($if (%folded? v rows) "unfold" "fold") ($quote fold))
+                (list ($if (trees-view-ref v ($quote values)) "names" "values") ($quote values))
+                ($quote ("step" earlier later)) ($quote ("play" play))
+                ($quote ("ends" start finish))))
+            ($quote (("quit" quit))))))))
+  ($define! %count
+    ($lambda (n word)
+      (string-append (number->string n) " " word ($if (=? n 1) "" "s"))))
+  ; The line of the source that control is on at T, or 0.  The questions are about the
+  ; whole run, and so at no T.
+  ($define! trees-view-line
+    ($lambda (v)
+      ($let ((run (trees-view-ref v ($quote run))))
+        ($if ($or? (null? run) (trees-view-ref v ($quote asking))) 0 (trees-line run (trees-view-ref v ($quote t)))))))
+  ; Time as a bar.  Each cell shows a move, so a host goes there as it does to a call.
+  ($define! %bar
+    ($lambda (v width)
+      ($let* ((t (trees-view-ref v ($quote t))) (last (trees-view-ref v ($quote last)))
+              (says (string-append " " (number->string t) " of " (number->string last)))
+              (n (- width (string-length says))) (ends (- n 1)) (moves (- last 1)))
+        ($if ($or? (<? moves 1) (<? n 8)) (list (clip says width))
+          ($let ((at (div (+ (* (- t 1) ends) (div moves 2)) moves)))
+            ($define! cells
+              ($lambda (i rest)
+                ($if (<? i 0) rest
+                  (cells (- i 1)
+                    (cons (list ($if (=? i at) "●" ($if (<? i at) "━" "─"))
+                            ($if (=? i at) ($quote now) ($if (<? i at) ($quote arrow) ($quote rule)))
+                            (list ($quote move) (+ 1 (div (+ (* i moves) (div ends 2)) ends))))
+                      rest)))))
+            (cells ends (list says)))))))
+  ; rows is #f for a picture of any height, for print.
+  ($define! %draw
+    ($lambda (v width rows effects)
+      ($let* ((run (trees-view-ref v ($quote run))) (t (trees-view-ref v ($quote t)))
+              (at (trees-view-ref v ($quote at))) (answers (%asked v))
+              (turned (trees-view-ref v ($quote turned)))
+              (seen ($cond ((null? run) -1) ((<=? 0 at) at)
+                           ((eq? answers #f) -1) (#t (ask-current run answers))))
+              (place ($if (<? seen 0) () (list ($quote call) seen)))
+              (point ($if (<? at 0) () (list at)))
+              (lines
+                ($cond
+                  ((null? run) ())
+                  (turned
+                    (card-drawing run width ($if (eq? rows #f) 1000 (%room rows)) t answers at
+                      (trees-view-ref v ($quote choice))))
+                  ((not? (eq? answers #f)) (apply ask-drawing (list* run width answers point)))
+                  (#t
+                    (apply trees-drawing
+                      (append (list run width t) point
+                        ($if (%folded? v rows) (list trees-eventful?) ())
+                        (trees-view-ref v ($quote alone))
+                        ($if (trees-view-ref v ($quote values)) ($quote (values)) ()))))))
+              (problem (trees-view-ref v ($quote problem)))
+              (status
+                ($let ((name (string-append "   " (trees-view-ref v ($quote name)))))
+                  ($if (eq? answers #f)
+                    (line-clip (append (%bar v (- width (string-length name))) (list name)) width)
+                    (list (clip (string-append (%count (length answers) "answer") name) width))))))
+        (list
+          (cons "kind" "trees")
+          (cons "lines"
+            ($if (eq? rows #f) lines
+              (%fit lines (%room rows) place ($if (eq? answers #f) 0 ($if turned 0 4)))))
+          (cons "foot"
+            (list (list (clip ($if (equal? problem "") "" (string-append "not redrawn: " problem)) width))
+              status (list (clip (%legend v rows) width))))
+          (cons "time" ($if ($or? (null? run) (not? (eq? answers #f))) () (%bar v width)))
+          (cons "locus" (guard-show place))
+          (cons "lens" ($if turned "card" ($if (eq? answers #f) "tree" "ask")))
+          (cons "playing" (trees-view-ref v ($quote playing)))
+          (cons "effects" effects)))))
+
+  ($define! %act
+    ($lambda (s action #ignore rows)
+      ($let* ((v (surface-state s)) (kind (car action)))
+        ($cond
+          ((eq? kind ($quote key))
+            ($let ((command (key-command keymap (%places v) (cadr action))))
+              ($if (eq? command ($quote quit)) (list s (list "quit"))
+                (list ($if (null? command) s (trees-surface (%do v command rows))) ()))))
+          ((eq? kind ($quote tick)) (list (trees-surface (%tick v)) ()))
+          ((eq? kind ($quote undo)) (list (trees-surface (%do v ($quote undo) rows)) ()))
+          ((eq? kind ($quote locus))
+            ($let ((next (%visit v (cadr action))))
+              ($if (null? next) (list s (list "halt")) (list (trees-surface next) ()))))
+          (#t (list s (list "halt")))))))
+  ($define! trees-surface ($lambda (v) (open-surface ($quote trees) v %act %draw)))
+
+  ; ---- pages ---------------------------------------------------------------
+  ; The run for a reader with no keys, such as an agent.  Each page is (ok? text),
+  ; and depends only on its arguments, so a line in a shell is the whole state.
+  ($define! %page ($lambda (ok? lines) (list ok? (join "\n" lines))))
+  ($define! %whole
+    ($lambda (run)
+      ($if (trees-complete? run) ()
+        (list (string-append "only the first " (number->string trees-limit)
+                " calls are recorded")))))
+  ($define! %no-call
+    ($lambda (run n)
+      ($let ((count (length (trees-all-calls run))))
+        ($if (=? count 0) "this run made no calls"
+          (string-append "no call " n "; this run has 0 to " (number->string (- count 1)))))))
+  ($define! %call-there?
+    ($lambda (run n) ($and? (number? n) (<? n (length (trees-all-calls run))))))
+  ; text as a whole number, or #f.  string->number is not in the report.
+  ($define! %whole-number
+    ($lambda (text)
+      ($define! go
+        ($lambda (cs n)
+          ($if (null? cs) n
+            ($let ((d (- (char->integer (car cs)) 48)))
+              ($if ($and? (<=? 0 d) (<=? d 9)) (go (cdr cs) (+ (* n 10) d)) #f)))))
+      ($if (equal? text "") #f (go (string->list text) 0))))
+
+  ; Every call, one to a line, set in by how deep it is.  ends holds the last
+  ; number under each call that is still open.
+  ($define! trees-calls-page
+    ($lambda (run)
+      ($let* ((calls (trees-all-calls run)) (count (length calls))
+              (wide (string-length (number->string (max 0 (- count 1))))))
+        ($define! close
+          ($lambda (ends n) ($if ($and? (pair? ends) (<? (car ends) n)) (close (cdr ends) n) ends)))
+        ($define! go
+          ($lambda (es ends)
+            ($if (null? es) ()
+              ($let* (((n end x) (car es)) (ends (close ends n)))
+                (cons
+                  (string-append (pad (number->string n) wide) "  "
+                    (pad "" (* 2 (length ends))) (trees-call-text run x 200) " "
+                    (line-text (trees-outcome run x 200)))
+                  (go (cdr es) (cons end ends)))))))
+        (%page #t (append (go calls ()) (list (%count count "call")) (%whole run))))))
+
+  ($define! trees-card-page
+    ($lambda (run text)
+      ($let ((n (%whole-number text)))
+        ($if (%call-there? run n) (%page #t (card-text run n))
+          (%page #f (list (%no-call run text)))))))
+
+  ; ---- the hunt on one line
+  ; "3y 1n" as words.
+  ($define! %words
+    ($lambda (text)
+      ($define! add
+        ($lambda (word words)
+          ($if (null? word) words (cons (list->string (reverse word)) words))))
+      ($define! go
+        ($lambda (cs word words)
+          ($cond ((null? cs) (reverse (add word words)))
+                 ((=? (char->integer (car cs)) 32) (go (cdr cs) () (add word words)))
+                 (#t (go (cdr cs) (cons (car cs) word) words)))))
+      (go (string->list text) () ())))
+  ; (n answer), or #f when the word is not a number and then y, n, or s.
+  ($define! %read-answer
+    ($lambda (word)
+      ($let* ((end (- (string-length word) 1)) (n (%whole-number (substring word 0 end)))
+              (letter (substring word end (+ end 1)))
+              (found (assoc letter ($quote (("y" yes) ("n" no) ("s" skip))))))
+        ($if ($or? (null? found) (not? (number? n))) #f (list n (cadr found))))))
+  ; (answers words notes problem).  A word that tells nothing is left out of
+  ; words, so the lines to run next do not carry it.
+  ($define! %read-answers
+    ($lambda (run words answers kept notes)
+      ($if (null? words) (list answers kept notes "")
+        ($let* ((word (car words)) (a (%read-answer word)))
+          ($cond
+            ((not? (pair? a))
+              (list answers kept notes
+                (string-append "cannot read " word
+                  "; give a call number and then y, n, or s, such as 3y")))
+            ((not? (%call-there? run (car a)))
+              (list answers kept notes (%no-call run (number->string (car a)))))
+            ((<? (ask-judge run answers (car a)) 0)
+              (%read-answers run (cdr words) answers kept
+                (append notes
+                  (list (string-append word " ignored: call " (number->string (car a))
+                          " was not in question")))))
+            (#t (%read-answers run (cdr words) (append answers (list a))
+                  (append kept (list word)) notes)))))))
+  ; command is the shell text before the answers, and file the text after.
+  ($define! trees-ask-page
+    ($lambda (run text command file)
+      ($let* (((answers kept notes problem) (%read-answers run (%words text) () () ()))
+              (at (ask-current run answers)) ((kind . rest) (ask-next run answers)))
+        ($define! line
+          ($lambda (words) (string-append command " \"" (join " " words) "\" " file)))
+        ($define! next
+          ($lambda (letter)
+            (line (append kept (list (string-append (number->string at) letter))))))
+        ($define! end
+          ($lambda (text)
+            (list "" text (string-append "replay:  " (line kept)))))
+        ($cond
+          ((not? (equal? problem "")) (%page #f (list problem)))
+          ((<? at 0) (%page #f (list (%no-call run "0"))))
+          (#t
+            (%page #t
+              (append notes ($if (null? notes) () (list ""))
+                ($if (eq? kind ($quote program)) () (card-text run at))
+                ($cond
+                  ((eq? kind ($quote ask))
+                    (list "" (ask-say run answers at)
+                      (string-append "right:   " (next "y"))
+                      (string-append "wrong:   " (next "n"))
+                      (string-append "unsure:  " (next "s"))))
+                  ((eq? kind ($quote found))
+                    (end (string-append "By these answers, the bug is in call "
+                           (number->string at) ".")))
+                  ((eq? kind ($quote program)) (cdr (end (ask-say run answers at))))
+                  (#t (end (string-append "By these answers, the bug is in one of these calls: "
+                             (join ", " (map ($lambda (x) (number->string (trees-number x))) rest))
+                             "."))))
+                (%whole run))))))))
+)

@@ -1,0 +1,252 @@
+; harness.vau -- what an actor may do, as combiners it is given.
+;
+; An actor's program is a vau form, evaluated in an environment that holds only what was
+; put there.  There is no list of tools: whatever reaches the world is a combiner in that
+; environment, and harness makes such a combiner from any other.
+;
+;   (harness name rule c)  a combiner like c that asks rule about each use first.  The
+;                          act is (name operand ...), as written when c is operative and
+;                          as values when it is applicative, and the rule answers
+;     go                   do it; it may be done twice
+;     once                 do it; it must not be done twice
+;     (hold why)           stop here until a person answers
+;     (refuse why)         an error in the actor's program, which it may handle
+;   (rule-of guard why)    go for the acts that the guard admits, and hold for the rest;
+;                          guards join and meet as in guard.vau
+;
+; A new combiner that the actor defines is made from those it was given, so it is under
+; the same rules, and nothing has to know of it.
+;
+; A run is an actor's forms and its trail: what each act was and what it answered.
+;
+;   (make-run maker save)  maker makes the environment; save is given the run as text
+;                          at each change
+;   (run-do run form)      evaluate form there.  Answers (done value), (failed text),
+;                          (held act why), or (stale act was)
+;   (run-answer run yes?)  answer what is held, and go on from there
+;   (run-held run)         (act why), or ()
+;   (run-trail run)        the forms, each with its acts
+;   (run-load maker save text)  the run again, in another process; nothing is done yet
+;   (run-again run)        go on with a run that was cut off.  The answer is as from run-do
+;
+; Going on is by going over it again from the start: an act on the trail is not done but
+; answers as it did, up to the one that was held.  So a run needs no process while it
+; waits, and one that was cut off comes back.  It holds because all that is not an act
+; only computes.  Should an act differ from the one on the trail, it is stale, and stops.
+; An act that was under way when the process ended may have been done; it is held, unless
+; the rule said go.
+;
+; An act within an act is on a trail of its own, under the outer one.
+($provide! (harness go once hold refuse rule-of
+            written make-run run? run-do run-answer run-again run-held run-trail run-load
+            bare-environment put-in!)
+
+  ($import! text-module show)
+  ; A value as text that reads back.
+  ($define! written
+    ($lambda (x) ($let ((port (open-output-string))) ($sequence (write x port) (get-output-string port)))))
+
+  ; ---- rules -----------------------------------------------------------------
+  ($define! go (list ($quote go)))
+  ($define! once (list ($quote once)))
+  ($define! hold ($lambda (why) (list ($quote hold) why)))
+  ($define! refuse ($lambda (why) (list ($quote refuse) why)))
+  ($define! rule-of
+    ($lambda (guard why) ($lambda (act) ($if (guard-admits? guard act) go (hold why)))))
+
+  ; ---- the combiner ----------------------------------------------------------
+  ; keep is what meets an act now: it is of the run under way, so outside a run none is
+  ; bound and nothing is done.
+  ($define! (with-keep keep) (make-keyed-dynamic-variable))
+  ($define! harness
+    ($lambda (name rule c)
+      ($if (applicative? c)
+        ($lambda args ((keep) (cons name args) rule ($lambda () (apply c args))))
+        ($vau operands env
+          ((keep) (cons name operands) rule ($lambda () (eval (cons c operands) env)))))))
+
+  ; ---- the trail -------------------------------------------------------------
+  ; A node is (act state value nodes), changed in place.  state is
+  ;   asked   not judged yet            held     value is why
+  ;   yes     a person let it           no       refused; value is why
+  ;   open    under way                 again    under way, and may be done twice
+  ;   done    value is the answer       failed   value is the text of the error
+  ($define! node-act car)
+  ($define! node-state cadr)
+  ($define! node-value caddr)
+  ($define! node-nodes cadddr)
+  ($define! set-node!
+    ($lambda (n state value) ($sequence (set-car! (cdr n) state) (set-car! (cddr n) value))))
+  ($define! add-node!
+    ($lambda (n act)
+      ($let ((new (list act ($quote asked) () ())))
+        ($sequence (set-car! (cdddr n) (append (node-nodes n) (list new))) new))))
+  ($define! is? ($lambda (n . states) (pair? (filter ($lambda (s) (eq? s (node-state n))) states))))
+
+  ($define! error-text
+    ($lambda (e)
+      ($let ((says (error-object-message e)) (of (error-object-irritants e)))
+        (string-append ($if (string? says) says (show says)) ($if (null? of) "" (string-append " " (show of)))))))
+  ; The answer of thunk as (#t value), or (#f text) after an error.
+  ($define! caught
+    ($lambda (thunk)
+      (with-error-handler ($lambda () (list #t (thunk))) ($lambda (e) (list #f (error-text e))))))
+  ($define! fail
+    ($lambda (text)
+      (apply-continuation error-continuation (list ($quote problem) ($quote refused) (list text)))))
+
+  ; keeper meets the acts of one node, in order.  out leaves the run with an answer.
+  ; within are the nodes this one is under; they are not at fault for a hold.
+  ($define! keeper
+    ($lambda (node within out changed)
+      ($define! at (list 0))
+      ($define! leave
+        ($lambda (answer)
+          ($sequence
+            (map ($lambda (n) ($if (is? n ($quote open)) (set-node! n ($quote yes) ()) ())) within)
+            (changed)
+            (apply-continuation out answer))))
+      ($lambda (act rule do)
+        ($let* ((i (car at)) (nodes (node-nodes node))
+                (n ($if (<? i (length nodes)) (list-ref nodes i) (add-node! node act))))
+          ($define! perform
+            ($lambda (state)
+              ($sequence
+                (set-node! n state ())
+                (changed)
+                ($let (((ok? value) (with-keep (keeper n (cons n within) out changed) ($lambda () (caught do)))))
+                  ($sequence
+                    (set-node! n ($if ok? ($quote done) ($quote failed)) value)
+                    (changed)
+                    ($if ok? value (fail value)))))))
+          (set-car! at (+ i 1))
+          ($cond
+            ((not? (equal? act (node-act n))) (leave (list ($quote stale) act (node-act n))))
+            ((is? n ($quote done)) (node-value n))
+            ((is? n ($quote failed) ($quote no)) (fail (node-value n)))
+            ((is? n ($quote yes)) (perform ($quote open)))
+            ((is? n ($quote again)) (perform ($quote again)))
+            ((is? n ($quote held)) (leave (list ($quote held) act (node-value n))))
+            ((is? n ($quote asked))
+              ($let (((verdict . why) (rule act)))
+                ($cond
+                  ((eq? verdict ($quote go)) (perform ($quote again)))
+                  ((eq? verdict ($quote once)) (perform ($quote open)))
+                  ((eq? verdict ($quote refuse))
+                    ($sequence (set-node! n ($quote no) (string-append "refused: " (car why))) (changed) (fail (node-value n))))
+                  ; Anything else that a rule says is a hold.
+                  (#t ($sequence (set-node! n ($quote held) ($if (pair? why) (car why) "the rule did not say"))
+                        (leave (list ($quote held) act (node-value n))))))))
+            (#t (leave (list ($quote stale) act (node-state n)))))))))
+
+  ; ---- runs ------------------------------------------------------------------
+  ; A run is (maker save env forms); forms is a node, whose nodes are the forms, each
+  ; done, failed, or open.
+  ($define! (seal run? unseal) (make-encapsulation-type))
+  ($define! root ($lambda (nodes) (list ($quote run) ($quote open) () nodes)))
+  ($define! make-run ($lambda (maker save) (seal (list maker save (maker) (root ())))))
+  ($define! parts ($lambda (run) (unseal run)))
+  ($define! run-trail ($lambda (run) (node-nodes (cadddr (parts run)))))
+
+  ($define! last-of ($lambda (xs) ($if (null? xs) () ($if (null? (cdr xs)) (car xs) (last-of (cdr xs))))))
+  ; The node that is held, or ().  Only the last form has one.
+  ($define! held-in
+    ($lambda (nodes)
+      ($if (null? nodes) ()
+        ($if (is? (car nodes) ($quote held)) (car nodes)
+          ($let ((under (held-in (node-nodes (car nodes))))) ($if (null? under) (held-in (cdr nodes)) under))))))
+  ($define! run-held
+    ($lambda (run) ($let ((n (held-in (run-trail run)))) ($if (null? n) () (list (node-act n) (node-value n))))))
+
+  ($define! saver ($lambda ((#ignore save #ignore forms)) ($lambda () (save (written (node-nodes forms))))))
+  ($define! play
+    ($lambda (run n)
+      ($let* ((all (parts run)) (env (caddr all)) (changed (saver all)))
+        ($let ((answer
+                 ($let/cc out
+                   ($let (((ok? value)
+                           (with-keep (keeper n () out changed) ($lambda () (caught ($lambda () (eval (node-act n) env)))))))
+                     (list ($if ok? ($quote done) ($quote failed)) value)))))
+          ($sequence
+            ; An actor can catch the leaving, but what is held stays held.
+            ($if (is? n ($quote held)) ()
+              (set-node! n ($if (or? (eq? (car answer) ($quote done)) (eq? (car answer) ($quote failed))) (car answer) ($quote open)) ()))
+            (changed)
+            ($let ((held (held-in (list n))))
+              ($if (null? held) answer (list ($quote held) (node-act held) (node-value held)))))))))
+  ($define! run-do
+    ($lambda (run form)
+      ($let ((was (last-of (run-trail run))))
+        ($cond
+          (($and? (pair? was) (is? was ($quote open))) (fail "the last form has not ended"))
+          (($and? (pair? was) (null? (caddr (parts run)))) ($sequence (run-again run) (run-do run form)))
+          (#t ($let ((n (add-node! (cadddr (parts run)) form)))
+                ($sequence (set-node! n ($quote open) ()) (play run n))))))))
+  ; All the forms again, in an environment just made.  The answer is the last one's.
+  ($define! run-again
+    ($lambda (run)
+      ($let ((all (parts run)))
+        ($define! each
+          ($lambda (nodes)
+            ($if (null? (cdr nodes)) (play run (car nodes)) ($sequence (play run (car nodes)) (each (cdr nodes))))))
+        ($sequence (set-car! (cddr all) ((car all))) (each (run-trail run))))))
+  ($define! run-answer
+    ($lambda (run yes?)
+      ($let ((n (held-in (run-trail run))))
+        ($if (null? n) (fail "nothing is held")
+          ($sequence
+            ($if yes? (set-node! n ($quote yes) ()) (set-node! n ($quote no) "refused by the person"))
+            ((saver (parts run)))
+            (run-again run))))))
+
+  ; An act that was under way is one that may have been done.
+  ($define! cut-off!
+    ($lambda (nodes)
+      (map ($lambda (n)
+             ($let ((under (node-nodes n)))
+               ($sequence
+                 (cut-off! under)
+                 ($if (and? (is? n ($quote open)) (null? (held-in under)))
+                   (set-node! n ($quote held) "it was under way when vau stopped, and may have been done")
+                   ()))))
+        nodes)))
+  ($define! run-load
+    ($lambda (maker save text)
+      ($let ((forms (read (open-input-string text))))
+        ($sequence
+          (map ($lambda (n) (cut-off! (node-nodes n))) forms)
+          (seal (list maker save ($if (null? forms) (maker) ()) (root forms)))))))
+
+  ; ---- what an actor's environment starts with --------------------------------
+  ($define! put-in! ($lambda (env name value) (eval (list $define! name (list $quote value)) env)))
+  ; Only what computes.  Left out are the ports and files of section 15, load, get-module,
+  ; root-continuation and exit, and what gives a standard environment, $let-safe too,
+  ; since all of those are in it.
+  ($define! %names
+    ($quote
+      (boolean? eq? equal? symbol? inert? $if pair? null? cons set-car! set-cdr! copy-es-immutable
+       environment? ignore? eval make-environment $define! operative? applicative? combiner?
+       $vau wrap unwrap $sequence list list* $lambda car cdr caar cadr cdar cddr caddr cdddr cadddr
+       apply $cond map $let not? and? or? $and? $or? combiner? length list-ref append
+       list-neighbors filter assoc member? finite-list? countable-list? reduce append!
+       copy-es assq memq? $binds? get-current-environment $let* $letrec $letrec* $let-redirect
+       $bindings->environment $set! $provide! $import! for-each encapsulation? make-encapsulation-type
+       promise? force $lazy memoize make-keyed-dynamic-variable make-keyed-static-variable
+       continuation? call/cc extend-continuation guard-continuation continuation->applicative
+       error-continuation apply-continuation $let/cc guard-dynamic-extent
+       number? finite? integer? =? <? <=? >=? >? + * - zero? div mod div-and-mod div0 mod0 div0-and-mod0
+       positive? negative? odd? even? abs max min lcm gcd exact? inexact? exact->inexact inexact->exact
+       real->exact real->inexact rational? / numerator denominator floor ceiling truncate round
+       rationalize simplest-rational real? exp log sin cos tan asin acos atan sqrt expt
+       = < > <= >= reverse string? string-length string-ref substring string-append string=? string<?
+       string->symbol symbol->string string->number number->string string->list list->string
+       char? char->integer integer->char char=? $quote $when $unless with-error-handler
+       error-object? error-object-message error-object-irritants)))
+  ($define! bare-environment
+    ($lambda ()
+      ($let ((env (make-environment)) (here (make-kernel-standard-environment)))
+        ($sequence
+          (map ($lambda (name) ($if (eval (list $binds? here name) here) (put-in! env name (eval name here)) ())) %names)
+          (put-in! env ($quote show) written)
+          env))))
+)

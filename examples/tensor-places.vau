@@ -1,0 +1,93 @@
+; Use the first-class tensor library to run the local-system closure, lens, and loss
+; sketches in plain vau. Run:
+;   bin/vau src/ext/tensor.vau examples/tensor-places.vau
+($let ()
+  ($define! all-true?
+    ($lambda (rows)
+      ($if (null? rows) #t
+        ($if (cadr (car rows)) (all-true? (cdr rows)) #f))))
+  ($define! %range
+    ($lambda (n)
+      ($if (= n 0) () (append (%range (- n 1)) (list (- n 1))))))
+  ($define! %coord
+    ($lambda (coords i c) (list-ref (list-ref coords i) c)))
+  ($define! rigidity-row
+    ($lambda (coords i j n)
+      (map
+        ($lambda (k)
+          ($let ((vi (div k 3)) (ci (mod k 3)))
+            ($if (= vi i) (- (%coord coords i ci) (%coord coords j ci))
+              ($if (= vi j) (- (%coord coords j ci) (%coord coords i ci)) 0))))
+        (%range (* 3 n)))))
+  ($define! rigidity-matrix
+    ($lambda (coords edges n)
+      (map ($lambda (e) (rigidity-row coords (car e) (cadr e) n)) edges)))
+  ($define! k4
+    ($lambda (a b c d)
+      (list (list a b) (list a c) (list a d)
+            (list b c) (list b d) (list c d))))
+  ($define! deficit
+    ($lambda (coords edges n)
+      (- (- (* 3 n) 6) (rank (rigidity-matrix coords edges n)))))
+
+  ; 8 generic integer points; prefix of length n is used.
+  ($define! pts
+    (list (list 3 7 2) (list 11 5 13) (list 2 17 7) (list 19 3 11)
+          (list 5 23 29) (list 31 2 17) (list 13 37 5) (list 41 11 23)))
+  ($define! prefix
+    ($lambda (xs n)
+      ($if (= n 0) () (cons (car xs) (prefix (cdr xs) (- n 1))))))
+
+  ; two K4 local systems sharing s vertices: V = pts[0 .. 7-s], A = 0..3, B = 4-s..7-s
+  ($define! s0-edges (append (k4 0 1 2 3) (k4 4 5 6 7)))
+  ($define! s1-edges (append (k4 0 1 2 3) (k4 3 4 5 6)))
+  ($define! s2-edges (append (k4 0 1 2 3) (k4 2 3 4 5)))
+  ($define! s3-edges (append (k4 0 1 2 3) (k4 1 2 3 4)))
+
+  ($define! join-table
+    (list
+      (list ($quote s0) (= (deficit pts s0-edges 8) 6))
+      (list ($quote s1) (= (deficit pts s1-edges 7) 3))
+      (list ($quote s2) (= (deficit pts s2-edges 6) 1))
+      (list ($quote s3) (= (deficit pts s3-edges 5) 0))))
+
+  ($define! close
+    (list
+      (list ($quote s1-plus-3)
+            (= (deficit pts (append s1-edges (list (list 0 4) (list 1 5) (list 2 6))) 7) 0))
+      (list ($quote s2-plus-1)
+            (= (deficit pts (append s2-edges (list (list 0 4))) 6) 0))))
+
+  ; lens as tensor projection on a local-system state vector; holonomy zero.
+  ($define! st (list 10 2 99))
+  ($define! e0 (list 1 0 0))
+  ($define! put-v
+    ($lambda (s v)
+      (tadd s (tscale (- v (dot e0 s)) e0))))
+  ($define! lens
+    (list
+      (list ($quote get) (= (dot e0 st) 10))
+      (list ($quote put-get) (= (dot e0 (put-v st 77)) 77))
+      (list ($quote get-put) (equal? (put-v st (dot e0 st)) st))
+      (list ($quote put-put) (equal? (put-v (put-v st 12) 13) (put-v st 13)))
+      (list ($quote holonomy-zero)
+            (eq? (dot e0 (put-v st (dot e0 st))) (dot e0 st)))
+      (list ($quote off-path-intact)
+            (equal? (list-ref (put-v st 77) 1) (list-ref st 1)))
+      (list ($quote projection-correlated)
+            (= (dot e0 st) (car (map ($lambda (row) (dot row st)) (identity 3)))))))
+
+  ; loss = residual; a 1-bit miss matches the s=2 rank gap of 1.
+  ($define! gap-s2 (deficit pts s2-edges 6))
+  ($define! ml
+    (list
+      (list ($quote loss-admitted) (= (loss (list 5 2) (list 5 2)) 0))
+      (list ($quote loss-miss) (= (loss (list 5 2) (list 5 3)) 1))
+      (list ($quote loss-equals-gap)
+            (= (loss (list 5 2) (list 5 3)) gap-s2))))
+
+  (list
+    (list ($quote join-table) (all-true? join-table))
+    (list ($quote close) (all-true? close))
+    (list ($quote lens) (all-true? lens))
+    (list ($quote ml) (all-true? ml))))

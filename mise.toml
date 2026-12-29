@@ -1,0 +1,12 @@
+# The Makefile holds the rules; these only give them names that vau desk lists.
+[tasks.build]
+description = "build bin/vau"
+run = "make build"
+
+[tasks.test]
+description = "the Go tests and every vau suite"
+run = "make test"
+
+[tasks.conformance]
+description = "check the R-1RK records"
+run = "make conformance"

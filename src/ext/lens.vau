@@ -1,0 +1,354 @@
+($provide!
+ (view? make-view view-editor view-trace
+  view-lenses view-lens view-lens-object view-lens-index
+  view-key view-set-locus view-put view-choose view-hole
+  view-left-w view-right-w view-invariant-w view-checks
+  lens? make-lens lens-name lens-get lens-put lens-list)
+
+  ($import! lists-module every?)
+  ($import! text-module cut-line fit join wrap wrap-lines)
+
+  ($define! %split-go
+    ($lambda (s start i n acc)
+      ($if (< i n)
+        ($if (= 10 (char->integer (string-ref s i)))
+          (%split-go s (+ i 1) (+ i 1) n
+            (cons (substring s start i) acc))
+          (%split-go s start (+ i 1) n acc))
+        (reverse (cons (substring s start n) acc)))))
+  ($define! %split-lines
+    ($lambda (s) (%split-go s 0 0 (string-length s) ())))
+  ($define! %all-under?
+    ($lambda (lines w)
+      ($if (null? lines) #t
+        ($if (<= (string-length (car lines)) w)
+          (%all-under? (cdr lines) w)
+          #f))))
+
+  ($define! %hang-prefix
+    ($lambda (width)
+      ($if (< width 5)
+        (substring "    " 0 ($if (< width 1) 0 (- width 1)))
+        "    ")))
+  ($define! %wrap-hang-go
+    ($lambda (s w prefix rest-w indent)
+      ($if (= 0 (string-length s)) ()
+        ($let* ((cut (cut-line s w)) (line (string-append prefix (car cut))))
+          ($if (eq? (cdr cut) #f) (list line)
+            (cons line (%wrap-hang-go (cdr cut) rest-w indent rest-w indent)))))))
+  ($define! %wrap-hang
+    ($lambda (s first-prefix width)
+      ($if (< width 1) ()
+        ($if (<= width (string-length first-prefix))
+          (wrap (string-append first-prefix s) width)
+          ($let ((indent (%hang-prefix width)))
+            (%wrap-hang-go
+              s (- width (string-length first-prefix)) first-prefix
+              (- width (string-length indent)) indent))))))
+  ($define! %field-block
+    ($lambda (e w width k)
+      ($let* ((mark ($if (editor-at-field? e k) "> " "  "))
+              (src ($if (= k 0) "(make-word " "  "))
+              (lit (string-append (word-field-literal w k)
+                                  ($if (= k 4) ")" ""))))
+        (%wrap-hang lit (string-append mark src) width))))
+  ($define! %form-lines
+    ($lambda (e width)
+      ($if (< width 1) ()
+        ($let ((w (editor-row e)))
+          (apply append (list
+                   (%field-block e w width 0)
+                   (%field-block e w width 1)
+                   (%field-block e w width 2)
+                   (%field-block e w width 3)
+                   (%field-block e w width 4)))))))
+  ($define! %row-text
+    ($lambda (e)
+      ($let ((w (editor-row e)))
+        ($if (eq? w #f) "#f" (guard-show (word-row w))))))
+  ($define! %row-get
+    ($lambda (e width)
+      ($if (< width 1) ()
+        (wrap (%row-text e) width))))
+  ($define! %docs-text
+    ($lambda (e)
+      ($let ((w (editor-row e)))
+        ($if (eq? w #f) "#f"
+          ($let ((rows (docs-cut (make-book (list w)) (editor-present e))))
+            ($if (null? rows) "()" (guard-show (car rows))))))))
+  ($define! %docs-get
+    ($lambda (e width)
+      ($if (< width 1) ()
+        (wrap (%docs-text e) width))))
+
+  ($define! %lens-tools (make-encapsulation-type))
+  ($define! %lens-seal (car %lens-tools))
+  ($define! %lens1? (cadr %lens-tools))
+  ($define! %lens-open (caddr %lens-tools))
+  ($define! make-lens
+    ($lambda (name get put) (%lens-seal (list name get put))))
+  ($define! lens? ($lambda xs (every? %lens1? xs)))
+  ($define! lens-name ($lambda (l) (list-ref (%lens-open l) 0)))
+  ($define! %lens-geter ($lambda (l) (list-ref (%lens-open l) 1)))
+  ($define! %lens-puter ($lambda (l) (list-ref (%lens-open l) 2)))
+  ($define! lens-get
+    ($lambda (l e w) ((%lens-geter l) e w)))
+  ($define! lens-put
+    ($lambda (l e text) ((%lens-puter l) e text)))
+
+  ($define! %form-get
+    ($lambda (e width) (%form-lines e width)))
+  ($define! %form-put
+    ($lambda (e text) (editor-edit e text)))
+  ($define! %row-put ($lambda (e text) #f))
+  ($define! %docs-put ($lambda (e text) #f))
+  ($define! %lens-registry
+    (list
+      (make-lens ($quote form) %form-get %form-put)
+      (make-lens ($quote row) %row-get %row-put)
+      (make-lens ($quote docs) %docs-get %docs-put)))
+  ($define! lens-list ($lambda () %lens-registry))
+
+  ($define! %wrap3
+    ($lambda (i)
+      ($if (< i 0) (%wrap3 (+ i 3))
+        ($if (< 2 i) (%wrap3 (- i 3)) i))))
+  ($define! %view-tools (make-encapsulation-type))
+  ($define! %view-seal (car %view-tools))
+  ($define! %view1? (cadr %view-tools))
+  ($define! %view-open (caddr %view-tools))
+  ($define! %make-view-raw
+    ($lambda (e lens-index trace)
+      (%view-seal (list e lens-index trace))))
+  ($define! make-view
+    ($lambda (e lens-index)
+      (%make-view-raw e (%wrap3 lens-index) ())))
+  ($define! view? ($lambda xs (every? %view1? xs)))
+  ($define! view-editor ($lambda (v) (list-ref (%view-open v) 0)))
+  ($define! view-lens-index
+    ($lambda (v) (%wrap3 (list-ref (%view-open v) 1))))
+  ($define! %view-trace-raw
+    ($lambda (v) (list-ref (%view-open v) 2)))
+  ($define! view-trace
+    ($lambda (v)
+      ($let ((tr (%view-trace-raw v)))
+        ($if (null? tr) ()
+          (list (car tr) (editor-locus (cadr tr)) (caddr tr))))))
+  ($define! view-lenses ($lambda () %lens-registry))
+  ($define! view-lens-object
+    ($lambda (v)
+      (list-ref %lens-registry (%wrap3 (view-lens-index v)))))
+  ($define! view-lens
+    ($lambda (v) (lens-name (view-lens-object v))))
+
+  ($define! %view-step
+    ($lambda (v key)
+      ($let* ((e (view-editor v))
+              (next (editor-key e key)))
+        ($if (editor? next)
+          ($if (eq? next e) v
+            (%make-view-raw next (view-lens-index v)
+              (list key e (view-lens-index v))))
+          next))))
+  ($define! %lens-step
+    ($lambda (v key delta)
+      ($let* ((e (view-editor v))
+              (idx (view-lens-index v))
+              (next (%wrap3 (+ idx delta))))
+        ($if (= next idx) v
+          (%make-view-raw e next (list key e idx))))))
+  ($define! view-key
+    ($lambda (v key)
+      ($if (eq? key ($quote down))
+        (%view-step v key)
+        ($if (eq? key ($quote up))
+          (%view-step v key)
+          ($if (eq? key ($quote enter))
+            (%view-step v key)
+            ($if (eq? key ($quote esc))
+              (%view-step v key)
+              ($if (eq? key ($quote lens-next))
+                (%lens-step v key 1)
+                ($if (eq? key ($quote lens-prev))
+                  (%lens-step v key -1)
+                  (list ($quote halt) ($quote operator) key)))))))))
+  ($define! view-set-locus
+    ($lambda (v path)
+      ($let ((e (view-editor v)))
+        (%make-view-raw
+          (make-editor (editor-book e) path (editor-present e))
+          (view-lens-index v)
+          (%view-trace-raw v)))))
+  ($define! view-put
+    ($lambda (v text)
+      ($let ((next (lens-put (view-lens-object v) (view-editor v) text)))
+        ($if (editor? next)
+          (%make-view-raw next (view-lens-index v) (%view-trace-raw v))
+          ($if (eq? next #f) v next)))))
+  ($define! view-choose
+    ($lambda (v text)
+      ($let ((next (editor-choose (view-editor v) text)))
+        ($if (editor? next)
+          (%make-view-raw next (view-lens-index v) (%view-trace-raw v))
+          ($if (eq? next #f) v next)))))
+  ; The hole of a view: a one-sided socket.  Given abstract text, plug it into
+  ; the view's concrete editor through the active lens, or answer #f when that
+  ; lens has no put at this place.  The context around the hole is kept.
+  ($define! view-hole
+    ($lambda (v)
+      ($lambda (text)
+        ($let ((next (lens-put (view-lens-object v) (view-editor v) text)))
+          ($if (editor? next)
+            (%make-view-raw next (view-lens-index v) (%view-trace-raw v))
+            #f)))))
+
+  ($define! %book-row-lines
+    ($lambda (words idx i)
+      ($if (null? words) ()
+        (cons (string-append
+                ($if (= i idx) "> " "  ")
+                (number->string i) " " (guard-show (word-name (car words))))
+              (%book-row-lines (cdr words) idx (+ i 1))))))
+  ($define! view-left-w
+    ($lambda (v width)
+      ($let* ((e (view-editor v))
+              (lines (append
+                       (%book-row-lines (book-words (editor-book e))
+                                        (editor-index e) 0)
+                       (list (string-append "locus " (guard-show (editor-locus e))))
+                       (editor-field-bar e))))
+        (join "\n" (wrap-lines lines width)))))
+  ($define! view-right-w
+    ($lambda (v width)
+      ($if (< width 1) ""
+        ($let ((lines (lens-get (view-lens-object v) (view-editor v) width)))
+          ($if (null? lines) ""
+            (join "\n" (map ($lambda (s) (fit s width)) lines)))))))
+
+  ($define! %locus-in-range?
+    ($lambda (locus book)
+      ($if (pair? locus)
+        ($if (integer? (car locus))
+          ($let ((i (car locus)))
+            ($if (< i 0) #f
+              ($if (< i (book-count book))
+                ($if (null? (cdr locus)) #t
+                  ($if (pair? (cdr locus))
+                    ($if (null? (cddr locus))
+                      ($if (integer? (cadr locus))
+                        ($let ((f (cadr locus)))
+                          ($if (< -1 f) ($if (< f 5) #t #f) #f))
+                        #f)
+                      #f)
+                    #f))
+                #f)))
+          #f)
+        #f)))
+  ($define! %order-ok?
+    ($lambda (e)
+      ($if (%locus-in-range? (editor-locus e) (editor-book e))
+        ($if (not? (eq? (editor-at e) #f)) #t #f)
+        #f)))
+  ($define! %measure-ok?
+    ($lambda (v width)
+      ($let ((pane (view-right-w v width)))
+        ($if (= 0 (string-length pane)) #f
+          (%all-under? (%split-lines pane) width)))))
+  ($define! %relevance-ok?
+    ($lambda (v)
+      ($let* ((e (view-editor v))
+              (w (editor-row e)))
+        ($if (eq? w #f) #f
+          ($let ((rows (docs-cut (make-book (list w)) (editor-present e))))
+            ($if (null? rows) #f
+              (equal? (docs-row-status (car rows)) ($quote ok))))))))
+
+  ($define! %inverse-key
+    ($lambda (key)
+      ($if (eq? key ($quote down)) ($quote up)
+        ($if (eq? key ($quote up)) ($quote down)
+          ($if (eq? key ($quote enter)) ($quote esc)
+            ($if (eq? key ($quote esc)) ($quote enter)
+              ($if (eq? key ($quote lens-next)) ($quote lens-prev)
+                ($if (eq? key ($quote lens-prev)) ($quote lens-next) #f))))))))
+  ($define! %same-editor?
+    ($lambda (a b)
+      ($if (eq? (editor-book a) (editor-book b))
+        ($if (equal? (editor-locus a) (editor-locus b))
+          (equal? (editor-present a) (editor-present b))
+          #f)
+        #f)))
+  ($define! %becoming-state
+    ($lambda (v)
+      ($let ((tr (%view-trace-raw v)))
+        ($if (null? tr) ($quote zero)
+          ($let* ((key (car tr))
+                  (before-e (cadr tr))
+                  (before-idx (caddr tr))
+                  (inv (%inverse-key key)))
+            ($if (eq? inv #f) ($quote moved)
+              ($let ((back (view-key v inv)))
+                ($if (view? back)
+                  ($if (%same-editor? (view-editor back) before-e)
+                    ($if (equal? (view-lens-index back) before-idx)
+                      ($quote zero) ($quote moved))
+                    ($quote moved))
+                  ($quote moved)))))))))
+  ($define! %ok-miss
+    ($lambda (b) ($if b ($quote ok) ($quote miss))))
+  ($define! %editor-same-value?
+    ($lambda (a b)
+      ($and? (equal? (editor-locus a) (editor-locus b))
+             (equal? (editor-present a) (editor-present b))
+             (equal? (map word-row (book-words (editor-book a)))
+                     (map word-row (book-words (editor-book b)))))))
+  ; GetPut at the hole: plug the focused field's own text back, and the editor
+  ; stays the same value.  miss means this place has no put to plug into.
+  ($define! %hole-state
+    ($lambda (v)
+      ($let* ((e (view-editor v))
+              (f (editor-field e))
+              (text ($if ($and? (= (editor-depth e) 2)
+                                ($and? (< -1 f) (< f 5)))
+                        (editor-text e) #f)))
+        ($if (not? (string? text)) ($quote miss)
+          ($let ((next (lens-put (view-lens-object v) e text)))
+            ($if (editor? next)
+              ($if (%editor-same-value? next e) ($quote ok) ($quote moved))
+              ($quote miss)))))))
+  ($define! %view-channels
+    ($lambda ()
+      (list
+        (make-channel ($quote order)
+          ($lambda (v width) (%ok-miss (%order-ok? (view-editor v)))))
+        (make-channel ($quote measure)
+          ($lambda (v width) (%ok-miss (%measure-ok? v width))))
+        (make-channel ($quote relevance)
+          ($lambda (v width) (%ok-miss (%relevance-ok? v))))
+        (make-channel ($quote becoming)
+          ($lambda (v width) (%becoming-state v)))
+        (make-channel ($quote hole)
+          ($lambda (v width) (%hole-state v))))))
+  ($define! view-checks
+    ($lambda (v width)
+      (map ($lambda (ch)
+             (list (channel-name ch) (channel-check ch v width)))
+           (%view-channels))))
+
+  ($define! %channel-text
+    ($lambda (c)
+      (string-append (guard-show (car c)) " " (guard-show (cadr c)))))
+  ($define! %checks-text
+    ($lambda (checks)
+      ($if (null? checks) ""
+        ($if (null? (cdr checks)) (%channel-text (car checks))
+          (string-append (%channel-text (car checks)) "  "
+                         (%checks-text (cdr checks)))))))
+  ($define! view-invariant-w
+    ($lambda (v width)
+      ($let* ((e (view-editor v))
+              (line (string-append
+                      "[" (guard-show (editor-locus e)) "] "
+                      (guard-show (view-lens v)) "  "
+                      (%checks-text (view-checks v width)))))
+        (join "\n" (wrap line width))))))

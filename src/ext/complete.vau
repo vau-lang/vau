@@ -1,0 +1,204 @@
+; complete.vau -- nested completion as values.
+; A candidate is (text kind doc action next).  A completer is a function
+; from a prefix to a list of candidates.  `next` is itself a completer:
+; Tab descends.  seq, alt, opt, many, bind compose completers; bind is the
+; nesting primitive.
+
+($provide!
+ (candidate? make-candidate cand-text cand-kind cand-doc cand-action cand-next
+  completer? complete advance run common-prefix
+  lit alt seq opt many bind c-filter c-map done)
+
+  ($import! lists-module every?)
+
+  ; ---- candidate ---------------------------------------------------------
+
+  ($define! %cand-tools (make-encapsulation-type))
+  ($define! %cand-seal (car %cand-tools))
+  ($define! %cand1? (cadr %cand-tools))
+  ($define! %cand-open (caddr %cand-tools))
+
+  ($define! make-candidate
+    ($lambda (text kind doc action next)
+      (%cand-seal (list text kind doc action next))))
+  ($define! candidate? ($lambda xs (every? %cand1? xs)))
+  ($define! %cand-row ($lambda (c) (%cand-open c)))
+  ($define! cand-text ($lambda (c) (list-ref (%cand-row c) 0)))
+  ($define! cand-kind ($lambda (c) (list-ref (%cand-row c) 1)))
+  ($define! cand-doc ($lambda (c) (list-ref (%cand-row c) 2)))
+  ($define! cand-action ($lambda (c) (list-ref (%cand-row c) 3)))
+  ($define! cand-next ($lambda (c) (list-ref (%cand-row c) 4)))
+
+  ($define! %with-next
+    ($lambda (c next)
+      (make-candidate (cand-text c) (cand-kind c) (cand-doc c)
+                      (cand-action c) next)))
+
+  ; Merging two candidates with the same text keeps the first position,
+  ; the richer kind and doc, and the first non-empty next.
+  ($define! %merge-pair
+    ($lambda (a b)
+      (make-candidate
+        (cand-text a)
+        ($if (equal? (cand-kind a) ($quote word)) (cand-kind b) (cand-kind a))
+        ($if (equal? (cand-doc a) "") (cand-doc b) (cand-doc a))
+        (cand-action a)
+        ($if (%terminal? (cand-next a)) (cand-next b) (cand-next a)))))
+
+  ($define! %find-text
+    ($lambda (text cands)
+      ($if (null? cands) #f
+        ($if (equal? (cand-text (car cands)) text) (car cands)
+          (%find-text text (cdr cands))))))
+
+  ($define! %replace-text
+    ($lambda (cands merged)
+      ($if (null? cands) ()
+        ($if (equal? (cand-text (car cands)) (cand-text merged))
+          (cons merged (cdr cands))
+          (cons (car cands) (%replace-text (cdr cands) merged))))))
+
+  ($define! %merge-into
+    ($lambda (cands acc)
+      ($if (null? cands) acc
+        ($let ((hit (%find-text (cand-text (car cands)) acc)))
+          (%merge-into (cdr cands)
+            ($if (eq? hit #f)
+              (append acc (list (car cands)))
+              (%replace-text acc (%merge-pair hit (car cands)))))))))
+
+  ($define! %dedupe
+    ($lambda (cands)
+      (%merge-into cands ())))
+
+  ; ---- completer ---------------------------------------------------------
+
+  ($define! %comp-tools (make-encapsulation-type))
+  ($define! %comp-seal (car %comp-tools))
+  ($define! %comp1? (cadr %comp-tools))
+  ($define! %comp-open (caddr %comp-tools))
+
+  ($define! %make-completer ($lambda (f) (%comp-seal f)))
+  ($define! completer? ($lambda xs (every? %comp1? xs)))
+  ($define! complete
+    ($lambda (c prefix) ((%comp-open c) prefix)))
+
+  ($define! done (%make-completer ($lambda (prefix) ())))
+  ($define! %terminal? ($lambda (n) ($if (null? n) #t (eq? n done))))
+
+  ; ---- prefix helpers ----------------------------------------------------
+
+  ($define! %starts?
+    ($lambda (s p)
+      ($if (< (string-length s) (string-length p)) #f
+        (equal? (substring s 0 (string-length p)) p))))
+
+  ($define! %keep-prefix
+    ($lambda (cands prefix)
+      (filter ($lambda (c) (%starts? (cand-text c) prefix)) cands)))
+
+  ($define! %min
+    ($lambda (a b) ($if (< a b) a b)))
+
+  ; ---- combiners ---------------------------------------------------------
+
+  ($define! lit
+    ($lambda (text)
+      (%make-completer
+        ($lambda (prefix)
+          ($if (%starts? text prefix)
+            (list (make-candidate text ($quote word) "" ($quote insert) done))
+            ())))))
+
+  ($define! alt
+    ($lambda cs
+      (%make-completer
+        ($lambda (prefix)
+          ($if (null? cs) ()
+            (%dedupe
+              (apply append
+                (map ($lambda (c) (complete c prefix)) cs))))))))
+
+  ($define! %then
+    ($lambda (n b) ($if (%terminal? n) b (seq n b))))
+
+  ($define! seq
+    ($lambda (a b)
+      (%make-completer
+        ($lambda (prefix)
+          (map ($lambda (k) (%with-next k (%then (cand-next k) b)))
+               (complete a prefix))))))
+
+  ($define! opt
+    ($lambda (a) (alt a done)))
+
+  ($define! many
+    ($lambda (a)
+      (%make-completer
+        ($lambda (prefix)
+          (map ($lambda (k) (%with-next k (%then (cand-next k) (many a))))
+               (complete a prefix))))))
+
+  ($define! bind
+    ($lambda (c f)
+      (%make-completer
+        ($lambda (prefix)
+          (map ($lambda (k) (%with-next k (f (cand-text k))))
+               (complete c prefix))))))
+
+  ($define! c-filter
+    ($lambda (c p)
+      (%make-completer
+        ($lambda (prefix) (filter p (complete c prefix))))))
+
+  ($define! c-map
+    ($lambda (c f)
+      (%make-completer
+        ($lambda (prefix) (map f (complete c prefix))))))
+
+  ; ---- running -----------------------------------------------------------
+
+  ($define! %find-exact
+    ($lambda (cands tok)
+      (%find-text tok cands)))
+
+  ($define! advance
+    ($lambda (c tok)
+      ($let ((hit (%find-exact (complete c "") tok)))
+        ($if (eq? hit #f) #f
+          ($if (%terminal? (cand-next hit)) done (cand-next hit))))))
+
+  ($define! %walk
+    ($lambda (c toks)
+      ($if (null? toks) c
+        ($let ((n (advance c (car toks))))
+          ($if (eq? n #f) #f (%walk n (cdr toks)))))))
+
+  ($define! run
+    ($lambda (c toks prefix)
+      ($let ((r (%walk c toks)))
+        ($if (eq? r #f) ()
+          (%keep-prefix (complete r prefix) prefix)))))
+
+  ; ---- common prefix -----------------------------------------------------
+
+  ($define! %cp-two
+    ($lambda (a b i n)
+      ($if (>= i n) (substring a 0 i)
+        ($if (equal? (string-ref a i) (string-ref b i))
+          (%cp-two a b (+ i 1) n)
+          (substring a 0 i)))))
+
+  ($define! %cp-all
+    ($lambda (acc cands)
+      ($if (null? cands) acc
+        ($let ((t (cand-text (car cands))))
+          (%cp-all
+            (%cp-two acc t 0 (%min (string-length acc) (string-length t)))
+            (cdr cands))))))
+
+  ($define! common-prefix
+    ($lambda (cands)
+      ($if (null? cands) ""
+        (%cp-all (cand-text (car cands)) (cdr cands)))))
+)

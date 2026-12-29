@@ -1,0 +1,35 @@
+; cost.vau -- evaluator steps as a value.
+; Not in the report.  Loads beside core-self.vau and shares its helpers.
+
+($define! steps
+  ($lambda () (%seed-steps)))
+($define! %cost-tools (make-encapsulation-type))
+($define! %cost-seal (car %cost-tools))
+($define! %cost1? (cadr %cost-tools))
+($define! %cost-open (caddr %cost-tools))
+($define! make-cost
+  ($lambda (n stamp)
+    ($if ($and? (number? n) (number? stamp))
+      (%cost-seal (list n stamp))
+      (%fail))))
+($define! cost? ($lambda xs (%all? %cost1? xs)))
+($define! cost-steps ($lambda (c) (list-ref (%cost-open c) 0)))
+($define! cost-stamp ($lambda (c) (list-ref (%cost-open c) 1)))
+($define! cost-now
+  ($lambda ()
+    ($let ((n (%seed-steps)))
+      (%cost-seal (list 0 n)))))
+($define! %measure-tools (make-encapsulation-type))
+($define! %measure-seal (car %measure-tools))
+($define! %measure1? (cadr %measure-tools))
+($define! %measure-open (caddr %measure-tools))
+($define! $measure
+  ($vau (expression) env
+    ($let* ((before (%seed-steps))
+            (value (eval expression env))
+            (after (%seed-steps)))
+      (%measure-seal
+        (list value (%cost-seal (list (- after before) after)))))))
+($define! measure? ($lambda xs (%all? %measure1? xs)))
+($define! measure-value ($lambda (m) (list-ref (%measure-open m) 0)))
+($define! measure-cost ($lambda (m) (list-ref (%measure-open m) 1)))

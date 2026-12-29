@@ -1,0 +1,30 @@
+.DS_Store
+node_modules/
+
+# No markdown goes upstream; README is the exception
+*.md
+!README.md
+
+# Local working notes written by agents; not for upstream
+/.notes/
+
+# Local literature and source material; kept on disk, not in git
+/research/literature/
+
+# Rust build output for the parked wasm floor
+/research/floor/kernel/build/target/
+
+# The program, built by make
+/bin/vau
+/bin/apacheta
+
+# Local run scratch and session exports
+/*.txt
+!/kernel-conformance.txt
+/r1rk-*
+/self-run
+/pi-session-*.html
+/test/tmp-*
+
+# Report sources as data, written by make report
+/build/

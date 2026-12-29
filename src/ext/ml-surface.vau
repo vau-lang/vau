@@ -1,0 +1,51 @@
+; ml-surface.vau -- SmolML/book instruction names mapped to vau surface names.
+; The names can be called, and instruction-map says which public vau entries
+; implement each one.
+
+($provide!
+ (instruction-map instruction-targets instruction-target
+  MLArray Value DenseLayer NeuralNetwork mse_loss categorical_cross_entropy SGD)
+
+  ; Learner-facing names: callable aliases of the vau entries.
+  ($define! MLArray list)
+  ($define! Value make-parameter)
+  ($define! DenseLayer dense)
+  ($define! NeuralNetwork sequential)
+  ($define! mse_loss mse)
+  ($define! categorical_cross_entropy cross-entropy)
+  ($define! SGD sgd-step!)
+
+  ($define! instruction-map
+    (list
+      (list ($quote Value)
+            ($quote ($diff $derivative $gradient $reverse $derive)))
+      (list ($quote MLArray)
+            ($quote (matmul transpose scale sum mean)))
+      (list ($quote DenseLayer)
+            ($quote (dense layer-forward parameter-value parameter-grad)))
+      (list ($quote NeuralNetwork)
+            ($quote (sequential network-params layer-forward)))
+      (list ($quote mse_loss) ($quote (mse)))
+      (list ($quote categorical_cross_entropy) ($quote (cross-entropy)))
+      (list ($quote SGD) ($quote (sgd-step! network-grad! train-step!)))
+      (list ($quote relu) ($quote (relu)))
+      (list ($quote sigmoid) ($quote (sigmoid)))
+      (list ($quote softmax) ($quote (softmax)))
+      (list ($quote tanh) ($quote (tanh)))
+      (list ($quote train) ($quote (train)))))
+
+  ($define! %target-go
+    ($lambda (rows name)
+      ($if (null? rows) ()
+        ($if (eq? (car (car rows)) name)
+          (cadr (car rows))
+          (%target-go (cdr rows) name)))))
+
+  ($define! instruction-targets
+    ($lambda (name)
+      (%target-go instruction-map name)))
+
+  ($define! instruction-target
+    ($lambda (name)
+      ($let ((ts (instruction-targets name)))
+        ($if (null? ts) #f (car ts))))))

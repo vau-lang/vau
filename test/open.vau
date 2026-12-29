@@ -1,0 +1,154 @@
+; open.vau checks: the guard, what is remembered, and that a specialized function
+; answers as the plain one does, with each form of the language inside each other.
+($let ()
+  ($define! sq ($open (x) (* x x)))
+  ($define! power
+    ($open (n x)
+      ($if (=? n 0) 1 ($if (=? (mod n 2) 0) (sq (power (div n 2) x)) (* x (power (- n 1) x))))))
+  ($define! look
+    ($open (key rows)
+      ($cond ((null? rows) ()) ((string=? key (car (car rows))) (cadr (car rows))) (#t (look key (cdr rows))))))
+  ($define! sum ($open (k xs) ($if (null? xs) 0 (+ (* k (car xs)) (sum k (cdr xs))))))
+  ($define! up ($open (n x) ($if (=? x 0) n (up (+ n 1) (- x 1)))))
+  ($define! forever ($open (x) (forever x)))
+  ($define! still ($lambda (x) (copy-es-immutable x)))
+  ($define! rows (still ($quote (("up" up) ("down" down)))))
+  ($define! box (list 1))
+  ($define! cuts ($open (y) (set-cdr! y 1)))
+  ($define! one ($open (y) 1))
+  ($define! text ($lambda (f . args) (specialize-text f args)))
+  ($define! why ($lambda (f . args) ($let (((ok? why . #ignore) (specialize-source f args))) ($if ok? #t (car why)))))
+  ($define! special ($lambda (f . args) (specialize f args)))
+
+  ; ---- each form inside each other
+  ; What goes wrong here is one thing in another: a branch in a loop, a name bound
+  ; again inside an argument, an error on a way not taken.  So each form is put in the
+  ; place it of each, once, and tried with each part known.  helper is the function
+  ; itself, so two of these are loops.
+  ($define! forms
+    ($quote
+      ((+ a it) (car it) ($sequence it b)
+       ($if (<? it 2) a b) ($if (<? a 2) it b) ($cond ((=? a 1) it) (#t b))
+       ($let ((a it)) b) ($let* ((a b) (b a)) it)
+       (($lambda (b) it) a) (($lambda (b) (* b b)) it)
+       ($if (pair? l) (helper it b (cdr l)) a) ($if (pair? l) (+ it (helper b a (cdr l))) 0))))
+  ($define! put
+    ($lambda (x form)
+      ($cond ((eq? form ($quote it)) x) ((pair? form) (cons (put x (car form)) (put x (cdr form)))) (#t form))))
+  ($define! run
+    ($lambda (f args) (with-error-handler ($lambda () (apply f args)) ($lambda (#ignore) ($quote error)))))
+  ($define! l (still ($quote (3 1))))
+  ; What is known, the rest, and all of it.  Each pair of forms has one of these, by
+  ; turns, so that every form meets every one of them, both outside and in.
+  ($define! ways
+    (list (list (list unknown 2 l) (list 1) (list 1 2 l)) (list (list 2 1 unknown) (list l) (list 2 1 l))
+      (list (list unknown 0 unknown) (list 3 l) (list 3 0 l))))
+  ; () when all is well, or the program and what was known.
+  ($define! wrong
+    ($lambda (body (known more args))
+      ($let ((env (get-current-environment)))
+        (eval (list $define! ($quote helper) (list $open ($quote (a b l)) body)) env)
+        ($let* ((f (eval ($quote helper) env)) (special (specialize f known)))
+          ($if ($and? (car (specialize-source f known)) (equal? (run special more) (run f args))) ()
+            (list body known))))))
+  ($define! all-wrong
+    ($let ()
+      ($define! go
+        ($lambda (outers inners i j)
+          ($cond
+            ((null? outers) ())
+            ((null? inners) (go (cdr outers) forms (+ i 1) 0))
+            (#t
+              ($let ((bad (wrong (still (put (put ($quote (car l)) (car inners)) (car outers)))
+                            (list-ref ways (mod (+ i j) 3))))
+                     (more (go outers (cdr inners) i (+ j 1))))
+                ($if (null? bad) more (cons bad more)))))))
+      (go forms forms 0 0)))
+
+  (list
+    (list ($quote open-is-plain)
+      (and? (=? (power 5 2) 32) (open? power) (not? (open? car)) (not? (open? ($lambda (x) x)))))
+    (list ($quote guard-pure)
+      (and? (null? (open-why power)) (null? (open-why look))
+            (equal? (open-why ($open (x) (set-car! x 1))) ($quote (not-open set-car!)))
+            (equal? (open-why ($open (x) (display x))) ($quote (not-open display)))
+            (equal? (open-why ($open (x) ($set! (get-current-environment) y x))) ($quote (operative $set!)))
+            (equal? (open-why ($open (x) (eval x (get-current-environment)))) ($quote (not-open eval)))
+            ; Through another function, and what it is given.
+            (equal? (open-why ($open (x) (cuts x))) ($quote (not-open set-cdr!)))
+            (equal? (open-why ($open (xs) (map ($lambda (x) (write x)) xs))) ($quote (not-open write)))
+            ; A name from outside that holds what can change.
+            (equal? (open-why ($open () (car box))) ($quote (can-change box)))
+            ; Its own names are its own.
+            (null? (open-why ($open (x) ($define! write ($lambda (y) (+ y x))) (write 1))))))
+    (list ($quote held)
+      ($let* ((calls (list 0)) (n 10)
+              (count ($lambda (x) (set-car! calls (+ (car calls) 1)) x))
+              (f ($sequence (open-pure! count) ($held (x . more) (count (+ (length x) n)))))
+              (a (still (list 1 2))))
+        (and? (=? (f a) 12) (=? (f a) 12) (=? (car calls) 1) (=? (held-size f) 1)
+              (=? (f a 1) 12) (=? (f a 1) 12) (=? (car calls) 2)
+              ; What can change is not kept.
+              ($let ((m (list 1)))
+                (and? (=? (f m) 11) ($sequence (set-cdr! m (list 2)) (=? (f m) 12)) (=? (held-size f) 2))))))
+    (list ($quote held-notices)
+      ($let ()
+        ($define! n 10)
+        ($define! f ($held (x) (+ x n)))
+        ($define! before (list (f 1) (f 1)))
+        ; Another name is nothing to it; one that it reads is.
+        ($define! other 1)
+        ($define! after (list (f 1) (held-size f)))
+        ($define! n 20)
+        (equal? (list before after (f 1)) ($quote ((11 11) (11 1) 21)))))
+    (list ($quote held-outside-the-guard)
+      ; Not pure, so it is plain: each call does its work.
+      ($let* ((cell (list 0)) (f ($held (x) (set-car! cell (+ (car cell) x)))))
+        (f 1) (f 1)
+        (and? (=? (car cell) 2) (=? (held-size f) 0))))
+    (list ($quote specialize-known-work-is-done)
+      (and? (equal? (text look unknown rows)
+              "($lambda (x_1) ($if (string=? x_1 up) ($quote up) ($if (string=? x_1 down) ($quote down) ())))")
+            (equal? (text power 3 unknown) "($lambda (x_1) (* x_1 ($let ((x_2 (* x_1 1))) (* x_2 x_2))))")
+            (=? ((special power 5 unknown) 2) 32) (equal? ((special look unknown rows) "down") ($quote down))))
+    (list ($quote specialize-loops)
+      (and? (equal? (text sum 3 unknown)
+              (string-append "($letrec ((loop_2 ($lambda (x_3) ($if (null? x_3) 0 (+ (* 3 (car x_3)) (loop_2 (cdr x_3)))))))"
+                " ($lambda (x_1) ($if (null? x_1) 0 (+ (* 3 (car x_1)) (loop_2 (cdr x_1))))))"))
+            (=? ((special sum 3 unknown) (list 1 2 3)) 18)))
+    (list ($quote specialize-ends)
+      ; New known arguments for ever, and a call that does not end but is not reached.
+      (and? (=? ((special up 0 unknown) 100) 100)
+            (=? ((special ($open (x n) ($if (=? x 0) (forever n) x)) unknown 1) 5) 5)))
+    (list ($quote specialize-once-and-in-place)
+      ; The unknown is not copied, and its error is not lost.
+      (and? (equal? (text ($open (x) (sq (car x))) unknown) "($lambda (x_1) ($let ((x_2 (car x_1))) (* x_2 x_2)))")
+            (eq? (run (special ($open (x) (one (car x))) unknown) (list 5)) ($quote error))
+            ; An error on a way not taken is no error.
+            (=? ((special ($open (x n) ($if (=? x 0) (car n) x)) unknown 1) 5) 5)))
+    (list ($quote specialize-no-capture)
+      ($let* ((x_1 100) (f ($open (x y) (($lambda (z) (+ z (* 10 x) x_1)) y))))
+        (=? ((special f unknown 2) 1) (f 1 2) 112)))
+    (list ($quote specialize-notices)
+      ($let ()
+        ($define! k ($open (x) (* x 2)))
+        ($define! f ($open (n x) (+ (k n) x)))
+        ($define! s (specialize f (list 3 unknown)))
+        ($define! a (s 1))
+        ($define! k ($open (x) 0))
+        (and? (=? a 7) (=? (s 1) 1))))
+    (list ($quote specialize-reads-what-can-change)
+      ($let* ((cell (list 1)) (s (specialize ($open (n x) (+ n x (car cell))) (list 1 unknown))))
+        (and? (=? (s 1) 3) ($sequence (set-car! cell 5) (=? (s 1) 7)))))
+    (list ($quote specialize-says-why)
+      (and? (eq? (why car 1) ($quote not-open)) (eq? (why sum 1 box) ($quote can-change))
+            (eq? (why ($open (x) ($define! y x) y) unknown) ($quote operative))
+            ; It is then the plain function.
+            (=? ((special ($open (x n) ($define! y x) (+ y n)) unknown 2) 1) 3)))
+    (list ($quote peval-sees-into-open)
+      ($let ((env (get-current-environment)))
+        (and? (equal? (peval ($quote (power 3 2)) env) 8)
+              (residual? (peval ($quote (power 3 waiting)) env))
+              (equal? (residual-awaits (peval ($quote (power 3 waiting)) env)) ($quote (waiting)))
+              (residual? (peval ($quote (forever-not-open 1)) env)))))
+    (list ($quote each-form-in-each) (equal? all-wrong ()))))

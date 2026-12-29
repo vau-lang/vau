@@ -1,0 +1,436 @@
+; flow-view.vau -- one surface over flow actors, their acts, shots, and clipboard rows.
+; Actor rows: (id name age phase task locus block trail cwd model kind status session window)
+; Act rows:   (id actor age T op result clock total)
+; Recent rows: (id kind clock where preview detail)
+; Lenses: 0 place, 1 trail, 2 shots, 3 clipboard, 4 outline.
+
+($provide!
+ (flow-view? make-flow-view
+  flow-view-index flow-view-count flow-view-lens flow-view-lens-name
+  flow-view-row flow-view-key flow-view-locus flow-view-text flow-view-depth
+  flow-view-left-w flow-view-right-w flow-view-invariant-w flow-screen)
+
+  ($import! lists-module every?)
+  ($import! text-module clip join pad wrap-lines)
+
+  ($define! %tools (make-encapsulation-type))
+  ($define! %seal (car %tools))
+  ($define! %one? (cadr %tools))
+  ($define! %open (caddr %tools))
+
+  ($define! %field
+    ($lambda (row i)
+      ($if (< i 0) ""
+        ($if (null? row) ""
+          ($if (= i 0)
+            ($if (string? (car row)) (car row) (guard-show (car row)))
+            (%field (cdr row) (- i 1)))))))
+
+  ; actor rows
+  ($define! %a-id ($lambda (r) (%field r 0)))
+  ($define! %a-name ($lambda (r) (%field r 1)))
+  ($define! %a-age ($lambda (r) (%field r 2)))
+  ($define! %a-phase ($lambda (r) (%field r 3)))
+  ($define! %a-task ($lambda (r) (%field r 4)))
+  ($define! %a-locus ($lambda (r) (%field r 5)))
+  ($define! %a-block ($lambda (r) (%field r 6)))
+  ($define! %a-trail ($lambda (r) (%field r 7)))
+  ($define! %a-cwd ($lambda (r) (%field r 8)))
+  ($define! %a-model ($lambda (r) (%field r 9)))
+  ($define! %a-kind ($lambda (r) (%field r 10)))
+  ($define! %a-status ($lambda (r) (%field r 11)))
+  ($define! %a-session ($lambda (r) (%field r 12)))
+  ($define! %a-window ($lambda (r) (%field r 13)))
+
+  ; act rows
+  ($define! %t-id ($lambda (r) (%field r 0)))
+  ($define! %t-actor ($lambda (r) (%field r 1)))
+  ($define! %t-age ($lambda (r) (%field r 2)))
+  ($define! %t-T ($lambda (r) (%field r 3)))
+  ($define! %t-op ($lambda (r) (%field r 4)))
+  ($define! %t-result ($lambda (r) (%field r 5)))
+  ($define! %t-clock ($lambda (r) (%field r 6)))
+  ($define! %t-total ($lambda (r) (%field r 7)))
+
+  ; recent rows (shots and clipboard)
+  ($define! %recent-kind ($lambda (r) (%field r 1)))
+  ($define! %recent-clock ($lambda (r) (%field r 2)))
+  ($define! %recent-where ($lambda (r) (%field r 3)))
+  ($define! %recent-preview ($lambda (r) (%field r 4)))
+  ($define! %recent-detail ($lambda (r) (%field r 5)))
+
+  ($define! %row-at
+    ($lambda (rows i)
+      ($if (null? rows) ()
+        ($if (< i 0) (car rows)
+          ($if (= i 0) (car rows) (%row-at (cdr rows) (- i 1)))))))
+  ($define! %clamp
+    ($lambda (rows i)
+      ($if (null? rows) 0
+        ($if (< i 0) 0
+          ($let ((n (length rows)))
+            ($if (< n i) (- n 1) i))))))
+  ($define! %clamp-n
+    ($lambda (n i)
+      ($if (< n 1) 0
+        ($if (< i 0) 0
+          ($if (< (- n 1) i) (- n 1) i)))))
+  ($define! %min2 ($lambda (a b) ($if (< a b) a b)))
+  ($define! %max2 ($lambda (a b) ($if (< a b) b a)))
+  ($define! %mod5
+    ($lambda (n)
+      ($if (< n 0) (%mod5 (+ n 5))
+        ($if (< n 5) n (%mod5 (- n 5))))))
+  ($define! %active
+    ($lambda (actors shots clips trail lens)
+      ($if (= lens 0) actors
+        ($if (= lens 1) trail
+          ($if (= lens 2) shots clips)))))
+  ($define! %window
+    ($lambda (count idx)
+      ($if (<= count 10) (list 0 count)
+        ($let* ((raw (- idx 4))
+                (start (%min2 (%max2 raw 0) (- count 10)))
+                (end (%min2 count (+ start 10))))
+          (list start end)))))
+  ($define! %take
+    ($lambda (lines n)
+      ($if (< n 1) ()
+        ($if (null? lines) ()
+          (cons (car lines) (%take (cdr lines) (- n 1)))))))
+  ($define! %clip-lines
+    ($lambda (lines width)
+      ($if (null? lines) ()
+        (cons (clip (car lines) width) (%clip-lines (cdr lines) width)))))
+
+  ($define! %find-actor
+    ($lambda (actors id)
+      ($if (null? actors) ()
+        ($if (equal? (%a-id (car actors)) id) (car actors)
+          (%find-actor (cdr actors) id)))))
+  ($define! %keep-id
+    ($lambda (trail id)
+      ($if (null? trail) ()
+        ($let ((rest (%keep-id (cdr trail) id)))
+          ($if (equal? (%t-id (car trail)) id)
+            (cons (car trail) rest) rest)))))
+
+  ($define! %outline ($lambda (v) (list-ref (%open v) 6)))
+  ($define! %count-for
+    ($lambda (v l)
+      ($if (= l 4)
+        (outline-count (%outline v))
+        (length (%active (%actors v) (%shots v) (%clips v) (%trail v) l)))))
+  ($define! make-flow-view
+    ($lambda (actors shots clips trail lens index)
+      ($let* ((l (%mod5 lens))
+              (o (outline-from-actors actors))
+              (n ($if (= l 4) (outline-count o)
+                       (length (%active actors shots clips trail l)))))
+        (%seal (list actors shots clips trail l (%clamp-n n index) o)))))
+  ($define! flow-view? ($lambda xs (every? %one? xs)))
+  ($define! %actors ($lambda (v) (list-ref (%open v) 0)))
+  ($define! %shots ($lambda (v) (list-ref (%open v) 1)))
+  ($define! %clips ($lambda (v) (list-ref (%open v) 2)))
+  ($define! %trail ($lambda (v) (list-ref (%open v) 3)))
+  ($define! flow-view-lens ($lambda (v) (list-ref (%open v) 4)))
+  ($define! %rows
+    ($lambda (v)
+      (%active (%actors v) (%shots v) (%clips v) (%trail v) (flow-view-lens v))))
+  ($define! flow-view-count
+    ($lambda (v) (%count-for v (flow-view-lens v))))
+  ($define! flow-view-index ($lambda (v) (list-ref (%open v) 5)))
+  ($define! flow-view-row
+    ($lambda (v)
+      ($if (= (flow-view-lens v) 4)
+        (outline-row-at (%outline v) (flow-view-index v))
+        (%row-at (%rows v) (flow-view-index v)))))
+  ($define! flow-view-depth
+    ($lambda (v)
+      ($if (= (flow-view-lens v) 4)
+        (%field (flow-view-row v) 0)
+        1)))
+  ($define! flow-view-lens-name
+    ($lambda (v)
+      ($let ((l (flow-view-lens v)))
+        ($if (= l 0) "place"
+          ($if (= l 1) "trail"
+            ($if (= l 2) "shots"
+              ($if (= l 3) "clipboard" "outline")))))))
+
+  ($define! flow-view-locus
+    ($lambda (v)
+      ($let* ((r (flow-view-row v))
+              (l (flow-view-lens v)))
+        ($if (null? r) "(flow)"
+          ($if (= l 4) (%field r 4)
+            ($if (= l 0)
+              (string-append "(actor " (%a-name r) ")")
+              ($if (= l 1)
+                (string-append "(actor " (%t-actor r) "#trail:" (%t-T r) ")")
+                ($let ((kind (%recent-kind r)) (id (%a-id r)))
+                  ($if (equal? kind "text")
+                    (string-append "(clip " id ")")
+                    (string-append "(" kind " " id ")"))))))))))
+  ($define! flow-view-text
+    ($lambda (v)
+      ($let* ((r (flow-view-row v))
+              (l (flow-view-lens v)))
+        ($if (null? r) ""
+          ($if (= l 4) (%field r 2)
+            ($if (= l 0) (%a-name r)
+              ($if (= l 1) (%t-actor r)
+                (%a-id r))))))))
+  ($define! %with
+    ($lambda (v lens index)
+      ($let ((l (%mod5 lens)))
+        (%seal (list (%actors v) (%shots v) (%clips v) (%trail v) l
+                     (%clamp-n (%count-for v l) index)
+                     (%outline v))))))
+  ($define! flow-view-key
+    ($lambda (v key)
+      ($if (eq? key ($quote down))
+        (%with v (flow-view-lens v) (+ (flow-view-index v) 1))
+        ($if (eq? key ($quote up))
+          (%with v (flow-view-lens v) (- (flow-view-index v) 1))
+          ($if (eq? key ($quote lens-next))
+            (%with v (+ (flow-view-lens v) 1) (flow-view-index v))
+            ($if (eq? key ($quote lens-prev))
+              (%with v (- (flow-view-lens v) 1) (flow-view-index v))
+              ($if (eq? key ($quote enter))
+                v
+                (list ($quote halt) ($quote operator) key))))))))
+
+  ; ---- row windows and headers ------------------------------------------
+
+  ($define! %actor-header
+    (string-append "  " (pad "NAME" 11) " " (pad "AGE" 4) " "
+                   (pad "PHASE" 7) " TASK"))
+  ($define! %trail-header
+    (string-append "  " (pad "AGE" 4) " " (pad "ACTOR" 11) " "
+                   (pad "OP" 6) " RESULT"))
+  ($define! %recent-header
+    (string-append "  " (pad "TIME" 5) " " (pad "KIND" 5) " PREVIEW"))
+  ($define! %header-line
+    ($lambda (v)
+      ($let* ((l (flow-view-lens v))
+              (idx (flow-view-index v))
+              (n (flow-view-count v))
+              (pos (string-append (number->string (+ idx 1)) "/" (number->string n))))
+        ($cond
+          ((= l 0) (string-append "ACTORS · place · " pos))
+          ((= l 1) (string-append "TRAIL · recent · " pos))
+          ((= l 2) (string-append "SHOTS · " pos))
+          ((= l 3) (string-append "CLIPBOARD · " pos))
+          (#t (string-append "OUTLINE · place tree · " pos))))))
+
+  ($define! %actor-row
+    ($lambda (row idx i)
+      (string-append
+        ($if (= i idx) "▸ " "  ")
+        (pad (%a-name row) 11) " "
+        (pad (%a-age row) 4) " "
+        (pad (%a-phase row) 7) " "
+        (%a-task row))))
+  ($define! %trail-row
+    ($lambda (row idx i)
+      (string-append
+        ($if (= i idx) "▸ " "  ")
+        (pad (%t-age row) 4) " "
+        (pad (%t-actor row) 11) " "
+        (pad (%t-op row) 6) " "
+        (%t-result row))))
+  ($define! %recent-row
+    ($lambda (row idx i)
+      (string-append
+        ($if (= i idx) "▸ " "  ")
+        (pad (%recent-clock row) 5) " "
+        (pad (%recent-kind row) 5) " "
+        (%recent-preview row))))
+  ($define! %row-line
+    ($lambda (lens row idx i)
+      ($if (= lens 0) (%actor-row row idx i)
+        ($if (= lens 1) (%trail-row row idx i) (%recent-row row idx i)))))
+  ($define! %window-lines
+    ($lambda (rows idx i end lens width)
+      ($if (not? (< i end)) ()
+        ($let ((row (%row-at rows i)))
+          (cons (clip (%row-line lens row idx i) width)
+                (%window-lines rows idx (+ i 1) end lens width))))))
+  ($define! %outline-left-w
+    ($lambda (v width)
+      ($let* ((w ($if (< width 1) 1 width))
+              (o (outline-index-set (%outline v) (flow-view-index v))))
+        (join "\n"
+          (cons (clip (%header-line v) w)
+                (outline-lines o w 10))))))
+  ($define! flow-view-left-w
+    ($lambda (v width)
+      ($let* ((l (flow-view-lens v))
+              (w ($if (< width 1) 1 width)))
+        ($if (= l 4)
+          (%outline-left-w v w)
+          ($let* ((rows (%rows v))
+                  (idx (flow-view-index v))
+                  (n (length rows))
+                  (win (%window n idx))
+                  (start (car win))
+                  (end (cadr win))
+                  (head (%clip-lines
+                          (list (%header-line v)
+                                ($if (= l 0) %actor-header
+                                  ($if (= l 1) %trail-header %recent-header)))
+                          w))
+                  (body (%window-lines rows idx start end l w)))
+            (join "\n" (append head body)))))))
+
+  ; ---- detail pane ------------------------------------------------------
+
+  ($define! %act-line
+    ($lambda (row width)
+      (clip
+        (string-append "T" (pad (%t-T row) 3) " " (pad (%t-op row) 6) " "
+                       (%t-result row) "  " (%t-age row))
+        width)))
+  ($define! %act-lines
+    ($lambda (rows width)
+      ($if (null? rows) ()
+        (cons (%act-line (car rows) width) (%act-lines (cdr rows) width)))))
+  ($define! %actor-detail-lines
+    ($lambda (v r width)
+      ($if (null? r) (list "(no actor)")
+        ($let* ((trail (%keep-id (%trail v) (%a-id r)))
+                (total (length trail))
+                (shown (%take trail 80))
+                (lines
+                  (append
+                    (list
+                      (clip (string-append (%a-name r) " · " (%a-age r)) width)
+                      (clip (string-append "task     " (%a-task r)) width))
+                    ($if (equal? (%a-cwd r) "") ()
+                      (list (clip (string-append "cwd      " (%a-cwd r)) width)))
+                    ($if (equal? (%a-status r) "") ()
+                      (list (clip
+                        (string-append "status   " (%a-status r)
+                          ($if (equal? (%a-kind r) "") "" (string-append " · " (%a-kind r)))
+                          ($if (equal? (%a-model r) "") "" (string-append " · " (%a-model r))))
+                        width)))
+                    ($if (equal? (%a-session r) "") ()
+                      (list (clip
+                        (string-append "session  " (%a-session r)
+                          ($if (equal? (%a-window r) "") "" (string-append " · window " (%a-window r)))
+                          ($if (equal? (%a-block r) "") "" (string-append " · block " (%a-block r))))
+                        width)))
+                    (list (clip (string-append "locus    (actor " (%a-name r) ")") width)))))
+          ($if (= total 0)
+            lines
+            (append lines
+              (list "" (string-append "TRAIL · TIME · " (number->string total) " ROWS"))
+              (%act-lines shown width)))))))
+  ($define! %trail-detail-lines
+    ($lambda (v tr width)
+      ($if (null? tr) (list "(no trail row)")
+        ($let ((a (%find-actor (%actors v) (%t-id tr))))
+          (append
+            (list
+              (clip (string-append "act      T" (%t-T tr) " of " (%t-total tr) " · " (%t-op tr)) width)
+              (clip (string-append "result   " (%t-result tr)) width)
+              (clip (string-append "at       " (%t-clock tr) " · " (%t-age tr) " ago") width)
+              (clip (string-append "locus    (actor " (%t-actor tr) "#trail:" (%t-T tr) ")") width))
+            ($if (null? a) ()
+              (append
+                (list "" (clip (string-append "actor    " (%a-name a) " · " (%a-status a)) width)
+                      (clip (string-append "task     " (%a-task a)) width))
+                ($if (equal? (%a-cwd a) "") ()
+                  (list (clip (string-append "cwd      " (%a-cwd a)) width)))
+                (list (clip (string-append "block    " (%a-block a) " · " (%a-session a)) width)))))))))
+  ($define! %recent-detail-lines
+    ($lambda (r)
+      ($if (null? r) (list "(no row)")
+        ($let ((kind (%recent-kind r))
+               (clock (%recent-clock r)))
+          ($if (equal? kind "text")
+            (append (list (string-append "text  " clock))
+                    ($if (equal? (%recent-detail r) "") ()
+                      (list (%recent-detail r))))
+            (list (string-append kind "  " clock) (%recent-where r)))))))
+  ($define! %find-actor-name
+    ($lambda (actors name)
+      ($if (null? actors) ()
+        ($if (equal? (%a-name (car actors)) name) (car actors)
+          (%find-actor-name (cdr actors) name)))))
+  ($define! %place-members
+    ($lambda (actors kind name)
+      ($cond
+        ((equal? kind "session")
+         (filter ($lambda (r) (equal? (%a-session r) name)) actors))
+        ((equal? kind "window")
+         (filter ($lambda (r) (equal? (%a-window r) name)) actors))
+        (#t ()))))
+  ($define! %place-lines
+    ($lambda (rows width)
+      ($if (null? rows) ()
+        (cons (clip (string-append "  · " (%a-name (car rows)) "  "
+                                   (%a-age (car rows)) " " (%a-phase (car rows)))
+                    width)
+              (%place-lines (cdr rows) width)))))
+  ($define! %outline-detail-lines
+    ($lambda (v r width)
+      ($let* ((kind (%field r 1))
+              (name (%field r 2))
+              (note (%field r 3)))
+        ($if (equal? kind "actor")
+          ($let ((a (%find-actor-name (%actors v) name)))
+            ($if (null? a)
+              (list (clip (string-append "actor    " name) width))
+              (%actor-detail-lines v a width)))
+          (append
+            (list
+              (clip (string-append "kind     " kind) width)
+              (clip (string-append "name     " name) width)
+              (clip (string-append "note     " note) width)
+              (clip (string-append "locus    " (%field r 4)) width)
+              ""
+              (clip "ACTORS" width))
+            (%place-lines (%place-members (%actors v) kind name) width))))))
+  ($define! flow-view-right-w
+    ($lambda (v width)
+      ($let* ((r (flow-view-row v))
+              (l (flow-view-lens v))
+              (w ($if (< width 1) 1 width))
+              (lines ($cond
+                       ((= l 0) (%actor-detail-lines v r w))
+                       ((= l 1) (%trail-detail-lines v r w))
+                       ((= l 4) (%outline-detail-lines v r w))
+                       (#t (%recent-detail-lines r)))))
+        ($if (< width 1) ""
+          (join "\n" (%take (%clip-lines lines w) 300))))))
+  ($define! flow-view-invariant-w
+    ($lambda (v width)
+      ($let* ((l (flow-view-lens v))
+              (r (flow-view-row v))
+              (idx (flow-view-index v))
+              (n (flow-view-count v))
+              (pos (string-append (number->string (+ idx 1)) "/" (number->string n))))
+        ($if (< width 1) ""
+          (string-append
+            ($if (= l 0)
+              (string-append "actor " ($if (null? r) "-" (%a-name r)) " · place " pos)
+              ($if (= l 1)
+                (string-append "trail " ($if (null? r) "-" (%t-actor r))
+                               " T" ($if (null? r) "-" (%t-T r)) " · " pos)
+                (string-append "lens " (flow-view-lens-name v) " " pos)))
+            "\nREADS  Lisp form | value · MUD world | act · Wiki page | history")))))
+  ($define! flow-screen
+    ($lambda (actors shots clips trail lens index width)
+      ($let ((v (make-flow-view actors shots clips trail lens index)))
+        (list (flow-view-count v)
+              (flow-view-index v)
+              (flow-view-lens v)
+              (flow-view-lens-name v)
+              (flow-view-locus v)
+              (flow-view-text v)
+              (flow-view-left-w v width)
+              (flow-view-right-w v width)
+              (flow-view-invariant-w v width)))))
+)

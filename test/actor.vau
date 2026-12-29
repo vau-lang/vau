@@ -1,0 +1,68 @@
+; actor.vau checks: a vau actor keeps messages, calls tools, and stops.
+($let ()
+  ($define! tools
+    (list (llm-tool "lookup" "answer a value"
+            "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}}}")))
+  ($define! handlers
+    (list (cons "lookup"
+            ($lambda (args)
+              (string-append "value of " (cdr (assoc "name" args)))))))
+  ; First it asks for a tool; after that it answers with the last message.
+  ($define! script
+    ($let ((box (list #f)))
+      ($lambda (messages seen-tools)
+        ($if (not? (car box))
+          ($sequence
+            (set-car! box #t)
+            (list "" (list (list "c1" "lookup" "{\"name\":\"x\"}"))))
+          (list (string-append "got "
+                  (cadr (list-ref messages (- (length messages) 1))))
+            ())))))
+  ($define! a0 (make-vau-actor "be brief" "test-model"))
+  ($define! turned (vau-actor-turn a0 "find x" tools handlers script))
+  ($define! a1 (car turned))
+  ($define! reply (cadr turned))
+  ; A tool nobody handles is answered back to the model, not an error.
+  ($define! missing
+    ($let ((box (list #f)))
+      ($lambda (messages seen-tools)
+        ($if (not? (car box))
+          ($sequence
+            (set-car! box #t)
+            (list "" (list (list "c2" "nope" "{}"))))
+          (list (cadr (list-ref messages (- (length messages) 1))) ())))))
+  ; A model that never stops asking for tools ends at the round limit.
+  ($define! always
+    ($lambda (messages seen-tools)
+      (list "" (list (list "c3" "lookup" "{\"name\":\"y\"}")))))
+  ($define! plain
+    ($lambda (messages seen-tools) (list "hello" ())))
+  (list
+    (list ($quote starts)
+      (and? (vau-actor? a0)
+            (string=? (vau-actor-system a0) "be brief")
+            (string=? (vau-actor-model a0) "test-model")
+            (equal? (vau-actor-messages a0) (list (list "system" "be brief")))))
+    (list ($quote tool-round)
+      (and? (string=? reply "got value of x")
+            (string=? (vau-actor-reply a1) "got value of x")
+            (string=? (vau-actor-reply a0) "")
+            (equal? (vau-actor-messages a1)
+              (list (list "system" "be brief")
+                    (list "user" "find x")
+                    (list "assistant" ""
+                      (list (list "c1" "lookup" "{\"name\":\"x\"}")))
+                    (list "tool" "value of x" "c1")
+                    (list "assistant" "got value of x")))))
+    (list ($quote no-tools)
+      ($let ((t (vau-actor-turn a0 "hi" () () plain)))
+        (and? (string=? (cadr t) "hello")
+              (= (length (vau-actor-messages (car t))) 3))))
+    (list ($quote missing-tool)
+      ($let ((t (vau-actor-turn a0 "hi" () () missing)))
+        (and? (string=? (cadr t) "no tool named nope")
+              (equal? (list-ref (vau-actor-messages (car t)) 3)
+                (list "tool" "no tool named nope" "c2")))))
+    (list ($quote round-limit)
+      (string=? (cadr (vau-actor-turn a0 "loop" () () always 2))
+        "stopped: too many tool calls"))))

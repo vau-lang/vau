@@ -1,0 +1,190 @@
+; score.vau -- how well a chooser leads a reader to a planted bug.
+;
+; Guilt is computed, not marked by hand: a call is guilty when the correct
+; definition, given the same arguments, answers something else, and no call
+; under it is itself wrong.  (Shapiro's algorithmic debugging, 1982, calls it
+; the buggy node.)
+;
+; A chooser takes (calls k draw): every call of a run in the order they began,
+; how many it may pick, and a number for choosers that draw lots.  It answers
+; the calls it picks.  trees-fold keeps those and the way down to them.  A bug is
+; found when a guilty call has a line of its own in that picture; the cost is
+; how many lines the picture has.
+
+($define! same-outcome?
+  ($lambda (x y) (equal? x y)))
+
+; The outcome of a thunk: (value) or () when it does not return.
+($define! outcome
+  ($lambda (thunk)
+    (guard-dynamic-extent ()
+      ($lambda () (list (thunk)))
+      (list (list error-continuation ($lambda (#ignore divert) (apply divert ())))))))
+
+($define! bug-name car)
+($define! bug-about cadr)
+($define! bug-correct ($lambda (b) (append (caddr b) (list (list-ref b 4)))))
+($define! bug-broken
+  ($lambda (b)
+    ($let ((broken (cadddr b)))
+      (append
+        (map ($lambda (d) ($if (eq? (cadr d) (cadr broken)) broken d)) (caddr b))
+        (list (list-ref b 4))))))
+
+; ---- calls of a run --------------------------------------------------------
+($define! place-children cdddr)
+($define! place-io caddr)
+($define! call? ($lambda (x) ($if (null? (place-io x)) #f (pair? (car (place-io x))))))
+($define! places
+  ($lambda (xs rest)
+    ($if (null? xs) rest
+      (cons (car xs) (places (place-children (car xs)) (places (cdr xs) rest))))))
+($define! calls-of ($lambda (tree) (filter call? (places (place-children tree) ()))))
+; Two places are the same when they hold the same record.
+($define! in?
+  ($lambda (x xs)
+    ($if (null? xs) #f
+      ($if (eq? (place-io x) (place-io (car xs))) #t (in? x (cdr xs))))))
+
+; The guilty calls of a run, given an environment with the correct program.
+($define! guilty-calls
+  ($lambda (tree env)
+    ($define! wrong?
+      ($lambda (x)
+        (not? (same-outcome? (trees-returned x)
+          (outcome
+            ($lambda () (apply (eval (string->symbol (car x)) env) (trees-given x))))))))
+    ; Answers (any wrong at or under xs? . guilty).
+    ($define! look
+      ($lambda (xs wrong guilty)
+        ($if (null? xs) (cons wrong guilty)
+          ($let* ((under (look (place-children (car xs)) #f guilty))
+                  (here ($if (call? (car xs)) (wrong? (car xs)) #f)))
+            (look (cdr xs) ($or? wrong here (car under))
+              ($if ($and? here (not? (car under))) (cons (car xs) (cdr under))
+                (cdr under)))))))
+    (cdr (look (place-children tree) #f ()))))
+
+; A case is (name tree calls guilty).
+($define! make-case
+  ($lambda (b)
+    ($let ((env (make-kernel-standard-environment))
+           (tree (trees-ran (run-trees (bug-broken b)))))
+      (for-each ($lambda (d) (eval d env)) (caddr b))
+      (list (bug-name b) tree (calls-of tree) (guilty-calls tree env)))))
+($define! case-name car)
+($define! case-tree cadr)
+($define! case-calls caddr)
+($define! case-guilty cadddr)
+
+; (found? lines) for one picture.
+($define! try-chooser
+  ($lambda (c chooser k draw)
+    ($let* ((picked (chooser (case-calls c) k draw))
+            (shown (places (place-children
+                     (trees-fold ($lambda (x) (in? x picked)) (case-tree c))) ())))
+      (list (pair? (filter ($lambda (g) (in? g shown)) (case-guilty c)))
+            (length shown)))))
+
+; ---- the choosers ------------------------------------------------------------
+($define! take
+  ($lambda (n xs) ($if ($or? (=? n 0) (null? xs)) () (cons (car xs) (take (- n 1) (cdr xs))))))
+
+; Calls whose control did more than return.  It picks what it finds, not k.
+($define! by-marks ($lambda (calls #ignore #ignore) (filter trees-eventful? calls)))
+
+; k different calls, any as likely as another.
+($define! by-lot
+  ($lambda (calls k draw)
+    ($define! next ($lambda (seed) (mod (+ (* seed 16807) 11) 2147483647)))
+    ($define! without
+      ($lambda (n xs) ($if (=? n 0) (cdr xs) (cons (car xs) (without (- n 1) (cdr xs))))))
+    ($define! go
+      ($lambda (xs k seed)
+        ($if ($or? (=? k 0) (null? xs)) ()
+          ($let ((n (mod (div seed 1000) (length xs))))
+            (cons (list-ref xs n) (go (without n xs) (- k 1) (next seed)))))))
+    (go calls k (next (next (+ draw 1))))))
+
+; The calls that look least like others of the same name.  A call's look is the
+; kind of its answer, and whether that is less than, equal to, or more than the
+; first argument of the same kind: numbers by value, lists by length.  Its
+; score is the share of calls of its name that look the same; the lowest are
+; picked, earlier calls first.
+($define! kind
+  ($lambda (v)
+    ($cond (($or? (null? v) (pair? v)) ($quote list)) ((number? v) ($quote number))
+           ((boolean? v) ($if v ($quote true) ($quote false)))
+           ((symbol? v) ($quote symbol)) ((string? v) ($quote string)) (#t ($quote other)))))
+($define! size ($lambda (v) ($if (number? v) v (length v))))
+($define! look-of
+  ($lambda (x)
+    ($if (null? (trees-returned x)) ($quote (nothing))
+      ($let* ((v (car (trees-returned x))) (is (kind v))
+              (peers (filter ($lambda (a) (eq? (kind a) is)) (trees-given x))))
+        (list is
+          ($if ($or? (null? peers) (not? ($or? (eq? is ($quote list)) (eq? is ($quote number)))))
+            ($quote alone)
+            ($let ((a (size v)) (b (size (car peers))))
+              ($cond ((<? a b) ($quote less)) ((=? a b) ($quote equal)) (#t ($quote more))))))))))
+($define! by-look
+  ($lambda (calls k #ignore)
+    ($let* ((seen (map ($lambda (x) (list x (car x) (look-of x))) calls))
+            (count ($lambda (test) (length (filter test seen))))
+            (scored
+              (map
+                ($lambda ((x name look))
+                  (cons
+                    (/ (count ($lambda ((#ignore n l)) ($and? (equal? n name) (equal? l look))))
+                       (count ($lambda ((#ignore n #ignore)) (equal? n name))))
+                    x))
+                seen)))
+      ($define! insert
+        ($lambda (s l)
+          ($if (null? l) (list s)
+            ($if (<=? (car s) (car (car l))) (cons s l) (cons (car l) (insert s (cdr l)))))))
+      ($define! sorted ($lambda (l) ($if (null? l) () (insert (car l) (sorted (cdr l))))))
+      (map cdr (take k (sorted scored))))))
+
+; Two that bound the rest: picking nothing, and picking the guilty calls.
+($define! by-nothing ($lambda (#ignore #ignore #ignore) ()))
+
+; ---- asking --------------------------------------------------------------------
+; A judge who knows the correct program answers the questions of ask-next.
+; Answers (found? questions) for one bug.
+($define! right-call?
+  ($lambda (x env)
+    (same-outcome? (trees-returned x)
+      (outcome ($lambda () (apply (eval (string->symbol (car x)) env) (trees-given x)))))))
+($define! ask-judge
+  ($lambda (b)
+    ($let ((env (make-kernel-standard-environment)) (r (run-trees (bug-broken b))))
+      (for-each ($lambda (d) (eval d env)) (caddr b))
+      ($define! go
+        ($lambda (answers)
+          ($let (((kind . rest) (ask-next r answers)))
+            ($if (eq? kind ($quote ask))
+              (go (append answers
+                    (list ($if (right-call? (car rest) env) ($quote yes) ($quote no)))))
+              (list
+                ($and? (eq? kind ($quote found))
+                  (pair? (filter ($lambda (g) (eq? (car (place-io g)) (car (place-io (car rest)))))
+                           (guilty-calls (trees-ran r) env))))
+                (length answers))))))
+      (go ()))))
+; The same, asking from the top down: the calls under a wrong one, in order.
+($define! ask-down
+  ($lambda (b)
+    ($let ((env (make-kernel-standard-environment)) (r (run-trees (bug-broken b))))
+      (for-each ($lambda (d) (eval d env)) (caddr b))
+      ($define! under
+        ($lambda (xs)
+          ($if (null? xs) ()
+            (append ($if (call? (car xs)) (list (car xs)) (under (place-children (car xs))))
+                    (under (cdr xs))))))
+      ($define! go
+        ($lambda (xs n)
+          ($if (null? xs) n
+            ($if (right-call? (car xs) env) (go (cdr xs) (+ n 1))
+              (go (under (place-children (car xs))) (+ n 1))))))
+      (go (under (place-children (trees-ran r))) 0))))

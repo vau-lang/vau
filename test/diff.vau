@@ -1,0 +1,103 @@
+; diff.vau test: exact forward-mode differentiation of vau forms.
+; The gradient-reference row matches the minimal run already derived in
+; test/aeon.vau (p = w*z, energy = (p - target)^2, dE/dw = 2*(p - target)*z).
+
+($let ()
+  ($define! %energy
+    ($lambda (w z target)
+      ($let ((p (* w z)))
+        ($let ((d (- p target))) (* d d)))))
+
+  (list
+    (list ($quote dual-record)
+          ($let* ((d (make-dual 3/2 5))
+                  (r ($diff (* x x) x 3)))
+            (and? (dual? d)
+                  (= (dual-value d) 3/2)
+                  (= (dual-tangent d) 5)
+                  (not? (dual? 1))
+                  (dual? r)
+                  (= (dual-value r) 9)
+                  (= (dual-tangent r) 6))))
+
+    (list ($quote dual-arith)
+          ($let* ((a (make-dual 2 1))
+                  (b (make-dual 3 4))
+                  (s (dual+ a 5))
+                  (m (dual* a b))
+                  (q (dual/ a b))
+                  (n (dual- a b)))
+            (and? (= (dual-value s) 7) (= (dual-tangent s) 1)
+                  (= (dual-value m) 6) (= (dual-tangent m) 11)
+                  (= (dual-value q) 2/3)
+                  (= (dual-tangent q) -5/9)
+                  (= (dual-value n) -1)
+                  (= (dual-tangent n) -3))))
+
+    (list ($quote diff-expression)
+          (and? (= ($derivative (* x x) x 3) 6)
+                (= ($derivative (+ (* x x) (* 3 x)) x 2) 7)))
+
+    (list ($quote diff-lambda)
+          (and? (= ($derivative ($lambda (w) (* w w)) w 4) 8)
+                (= ($derivative ($lambda (w) (/ 1 w)) w 2) -1/4)))
+
+    (list ($quote diff-let)
+          (= ($derivative ($let ((p (* x 2))) (* p p)) x 3) 24))
+
+    (list ($quote gradient-lambda)
+          (and? (equal? ($gradient ($lambda (w z) (* w z)) ((w 3/2) (z 2)))
+                        (list 2 3/2))
+                (equal? ($gradient ($lambda (w z) (+ (* w w) (* z z)))
+                                   ((w 3) (z 4)))
+                        (list 6 8))))
+
+    (list ($quote gradient-reference)
+          ($let* ((w 3/2)
+                  (wv 3/2)
+                  (z 2)
+                  (target 1)
+                  (h 1/2)
+                  (p (* w z))
+                  (d (- p target))
+                  (analytic (* 2 d z))
+                  (reference
+                    (/ (- (%energy (+ w h) z target)
+                          (%energy (- w h) z target))
+                       (* 2 h)))
+                  (lib ($derivative ($lambda (w) (* (- (* w z) target)
+                                                    (- (* w z) target)))
+                                    w wv)))
+            (and? (= lib analytic)
+                  (= analytic reference))))
+
+    (list ($quote reverse-record)
+          ($let ((r ($reverse (* x x) ((x 3)))))
+            (and? (reverse? r)
+                  (= (reverse-value r) 9)
+                  (equal? (reverse-grads r) (list 6))
+                  (not? (reverse? (make-dual 1 2))))))
+
+    (list ($quote reverse-energy)
+          ($let ((r ($reverse
+                       (* (- (* w z) target) (- (* w z) target))
+                       ((w 3/2) (z 2) (target 1)))))
+            (and? (= (reverse-value r) 4)
+                  (equal? (reverse-grads r) (list 8 6 -4)))))
+
+    (list ($quote reverse-let)
+          ($let ((r ($reverse ($let ((p (* x 2))) (* p p)) ((x 3)))))
+            (and? (= (reverse-value r) 36)
+                  (equal? (reverse-grads r) (list 24)))))
+
+    (list ($quote reverse-lambda)
+          ($let ((r ($reverse ($lambda (w) (+ (* w w) (* 3 w)))
+                              ((w 2)))))
+            (and? (= (reverse-value r) 10)
+                  (equal? (reverse-grads r) (list 7)))))
+
+    (list ($quote reverse-forward-agree)
+          ($let ((r ($reverse ($lambda (w) (/ 1 w)) ((w 2)))))
+            (and? (= (reverse-value r) 1/2)
+                  (= (car (reverse-grads r))
+                     ($derivative ($lambda (w) (/ 1 w)) w 2)))))))

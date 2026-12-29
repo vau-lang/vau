@@ -1,0 +1,64 @@
+; errors.vau -- error objects over the error continuation.
+; Not in the report.  Loads beside core-self.vau and shares its helpers.
+
+($define! %error-tools (make-encapsulation-type))
+($define! %error-seal (car %error-tools))
+($define! %error1? (cadr %error-tools))
+($define! %error-open (caddr %error-tools))
+($define! %make-error-object
+  ($lambda (kind detail)
+    (%error-seal (list kind detail))))
+($define! %error-kind
+  ($lambda (x) (list-ref (%error-open x) 0)))
+($define! %error-detail
+  ($lambda (x) (list-ref (%error-open x) 1)))
+($define! %raise
+  ($lambda (kind detail)
+    (apply-continuation error-continuation
+      (list ($quote problem) kind detail))))
+($define! %normalize-error
+  ($lambda (x)
+    ($if (%error1? x)
+      x
+      ($if (pair? x)
+        ($if (eq? (car x) ($quote problem))
+          ($if (pair? (cdr x))
+            ($if (pair? (cddr x))
+              (%make-error-object (cadr x) (caddr x))
+              (%make-error-object ($quote error) (list x)))
+            (%make-error-object ($quote error) (list x)))
+          (%make-error-object ($quote error) (list x)))
+        (%make-error-object ($quote error) (list x))))))
+($define! error-object? ($lambda xs (%all? %error1? xs)))
+($define! %error-message
+  ($lambda (x)
+    ($let ((kind (%error-kind x)) (d (%error-detail x)))
+      ($if (eq? kind ($quote system-error))
+        ($if (pair? d) (car d) "")
+        ($if (null? d) "" (car d))))))
+($define! %error-irritants
+  ($lambda (x)
+    ($let ((kind (%error-kind x)) (d (%error-detail x)))
+      ($if (eq? kind ($quote system-error))
+        ($if (pair? d) ($if (pair? (cdr d)) (cadr d) ()) ())
+        ($if (null? d) () (cdr d))))))
+($define! error-object-message
+  ($lambda (x)
+    ($if (%error1? x) (%error-message x) (%fail))))
+($define! error-object-irritants
+  ($lambda (x)
+    ($if (%error1? x) (%error-irritants x) (%fail))))
+($define! %raise-system-rename
+  ($lambda (old new)
+    (apply-continuation system-error-continuation
+      (list ($quote problem) ($quote system-error)
+        (list "ENOENT"
+          (cons (list "rename" "ENOENT" old new) (list old new)))))))
+($define! with-error-handler
+  (wrap ($vau (thunk handler) env
+    (guard-dynamic-extent ()
+      ($lambda () (eval (list thunk) env))
+      (list (list error-continuation
+              ($lambda (e divert)
+                (apply divert
+                  (eval (list handler (%normalize-error e)) env)))))))))

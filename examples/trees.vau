@@ -1,0 +1,13 @@
+; f opens something and must close it.  g is written beside f, but runs under
+; it, and leaves early.  See both trees:  bin/vau trees examples/trees.vau
+($define! closed (list #f))
+($define! g
+  ($lambda (out) (apply-continuation out "left early")))
+($define! f
+  ($lambda (out)
+    (guard-dynamic-extent ()
+      ($lambda () (g out))
+      (list (list root-continuation
+              ($lambda (v #ignore) (set-car! closed #t) v))))))
+($define! r ($let/cc out (f out)))
+(list r (car closed))

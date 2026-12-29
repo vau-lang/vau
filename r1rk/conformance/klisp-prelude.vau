@@ -1,0 +1,123 @@
+; Compatibility bindings and fast check framework for the klisp corpus.
+; Loaded into the helper base environment before each corpus file.
+
+($define! error
+  ($lambda args
+    (%raise ($quote error) args)))
+
+($define! not-eq? ($lambda (x y) (not? (eq? x y))))
+($define! not-equal? ($lambda (x y) (not? (equal? x y))))
+($define! nonempty-mutable-string? mutable-string?)
+($define! $false-for-all?
+  ($vau (p . xs) denv
+    (apply and?
+      (map ($lambda (x) (not? (eval (list p x) denv))) xs))))
+($define! cartesian-product
+  ($lambda (xs ys)
+    (apply append
+      (map ($lambda (x) (map ($lambda (y) (list x y)) ys)) xs))))
+($define! $true-for-all-combinations?
+  ($vau (p xs ys) denv
+    (apply and?
+      (map ($lambda ((x y)) (eval (list p x y) denv))
+        (cartesian-product xs ys)))))
+($define! $false-for-all-combinations?
+  ($vau (p xs ys) denv
+    (apply and?
+      (map ($lambda ((x y)) (not? (eval (list p x y) denv)))
+        (cartesian-product xs ys)))))
+
+($define! %check-passed (list 0))
+($define! %check-failed (list 0))
+($define! %check-failures (list ()))
+
+($define! check-reset!
+  ($lambda ()
+    (set-car! %check-passed 0)
+    (set-car! %check-failed 0)
+    (set-car! %check-failures ())
+    #inert))
+
+($define! %check-inc!
+  ($lambda (cell)
+    (set-car! cell (+ (car cell) 1))
+    #inert))
+
+($define! check-report
+  ($lambda ()
+    ($let ((p (number->string (car %check-passed)))
+           (f (number->string (car %check-failed))))
+      ($let ((total (number->string (+ (car %check-passed) (car %check-failed)))))
+        (string-append "Tests Passed: "
+          (string-append p
+            (string-append "\nTests Failed: "
+              (string-append f
+                (string-append "\nTests Total: " total)))))))))
+
+($define! %prelude-check-try
+  ($lambda (thunk)
+    (guard-dynamic-extent ()
+      ($lambda () (cons #t (thunk)))
+      (list (list error-continuation
+        ($lambda (err divert)
+          (apply divert (cons #f err))))))))
+
+($define! $quote ($vau (x) #ignore x))
+
+($define! check-failures ($lambda () (car %check-failures)))
+
+($define! $check
+  ($vau (test? exp expected) denv
+    ($sequence
+      ($let ((tr (%prelude-check-try
+                   ($lambda ()
+                     ($let ((fn (eval test? denv))
+                            (want (eval expected denv))
+                            (got (eval exp denv)))
+                       ($if (apply fn (list got want)) #t #f))))))
+        ($if (car tr)
+          ($if (cdr tr)
+            (%check-inc! %check-passed)
+            ($sequence
+              (%check-inc! %check-failed)
+              (set-car! %check-failures
+                (cons (list ($quote fail) test? exp expected)
+                      (car %check-failures)))))
+          ($sequence
+            (%check-inc! %check-failed)
+            (set-car! %check-failures
+              (cons (list ($quote failure-error) test? exp expected (cdr tr))
+                    (car %check-failures))))))
+      #inert)))
+
+($define! $check-predicate
+  ($vau (x) denv
+    (eval (list $check eq? x #t) denv)))
+
+($define! $check-not-predicate
+  ($vau (x) denv
+    (eval (list $check eq? x #f) denv)))
+
+($define! $check-no-error
+  ($vau (x) denv
+    ($sequence
+      ($let ((tr (%prelude-check-try ($lambda () (eval x denv)))))
+        ($if (car tr)
+          (%check-inc! %check-passed)
+          ($sequence
+            (%check-inc! %check-failed)
+            (set-car! %check-failures
+              (cons (list ($quote no-error-failed) x) (car %check-failures))))))
+      #inert)))
+
+($define! $check-error
+  ($vau (exp) denv
+    ($sequence
+      ($let ((tr (%prelude-check-try ($lambda () (eval exp denv)))))
+        ($if (car tr)
+          ($sequence
+            (%check-inc! %check-failed)
+            (set-car! %check-failures
+              (cons (list ($quote expected-error) exp) (car %check-failures))))
+          (%check-inc! %check-passed)))
+      #inert)))

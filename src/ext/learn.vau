@@ -1,0 +1,347 @@
+; learn.vau -- persistent parameters, dense layers, and SGD over diff.vau tapes.
+; Plain tagged lists and mutable cells; parameter records are data, layers are
+; data, and training is tensor forward, $reverse backward, parameter update.
+
+($provide!
+ (make-parameter parameter? parameter-name parameter-value
+  parameter-grad parameter-set! parameter-grad-set!
+  zero-grad! dense layer? layer-forward sequential network-params
+  layer-form network-grad! sgd-step! train-step! train)
+
+  ($define! %bad ($lambda () (car 1)))
+
+  ; ---- parameter records: (parameter name value-cell grad-cell) ----
+
+  ($define! %param-counter (cons 0 ()))
+
+  ($define! %fresh-param-name
+    ($lambda ()
+      ($let ((n (+ (car %param-counter) 1)))
+        ($sequence
+          (set-car! %param-counter n)
+          (string->symbol (string-append "%p" (number->string n)))))))
+
+  ($define! parameter?
+    ($lambda (x)
+      ($if (pair? x)
+        ($if (eq? (car x) ($quote parameter))
+          ($if (finite-list? x) (equal? (length x) 4) #f)
+          #f)
+        #f)))
+
+  ($define! make-parameter
+    ($lambda args
+      ($let* ((one (null? (cdr args)))
+              (name ($if one (%fresh-param-name) (car args)))
+              (value ($if one (car args) (cadr args))))
+        (list ($quote parameter) name
+              (cons value ()) (cons 0 ())))))
+
+  ($define! parameter-name
+    ($lambda (p)
+      ($if (parameter? p) (list-ref p 1) (%bad))))
+
+  ($define! parameter-value
+    ($lambda (p)
+      ($if (parameter? p) (car (list-ref p 2)) (%bad))))
+
+  ($define! parameter-grad
+    ($lambda (p)
+      ($if (parameter? p) (car (list-ref p 3)) (%bad))))
+
+  ($define! parameter-set!
+    ($lambda (p v)
+      ($sequence (set-car! (list-ref p 2) v) #inert)))
+
+  ($define! parameter-grad-set!
+    ($lambda (p g)
+      ($sequence (set-car! (list-ref p 3) g) #inert)))
+
+  ; ---- small tensor helpers for concrete forward and optimizer ----
+
+  ($define! %vmap
+    ($lambda (f t)
+      ($if (pair? t)
+        (map ($lambda (x) (%vmap f x)) t)
+        (f t))))
+
+  ($define! %vzip
+    ($lambda (f a b)
+      ($if (pair? a)
+        ($if (pair? b)
+          (map ($lambda (x y) (%vzip f x y)) a b)
+          (map ($lambda (x) (%vzip f x b)) a))
+        ($if (pair? b)
+          (map ($lambda (y) (%vzip f a y)) b)
+          (f a b)))))
+
+  ($define! %vadd ($lambda (a b) (%vzip + a b)))
+  ($define! %vsub ($lambda (a b) (%vzip - a b)))
+  ($define! %vscale
+    ($lambda (k t) (%vmap ($lambda (x) (* k x)) t)))
+
+  ($define! %add-bias
+    ($lambda (a b)
+      ($if (pair? a)
+        ($if (pair? (car a))
+          (map ($lambda (row) (%vadd row b)) a)
+          (%vadd a b))
+        (%vadd a b))))
+
+  ; ---- layers: (dense w-param b-param activation), (sequential layers) ----
+
+  ($define! parameter-or-new
+    ($lambda (x)
+      ($if (parameter? x) x (make-parameter x))))
+
+  ($define! %zeros-list
+    ($lambda (n)
+      ($if (= n 0) () (cons 0 (%zeros-list (- n 1))))))
+
+  ; Starting weights for a layer given by its sizes: small, uneven, and the same
+  ; every time.  Zero, or any one value, would not do: units that start alike
+  ; get the same gradient, and between two zero layers it is zero for ever.
+  ($define! %next-seed ($lambda (s) (mod (* 16807 s) 2147483647)))
+  ; An odd number of 128ths, so never 0, over a bound on the square root of cols.
+  ($define! %root-bound
+    ($lambda (n k) ($if (<? (* k k) n) (%root-bound n (+ k 1)) k)))
+  ($define! %start-row
+    ($lambda (cols scale s)
+      ($if (= cols 0) (list s)
+        ($let* ((s (%next-seed s)) (rest (%start-row (- cols 1) scale s)))
+          (cons (car rest)
+            (cons (/ (- (* 2 (mod s 128)) 127) (* 128 scale)) (cdr rest)))))))
+  ($define! %start-rows
+    ($lambda (rows cols scale s)
+      ($if (= rows 0) ()
+        ($let ((row (%start-row cols scale s)))
+          (cons (cdr row) (%start-rows (- rows 1) cols scale (car row)))))))
+  ($define! %start-matrix
+    ($lambda (rows cols) (%start-rows rows cols (%root-bound cols 1) 1)))
+
+  ($define! dense
+    ($lambda args
+      ($if (number? (car args))
+        ($let* ((in (car args))
+                (out ($if (null? (cdr args)) 1 (cadr args)))
+                (act ($if (null? (cddr args))
+                       ($quote identity)
+                       (caddr args)))
+                (w (parameter-or-new (%start-matrix out in)))
+                (b (parameter-or-new (%zeros-list out))))
+          (list ($quote dense) w b act))
+        ($let* ((w (parameter-or-new (car args)))
+                (b (parameter-or-new (cadr args)))
+                (act ($if (null? (cddr args))
+                       ($quote identity)
+                       (caddr args))))
+          (list ($quote dense) w b act)))))
+
+  ($define! sequential
+    ($lambda (layers)
+      (list ($quote sequential) layers)))
+
+  ($define! layer?
+    ($lambda (x)
+      ($if (pair? x)
+        ($if (eq? (car x) ($quote dense)) #t
+          ($if (eq? (car x) ($quote sequential)) #t #f))
+        #f)))
+
+  ($define! %activation
+    ($lambda (act z)
+      ($cond
+        ((eq? act ($quote identity)) z)
+        ((eq? act ($quote relu)) (relu z))
+        ((eq? act ($quote sigmoid)) (sigmoid z))
+        ((eq? act ($quote tanh)) (tanh z))
+        ((eq? act ($quote softmax)) (softmax z))
+        ((symbol? act) z)
+        (#t (act z)))))
+
+  ($define! layer-forward
+    ($lambda (layer x)
+      ($cond
+        ((eq? (car layer) ($quote dense))
+         ($let* ((w (parameter-value (list-ref layer 1)))
+                 (b (parameter-value (list-ref layer 2)))
+                 (act (list-ref layer 3)))
+           (%activation act (%add-bias (matmul w x) b))))
+        ((eq? (car layer) ($quote sequential))
+         (%forward-list (list-ref layer 1) x))
+        (#t x))))
+
+  ($define! %forward-list
+    ($lambda (layers x)
+      ($if (null? layers) x
+        (%forward-list (cdr layers)
+          (layer-forward (car layers) x)))))
+
+  ($define! network-params
+    ($lambda (obj)
+      ($cond
+        ((eq? (car obj) ($quote dense))
+         (list (list-ref obj 1) (list-ref obj 2)))
+        ((eq? (car obj) ($quote sequential))
+         (%params-list (list-ref obj 1)))
+        ((parameter? obj) (list obj))
+        (#t ()))))
+
+  ($define! %params-list
+    ($lambda (layers)
+      ($if (null? layers) ()
+        (append (network-params (car layers))
+                (%params-list (cdr layers))))))
+
+  ($define! zero-grad!
+    ($lambda (x)
+      ($if (parameter? x)
+        ($sequence (parameter-grad-set! x 0) #inert)
+        ($if (pair? x)
+          ($sequence (%zero-grads x) #inert)
+          #inert))))
+
+  ($define! %zero-grads
+    ($lambda (xs)
+      ($if (null? xs) #inert
+        ($sequence (zero-grad! (car xs)) (%zero-grads (cdr xs))))))
+
+  ; ---- symbolic forward form for $reverse: parameters bind by name ----
+
+  ($define! %act-form
+    ($lambda (act core)
+      ($if (eq? act ($quote identity)) core
+        (list act core))))
+
+  ($define! layer-form
+    ($lambda (layer x-form)
+      ($cond
+        ((eq? (car layer) ($quote dense))
+         ($let* ((wn (parameter-name (list-ref layer 1)))
+                 (bn (parameter-name (list-ref layer 2)))
+                 (act (list-ref layer 3))
+                 (core (list ($quote matmul) wn x-form))
+                 (biased (list ($quote +) core bn)))
+           (%act-form act biased)))
+        ((eq? (car layer) ($quote sequential))
+         (%layers-form (list-ref layer 1) x-form))
+        (#t x-form))))
+
+  ($define! %layers-form
+    ($lambda (layers x-form)
+      ($if (null? layers) x-form
+        (%layers-form (cdr layers) (layer-form (car layers) x-form)))))
+
+  ($define! %make-bindings
+    ($lambda (params x y)
+      (append
+        (map ($lambda (p)
+               (list (parameter-name p)
+                     (list ($quote $quote) (parameter-value p))))
+             params)
+        (list
+          (list ($quote %ml-x) (list ($quote $quote) x))
+          (list ($quote %ml-y) (list ($quote $quote) y))))))
+
+  ($define! %assign-grads
+    ($lambda (ps gs)
+      ($if (null? ps) #inert
+        ($sequence
+          (parameter-grad-set! (car ps) (car gs))
+          (%assign-grads (cdr ps) (cdr gs))))))
+
+  ($define! %resolve-loss
+    ($lambda (op)
+      ($cond
+        ((eq? op ($quote categorical_cross_entropy)) ($quote cross-entropy))
+        ((eq? op ($quote mse_loss)) ($quote mse))
+        (#t op))))
+
+  ($define! network-grad!
+    ($lambda args
+      ($let* ((net (car args))
+              (x (cadr args))
+              (target (caddr args))
+              (loss-op (%resolve-loss
+                         ($if (null? (cdddr args))
+                           ($quote mse)
+                           (cadddr args))))
+              (params (network-params net))
+              (x-sym ($quote %ml-x))
+              (y-sym ($quote %ml-y))
+              (forward-form (layer-form net x-sym))
+              (loss-form (list loss-op forward-form y-sym))
+              (bindings (%make-bindings params x target))
+              (r (reverse-run loss-form bindings))
+              (grads (reverse-grads r)))
+        ($sequence
+          (%assign-grads params grads)
+          r))))
+
+  ; ---- optimizer ----
+
+  ($define! %sgd-one
+    ($lambda (p lr)
+      ($let* ((v (parameter-value p))
+              (g (parameter-grad p)))
+        ($if ($if (number? g) (= g 0) #f)
+          #inert
+          ($sequence
+            (parameter-set! p (%vsub v (%vscale lr g)))
+            #inert)))))
+
+  ($define! %sgd-list
+    ($lambda (ps lr)
+      ($if (null? ps) #inert
+        ($sequence
+          (sgd-step! (car ps) lr)
+          (%sgd-list (cdr ps) lr)))))
+
+  ($define! sgd-step!
+    ($lambda (params lr)
+      ($if (parameter? params)
+        (%sgd-one params lr)
+        ($if (pair? params)
+          ($sequence (%sgd-list params lr) #inert)
+          #inert))))
+
+  ($define! train-step!
+    ($lambda args
+      ($let* ((net (list-ref args 0))
+              (x (list-ref args 1))
+              (target (list-ref args 2))
+              (lr (list-ref args 3))
+              (loss-op ($if (> (length args) 4)
+                         (list-ref args 4)
+                         ($quote mse)))
+              (ps (network-params net)))
+        ($sequence
+          (zero-grad! ps)
+          (network-grad! net x target loss-op)
+          (sgd-step! ps lr)
+          #inert))))
+
+  ($define! %train-over
+    ($lambda (net xs ys lr loss-op)
+      ($if (null? xs) #inert
+        ($sequence
+          (train-step! net (car xs) (car ys) lr loss-op)
+          (%train-over net (cdr xs) (cdr ys) lr loss-op)))))
+
+  ; Exact weights and an exact rate stay exact, but between layers the fractions
+  ; grow several times longer at each step.  Give more than one layer an inexact
+  ; rate, such as 0.1.
+  ($define! train
+    ($lambda args
+      ($let* ((net (list-ref args 0))
+              (xs (list-ref args 1))
+              (ys (list-ref args 2))
+              (epochs (list-ref args 3))
+              (lr (list-ref args 4))
+              (loss-op ($if (> (length args) 5)
+                         (list-ref args 5)
+                         ($quote mse))))
+        ($if (= epochs 0) net
+          ($sequence
+            (%train-over net xs ys lr loss-op)
+            (train net xs ys (- epochs 1) lr loss-op)))))))

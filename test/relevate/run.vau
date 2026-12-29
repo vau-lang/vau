@@ -1,0 +1,57 @@
+; run.vau -- the scoreboard.  Run (a few minutes):
+;   bin/vau --raw --steps=Infinity test/relevate/run.vau
+; Found is how many bugs have a guilty call on a line of its own; lines is the
+; mean height of the picture.  Drawing lots is a mean over many draws.
+($let ()
+  ($import! (get-module "test/relevate/bugs.vau") bugs)
+  ($import! (get-module "test/relevate/score.vau")
+    make-case case-name case-calls case-guilty try-chooser by-marks by-lot by-look)
+  ($import! text-module join pad)
+
+  ($define! draws 40)
+  ($define! cases (map make-case bugs))
+  ($define! sum ($lambda (xs) (apply + xs)))
+  ($define! upto ($lambda (n) ($if (=? n 0) () (cons n (upto (- n 1))))))
+  ; Tenths, as text.
+  ($define! tenths
+    ($lambda (x)
+      ($let ((n (round (* x 10))))
+        (string-append (number->string (div n 10)) "." (number->string (mod n 10))))))
+  ; (share found, mean lines) of one chooser on one case.
+  ($define! mean
+    ($lambda (c chooser k times)
+      ($let ((tries (map ($lambda (d) (try-chooser c chooser k d)) (upto times))))
+        (list (/ (length (filter car tries)) times) (/ (sum (map cadr tries)) times)))))
+  ($define! row
+    ($lambda (name chooser k times)
+      ($let ((ms (map ($lambda (c) (mean c chooser k times)) cases)))
+        (list name ms))))
+  ($define! rows
+    (list (row "marks" by-marks 0 1)
+          (row "lot, 1" by-lot 1 draws) (row "look, 1" by-look 1 1)
+          (row "lot, 3" by-lot 3 draws) (row "look, 3" by-look 3 1)
+          (row "lot, 5" by-lot 5 draws) (row "look, 5" by-look 5 1)))
+  (join "\n"
+    (append
+      (list (string-append (pad "chooser" 10) (pad "found" 14) "lines"))
+      (map
+        ($lambda ((name ms))
+          (string-append (pad name 10)
+            (pad (string-append (tenths (sum (map car ms))) " of " (number->string (length ms))) 14)
+            (tenths (/ (sum (map cadr ms)) (length ms)))))
+        rows)
+      (list ""
+        (string-append (pad "bug" 24) (pad "calls" 7) (pad "guilty" 8)
+          (join " " (map ($lambda ((name #ignore)) (pad name 8)) rows))))
+      (map
+        ($lambda (n)
+          ($let ((c (list-ref cases n)))
+            (string-append (pad (symbol->string (case-name c)) 24)
+              (pad (number->string (length (case-calls c))) 7)
+              (pad (number->string (length (case-guilty c))) 8)
+              (join " "
+                (map ($lambda ((#ignore ms))
+                       (pad ($let ((s (car (list-ref ms n))))
+                              ($if (=? s 1) "yes" ($if (=? s 0) "-" (tenths s)))) 8))
+                     rows)))))
+        (reverse (map ($lambda (n) (- n 1)) (upto (length cases))))))))

@@ -1,0 +1,649 @@
+; entries.vau - sections 4 to 15 of the Vau Report, read from their sources.
+;
+; Nothing here states a fact about vau.  Each entry joins five records:
+;   the heading, page, and derivation in KERNEL-REPORT.vau
+;   the template and module in conformance/inventory.vau
+;   the probe in conformance/smoke-probes.vau, evaluated during the build
+;   the definition in src/kernel/core-self.vau
+;   or, for what the evaluator supplies, in src/kernel/self.vau
+; A record that is missing, or a probe that does not answer #t, stops the build.
+;
+; core-self.vau says a helper sits before the first entry that needs it, so an
+; entry owns every form up to the last one that defines a name of the entry.
+
+; ---- strings ---------------------------------------------------------------
+
+($define! %en-starts?
+  ($lambda (s prefix)
+    ($let ((n (string-length prefix)))
+      ($if (< (string-length s) n) #f (string=? (substring s 0 n) prefix)))))
+($define! %en-indent
+  ($lambda (s i n)
+    ($if (= i n) n
+      ($if (= (char->integer (string-ref s i)) 32) (%en-indent s (+ i 1) n) i))))
+($define! %en-trim
+  ($lambda (s)
+    ($let ((n (string-length s)))
+      (substring s (%en-indent s 0 n) n))))
+($define! %en-code
+  ($lambda (s) ($if (= (string-length s) 0) 0 (char->integer (string-ref s 0)))))
+($define! %en-digit? ($lambda (c) ($if (< c 48) #f (<= c 57))))
+; the index of the first character at or after i that ends a name
+($define! %en-name-end
+  ($lambda (s i n)
+    ($if (= i n) n
+      ($let ((c (char->integer (string-ref s i))))
+        ($if ($or? (= c 32) (= c 40) (= c 41)) i (%en-name-end s (+ i 1) n))))))
+($define! %en-name-at
+  ($lambda (s i) (substring s i (%en-name-end s i (string-length s)))))
+; the number written from i to n, or #f
+($define! %en-digits
+  ($lambda (s i n value)
+    ($if (= i n) value
+      ($let ((c (char->integer (string-ref s i))))
+        ($if (%en-digit? c) (%en-digits s (+ i 1) n (+ (* value 10) (- c 48))) #f)))))
+; an entry number: digits and points
+($define! %en-number-end
+  ($lambda (s i n)
+    ($if (= i n) n
+      ($let ((c (char->integer (string-ref s i))))
+        ($if ($or? (%en-digit? c) (= c 46)) (%en-number-end s (+ i 1) n) i)))))
+; parentheses left open after this line; comments do not count
+($define! %en-depth
+  ($lambda (cs d)
+    ($if (null? cs) d
+      ($let ((c (char->integer (car cs))))
+        ($if (= c 40) (%en-depth (cdr cs) (+ d 1))
+          ($if (= c 41) (%en-depth (cdr cs) (- d 1))
+            ($if (= c 59) d (%en-depth (cdr cs) d))))))))
+($define! %en-show
+  ($lambda (x)
+    ($let ((p (open-output-string)))
+      ($sequence (write x p) (get-output-string p)))))
+($define! %en-find
+  ($lambda (key records)
+    ($if (null? records) #f
+      ($if (string=? key (car (car records))) (car records)
+        (%en-find key (cdr records))))))
+($define! %en-has?
+  ($lambda (key names)
+    ($if (null? names) #f
+      ($if (string=? key (car names)) #t (%en-has? key (cdr names))))))
+($define! %en-stop
+  ($lambda (what name)
+    ($sequence (display (string-append "vau report: " what ": " name "\n")) (car name))))
+
+; ---- the Kernel Report -----------------------------------------------------
+; Walked from the end, since a page's number is on its last line.
+; Answers records (number title page line ...).
+
+($define! %en-unfeed
+  ($lambda (s)
+    ($if (= (%en-code s) 12) (substring s 1 (string-length s)) s)))
+($define! %en-page-line
+  ($lambda (s)
+    ($let ((n (string-length s)))
+      ($if (< n 20) #f
+        ($let ((i (%en-indent s 0 n)))
+          ($if ($or? (< i 20) (= i n) (> (- n i) 3)) #f
+            (%en-digits s i n 0)))))))
+($define! %en-heading
+  ($lambda (s)
+    ($if (not? (%en-digit? (%en-code s))) #f
+      ($let* ((n (string-length s)) (i (%en-number-end s 0 n)))
+        ($if (< (- n i) 3) #f
+          ($if (string=? (substring s i (+ i 2)) "  ")
+            (list (substring s 0 i) (%en-trim (substring s i n)))
+            #f))))))
+($define! %en-kernel-go
+  ($lambda (rev page body acc)
+    ($if (null? rev) acc
+      ($let* ((s (%en-unfeed (car rev))) (number (%en-page-line s)))
+        ($if (number? number)
+          (%en-kernel-go (cdr rev) number body acc)
+          ($let ((h (%en-heading s)))
+            ($if (pair? h)
+              (%en-kernel-go (cdr rev) page ()
+                (cons (list* (car h) (cadr h) page body) acc))
+              (%en-kernel-go (cdr rev) page (cons s body) acc))))))))
+($define! %en-report-lines
+  ($lambda (fields)
+    ($if (eq? (car (car fields)) ($quote lines)) (cadr (car fields))
+      (%en-report-lines (cdr fields)))))
+($define! %en-kernel-lines (%en-report-lines kernel-report))
+($define! %en-last-page
+  ($lambda (rev)
+    ($let ((n (%en-page-line (%en-unfeed (car rev)))))
+      ($if (number? n) n (%en-last-page (cdr rev))))))
+($define! kernel-page-count (%en-last-page (reverse %en-kernel-lines)))
+($define! %en-kernel (%en-kernel-go (reverse %en-kernel-lines) 0 () ()))
+
+; The code blocks right after "Derivation": prose after them ends the walk.
+($define! %en-code-start?
+  ($lambda (t) ($or? (%en-starts? t "($define!") (%en-starts? t "($provide!"))))
+($define! %en-take-block
+  ($lambda (lines depth acc)
+    ($if (null? lines) #f
+      ($let ((d (%en-depth (string->list (car lines)) depth)) (acc (cons (car lines) acc)))
+        ($if (<= d 0) (cons (reverse acc) (cdr lines))
+          (%en-take-block (cdr lines) d acc))))))
+($define! %en-blocks
+  ($lambda (lines acc)
+    ($if (null? lines) (reverse acc)
+      ($let ((t (%en-trim (car lines))))
+        ($if (%en-code-start? t)
+          ($let ((r (%en-take-block lines 0 ())))
+            ($if (pair? r) (%en-blocks (cdr r) (cons (car r) acc)) (reverse acc)))
+          ($if ($or? (null? acc) (string=? t ""))
+            (%en-blocks (cdr lines) acc)
+            (reverse acc)))))))
+($define! %en-derivation
+  ($lambda (body)
+    ($if (null? body) ()
+      ($if (string=? (%en-trim (car body)) "Derivation")
+        (%en-blocks (cdr body) ())
+        (%en-derivation (cdr body))))))
+
+; ---- vau source ------------------------------------------------------------
+; Items in order: (form name first-line text ...), (mark number), (note text ...).
+; "In self.vau: ..." notes only repeat what this join finds for itself.
+
+($define! %en-form-name
+  ($lambda (s)
+    ($if (%en-starts? s "($define! ") (%en-name-at s 10) "")))
+($define! %en-take-form
+  ($lambda (lines n acc)
+    ($if (null? lines) (list (reverse acc) lines n)
+      ($let ((c (%en-code (car lines))))
+        ($if ($or? (= c 0) (= c 40) (= c 59)) (list (reverse acc) lines n)
+          (%en-take-form (cdr lines) (+ n 1) (cons (car lines) acc)))))))
+($define! %en-take-note
+  ($lambda (lines n acc)
+    ($if (null? lines) (list (reverse acc) lines n)
+      ($let ((s (car lines)))
+        ($if ($and? (= (%en-code s) 59) (not? (%en-mark s)) (not? (%en-starts? s "; ====")))
+          (%en-take-note (cdr lines) (+ n 1)
+            (cons (%en-trim (substring s 1 (string-length s))) acc))
+          (list (reverse acc) lines n))))))
+; "; 6.4.1 append!" answers the number, any other line #f
+($define! %en-mark
+  ($lambda (s)
+    ($if (< (string-length s) 6) #f
+      ($if (not? (%en-digit? (char->integer (string-ref s 2)))) #f
+        ($let* ((n (string-length s)) (i (%en-number-end s 2 n)))
+          ($if (< (- i 2) 5) #f (substring s 2 i)))))))
+($define! %en-items
+  ($lambda (lines n acc)
+    ($if (null? lines) (reverse acc)
+      ($let* ((s (car lines)) (c (%en-code s)))
+        ($if (= c 40)
+          ($let ((r (%en-take-form (cdr lines) (+ n 1) (list s))))
+            (%en-items (cadr r) (caddr r)
+              (cons (list* ($quote form) (%en-form-name s) n (car r)) acc)))
+          ($if (= c 59)
+            ($let ((mark (%en-mark s)))
+              ($if (string? mark)
+                (%en-items (cdr lines) (+ n 1) (cons (list ($quote mark) mark) acc))
+                ($if (%en-starts? s "; ====")
+                  (%en-items (cdr lines) (+ n 1) (cons (list ($quote mark) "") acc))
+                  ($let ((r (%en-take-note lines n ())))
+                    (%en-items (cadr r) (caddr r)
+                      ($if (%en-starts? (car (car r)) "In self.vau") acc
+                        (cons (cons ($quote note) (car r)) acc)))))))
+            (%en-items (cdr lines) (+ n 1) acc)))))))
+
+; ---- the inventory ---------------------------------------------------------
+
+($define! %en-read-file
+  ($lambda (path)
+    ($let* ((p (open-input-file path)) (x (read p)))
+      ($sequence (close-input-file p) x))))
+($define! %en-inventory (%en-read-file "r1rk/conformance/inventory.vau"))
+($define! %en-probes
+  (map ($lambda (r) (list (cadr r) (cadddr r)))
+    (%en-read-file "r1rk/conformance/smoke-probes.vau")))
+($define! %en-modules
+  (map cdr (filter ($lambda (r) (eq? (car r) ($quote module))) %en-inventory)))
+($define! %en-bindings
+  (map cdr (filter ($lambda (r) (eq? (car r) ($quote binding))) %en-inventory)))
+; entries (number binding ...) in the order of the inventory
+($define! %en-group
+  ($lambda (bs acc)
+    ($if (null? bs) (reverse (map ($lambda (g) (cons (car g) (reverse (cdr g)))) acc))
+      ($let* ((b (car bs)) (number (caddr b)))
+        ($if ($and? (pair? acc) (string=? (car (car acc)) number))
+          (%en-group (cdr bs) (cons (list* number b (cdr (car acc))) (cdr acc)))
+          (%en-group (cdr bs) (cons (list number b) acc)))))))
+($define! %en-entries (%en-group %en-bindings ()))
+($define! %en-names-of
+  ($lambda (number)
+    ($let ((e (%en-find number %en-entries)))
+      ($if (pair? e) (map car (cdr e)) ()))))
+
+; ---- owners ----------------------------------------------------------------
+; (number item ...) for each marked entry of core-self.vau
+
+($define! %en-own
+  ($lambda (items number names pending mine acc)
+    ($if (null? items)
+      (reverse (cons (cons number (reverse (append pending mine))) acc))
+      ($let ((it (car items)))
+        ($if (eq? (car it) ($quote mark))
+          ($if (string=? (cadr it) "")
+            ; a new section: what is left belongs to the entry before it
+            (%en-own (cdr items) "" () () ()
+              (cons (cons number (reverse (append pending mine))) acc))
+            (%en-own (cdr items) (cadr it) (%en-names-of (cadr it)) pending ()
+              (cons (cons number (reverse mine)) acc)))
+          ($if ($and? (eq? (car it) ($quote form)) (%en-has? (cadr it) names))
+            (%en-own (cdr items) number names () (cons it (append pending mine)) acc)
+            (%en-own (cdr items) number names (cons it pending) mine acc)))))))
+($define! %en-core-items (%en-items core-lines 1 ()))
+($define! %en-owned (%en-own %en-core-items "" () () () ()))
+($define! %en-self-items (%en-items self-lines 1 ()))
+
+($define! %en-forms-named
+  ($lambda (name items)
+    (filter ($lambda (it)
+              ($if (eq? (car it) ($quote form)) (string=? (cadr it) name) #f))
+      items)))
+
+; ---- Shutt's derivations, run in vau ---------------------------------------
+; Each is evaluated in a fresh standard environment, as section 1.3.2 says it
+; may be, and then this repository's probe runs against it.
+; Answers none, same, or (differs why).
+
+($define! %en-eval-blocks
+  ($lambda (blocks env)
+    ($if (null? blocks) #inert
+      ($sequence
+        (eval (read (open-input-string (string->immutable-string
+                (apply string-append
+                  (map ($lambda (l) (string-append l "\n")) (car blocks))))))
+          env)
+        (%en-eval-blocks (cdr blocks) env)))))
+($define! %en-shutt
+  ($lambda (body names)
+    ($let ((blocks (%en-derivation body)))
+      ($if (null? blocks) ($quote none)
+        ($let ((env (make-kernel-standard-environment))
+               (ground (make-kernel-standard-environment)))
+          (with-error-handler
+            ($lambda ()
+              ($sequence
+                (%en-eval-blocks blocks env)
+                (%en-shutt-names names env ground)))
+            ($lambda (e)
+              (list ($quote differs)
+                (cons (error-object-message e) (error-object-irritants e))))))))))
+($define! %en-shutt-names
+  ($lambda (names env ground)
+    ($if (null? names) ($quote same)
+      ($let ((sym (string->symbol (car names))))
+        ($if (eq? (eval sym env) (eval sym ground))
+          (list ($quote differs) (list ($quote not-defined) sym))
+          ($if (eq? #t (eval (cadr (%en-find (car names) %en-probes)) env))
+            (%en-shutt-names (cdr names) env ground)
+            (list ($quote differs) (list ($quote probe) sym))))))))
+
+; ---- definitions in the evaluator ------------------------------------------
+
+; Primitives sit in one table in self.vau, one (cons ($quote NAME) ...) each.
+($define! %en-prim-head "    (cons ($quote ")
+($define! %en-dedent
+  ($lambda (s k)
+    ($let ((n (string-length s)))
+      (substring s ($let ((i (%en-indent s 0 n))) ($if (< i k) i k)) n))))
+($define! %en-prims-go
+  ($lambda (lines n now acc)
+    ($if (null? lines) (%en-prim-close now acc)
+      ($let ((s (car lines)))
+        ($if (%en-starts? s %en-prim-head)
+          (%en-prims-go (cdr lines) (+ n 1)
+            (list (%en-dedent s 4) n (%en-name-at s (string-length %en-prim-head)))
+            (%en-prim-close now acc))
+          (%en-prims-go (cdr lines) (+ n 1)
+            ($if (null? now) () (cons (%en-dedent s 4) now)) acc))))))
+; now holds the lines so far, last first, then the line number and the name
+($define! %en-prim-close
+  ($lambda (now acc)
+    ($if (null? now) acc
+      ($let ((r (reverse now)))
+        (cons (list* (car r) (cadr r) (cddr r)) acc)))))
+($define! %en-prims
+  ($let ((it (car (%en-forms-named "%prim-list" %en-self-items))))
+    (%en-prims-go (cdddr it) (caddr it) () ())))
+
+; What the evaluator does itself: a clause of %apply-primop, or a function.
+($define! %en-inside
+  ($quote
+    (("$if" clause "%k-if") ("$vau" clause "%k-vau")
+     ("$define!" clause "%k-define") ("$lambda" clause "%k-lambda-op")
+     ("$sequence" form "%eval-seq") ("$cond" form "%cond-op-go")
+     ("$and?" form "%and-op-go") ("$or?" form "%or-op-go")
+     ("$let" form "%let-op-go") ("$let*" form "%let*-op-go")
+     ("$letrec" form "%apply-letrec-op") ("$letrec*" form "%apply-letrec*-op")
+     ("$let-redirect" form "%apply-let-redirect-op"))))
+($define! %en-clause-go
+  ($lambda (lines n head)
+    ($if (null? lines) (%en-stop "no clause in the evaluator" head)
+      ($if (%en-starts? (%en-trim (car lines)) head)
+        ($let ((k (%en-indent (cadr lines) 0 (string-length (cadr lines)))))
+          (cons (+ n 1)
+            (map ($lambda (s) (%en-dedent s k))
+              (car (%en-take-block (cdr lines) 0 ())))))
+        (%en-clause-go (cdr lines) (+ n 1) head)))))
+($define! %en-self-form
+  ($lambda (name)
+    ($let ((hits (%en-forms-named name %en-self-items)))
+      ($if (null? hits) () (list (cddr (car hits)))))))
+; a primitive that only calls a %prim- function is shown with that function
+($define! %en-helper-in
+  ($lambda (s i n)
+    ($if (< (- n i) 6) #f
+      ($if (string=? (substring s i (+ i 6)) "%prim-") (%en-name-at s i)
+        (%en-helper-in s (+ i 1) n)))))
+($define! %en-helpers
+  ($lambda (lines)
+    ($if (null? lines) ()
+      ($let ((h (%en-helper-in (car lines) 0 (string-length (car lines)))))
+        ($if (string? h) (%en-self-form h) (%en-helpers (cdr lines)))))))
+; pieces (line text ...) of self.vau for one name, or ()
+($define! %en-evaluator
+  ($lambda (name)
+    ($let ((in (%en-find name %en-inside)) (prim (%en-find name %en-prims)))
+      ($if (pair? in)
+        ($if (eq? (cadr in) ($quote clause))
+          ($let ((it (car (%en-forms-named "%apply-primop" %en-self-items))))
+            (list (%en-clause-go (cdddr it) (caddr it)
+                    (string-append "($if (eq? name " (caddr in) ")"))))
+          (%en-self-form (caddr in)))
+        ($if (pair? prim)
+          (cons (cdr prim) (%en-helpers (cddr prim)))
+          (%en-self-form name))))))
+
+; ---- where each binding is defined -----------------------------------------
+
+($define! %en-owner-go
+  ($lambda (name owned)
+    ($if (null? owned) #f
+      ($if ($and? (not? (string=? (car (car owned)) ""))
+                  (pair? (%en-forms-named name (cdr (car owned)))))
+        (car (car owned))
+        (%en-owner-go name (cdr owned))))))
+($define! %en-in-evaluator?
+  ($lambda (name)
+    ($or? (pair? (%en-find name %en-inside))
+          (not? (string? (%en-owner-go name %en-owned))))))
+($define! %en-count
+  ($lambda (p xs) (length (filter p xs))))
+
+; ---- examples --------------------------------------------------------------
+; A probe is a conjunction.  Each part is printed in the form of section 1.3.6,
+; and what stands after the arrow is what vau answered in this build.
+
+; An expression as lines: whole if it fits, or else each operand on a line of
+; its own, two spaces in.  An operand that fits beside the operator stays there.
+($define! %en-ex-cols 64)
+($define! %en-spaces
+  ($lambda (n) ($if (= n 0) "" (string-append " " (%en-spaces (- n 1))))))
+($define! %en-close
+  ($lambda (lines)
+    ($if (null? (cdr lines)) (list (string-append (car lines) ")"))
+      (cons (car lines) (%en-close (cdr lines))))))
+($define! %en-pretty
+  ($lambda (x in)
+    ($let ((whole (string-append (%en-spaces in) (%en-show x))))
+      ($if ($or? (<= (string-length whole) %en-ex-cols) (not? (pair? x))
+                 (not? (finite-list? x)))
+        (list whole)
+        ($let ((head (string-append (%en-spaces in) "(")))
+          ($if (pair? (car x))
+            ; a list of bindings, or a combination whose operator is long
+            ($let ((first (%en-pretty (car x) (+ in 1))))
+              (%en-close
+                (append
+                  (cons (string-append head
+                          (substring (car first) (+ in 1) (string-length (car first))))
+                    (cdr first))
+                  (%en-pretty-rest (cdr x) (+ in 1)))))
+            ($let* ((start (string-append head (%en-show (car x))))
+                    (beside ($if (pair? (cdr x))
+                              (string-append start " " (%en-show (cadr x))) start)))
+              (%en-close
+                ($if ($and? (pair? (cdr x)) (<= (string-length beside) %en-ex-cols))
+                  (cons beside (%en-pretty-rest (cddr x) (+ in 2)))
+                  (cons start (%en-pretty-rest (cdr x) (+ in 2))))))))))))
+($define! %en-pretty-rest
+  ($lambda (xs in)
+    ($if (null? xs) ()
+      (append (%en-pretty (car xs) in) (%en-pretty-rest (cdr xs) in)))))
+
+($define! %en-ex
+  ($lambda (part env)
+    ($let ((x ($if ($and? (pair? part) (pair? (cdr part)))
+                ($if (eq? (car part) ($quote not?)) (cadr part)
+                  ($if ($and? ($or? (eq? (car part) ($quote equal?))
+                                    (eq? (car part) ($quote =?)))
+                              (= (length part) 3))
+                    (cadr part)
+                    part))
+                part)))
+      (list ($quote ex) (%en-pretty x 0) (%en-show (eval x env))))))
+($define! %en-parts
+  ($lambda (probe)
+    ($if ($or? (eq? (car probe) ($quote and?)) (eq? (car probe) ($quote $and?)))
+      (cdr probe)
+      (list probe))))
+($define! %en-examples
+  ($lambda (names)
+    ($if (null? names) ()
+      ($let ((r (%en-find (car names) %en-probes)))
+        ($if (not? (pair? r)) (%en-stop "no probe" (car names))
+          ($let ((env (make-kernel-standard-environment)))
+            ($if (eq? #t (eval (cadr r) env))
+              (append (map ($lambda (part) (%en-ex part env)) (%en-parts (cadr r)))
+                (%en-examples (cdr names)))
+              (%en-stop "probe did not answer #t" (car names)))))))))
+
+; ---- entries as blocks -----------------------------------------------------
+
+($define! %en-core-path "src/kernel/core-self.vau")
+($define! %en-self-path "src/kernel/self.vau")
+($define! %en-src ($lambda (lines) (cons ($quote src) lines)))
+($define! %en-join
+  ($lambda (strings between)
+    ($if (null? (cdr strings)) (car strings)
+      (string-append (car strings) between (%en-join (cdr strings) between)))))
+($define! %en-item-block
+  ($lambda (it)
+    ($if (eq? (car it) ($quote note))
+      (list ($quote p) (list 1 11 (%lay-esc (%en-join (cdr it) " "))))
+      (%en-src (cdddr it)))))
+; the line of the first form in the list
+($define! %en-first-line
+  ($lambda (items)
+    ($if (eq? (car (car items)) ($quote form)) (caddr (car items))
+      (%en-first-line (cdr items)))))
+($define! %en-place
+  ($lambda (path line)
+    (list (list 4 9 path) (list 1 10 (string-append ", line " (number->string line))))))
+
+; definitions for the names of an entry that core-self.vau does not mark there
+($define! %en-elsewhere
+  ($lambda (names number)
+    ($if (null? names) ()
+      ($let* ((name (car names)) (owner (%en-owner-go name %en-owned))
+              (first (%en-first-entry name %en-entries)))
+        ($if ($and? (string? owner) (not? (string=? owner number)))
+          (cons (%en-see name owner) (%en-elsewhere (cdr names) number))
+          ($if (not? (string=? first number))
+            (cons (%en-see name first) (%en-elsewhere (cdr names) number))
+            ($let ((pieces (%en-evaluator name)))
+              ($if (null? pieces) (%en-stop "no definition" name)
+                (append
+                  (cons (list* ($quote fine) (%en-place %en-self-path (car (car pieces))))
+                    (map ($lambda (pc) (%en-src (cdr pc))) pieces))
+                  (%en-elsewhere (cdr names) number))))))))))
+($define! %en-first-entry
+  ($lambda (name es)
+    ($if (%en-has? name (map car (cdr (car es)))) (car (car es))
+      (%en-first-entry name (cdr es)))))
+($define! %en-see
+  ($lambda (name number)
+    (list ($quote fine) (list 4 9 name)
+      (list 1 10 (string-append " has one definition, given at " number ".")))))
+($define! %en-inside-pieces
+  ($lambda (names)
+    ($if (null? names) ()
+      ($if (pair? (%en-find (car names) %en-inside))
+        ($let ((pieces (%en-evaluator (car names))))
+          (append
+            (cons (list* ($quote fine) (%en-place %en-self-path (car (car pieces))))
+              (map ($lambda (pc) (%en-src (cdr pc))) pieces))
+            (%en-inside-pieces (cdr names))))
+        (%en-inside-pieces (cdr names))))))
+
+($define! %en-definition
+  ($lambda (number names)
+    ($let ((mine (%en-find number %en-owned)))
+      ($if ($and? (pair? mine) (pair? (%en-forms-of (cdr mine))))
+        ($let ((missing (filter ($lambda (n) (null? (%en-forms-named n (cdr mine)))) names)))
+          (append
+            (cons (list* ($quote fine) (%en-place %en-core-path (%en-first-line (cdr mine))))
+              (map %en-item-block (cdr mine)))
+            (append (%en-inside-pieces names) (%en-elsewhere missing number))))
+        (%en-elsewhere names number)))))
+($define! %en-forms-of
+  ($lambda (items) (filter ($lambda (it) (eq? (car it) ($quote form))) items)))
+
+($define! %en-verdict
+  ($lambda (number result)
+    ($if (eq? result ($quote none)) ()
+      (list
+        ($if (eq? result ($quote same))
+          ($quote (fine (1 10 "The Kernel Report's derivation, evaluated in vau, passes the same probe.")))
+          ($let ((note (%en-find number vau-derivation-notes)))
+            ($if (pair? note) (cons ($quote fine) (cdr note))
+              (%en-stop "a derivation differs and has no note" number))))))))
+
+; One record per entry: (number title page names kind shutt-result bindings)
+($define! %en-record
+  ($lambda (e)
+    ($let ((k (%en-find (car e) %en-kernel)) (names (map car (cdr e))))
+      ($if (not? (pair? k)) (%en-stop "no heading in the Kernel Report" (car e))
+        (list (car e) (cadr k) (caddr k) names
+          ($if (cadddr (cdr (cadr e))) "Primitive" "Library")
+          (%en-shutt (cdddr k) names)
+          (cdr e))))))
+($define! %en-constants (cdr (%en-find "3.x" %en-entries)))
+($define! %en-records
+  (map %en-record (filter ($lambda (e) (not? (string=? (car e) "3.x"))) %en-entries)))
+($define! %en-shutt-of ($lambda (r) (list-ref r 5)))
+
+($define! %en-entry-blocks
+  ($lambda (r)
+    ($let ((number (car r)) (names (cadddr r)) (bs (list-ref r 6)))
+      (cons (list ($quote h3) number (%lay-esc (cadr r)))
+        (append
+          ($if (> (length bs) 8) ()
+            (map ($lambda (b) (list ($quote template) (list-ref b 5))) bs))
+          (cons (list ($quote fine)
+                  (list 1 10 (string-append (list-ref r 4) " in the Kernel Report, page "
+                    (number->string (caddr r)) ".")))
+            (append (%en-definition number names)
+              (append (%en-examples names)
+                (append (%en-verdict number (%en-shutt-of r))
+                  ($let ((note (%en-find number vau-entry-notes)))
+                    ($if (pair? note) (list (cons ($quote p) (cdr note))) ())))))))))))
+
+; the part of an entry number before its last point, or its last but one
+($define! %en-cut
+  ($lambda (s i points)
+    ($if (= i (string-length s)) s
+      ($if (= (char->integer (string-ref s i)) 46)
+        ($if (= points 1) (substring s 0 i) (%en-cut s (+ i 1) (- points 1)))
+        (%en-cut s (+ i 1) points)))))
+($define! %en-head
+  ($lambda (tag number)
+    (list tag (string-append number " " (%lay-esc (cadr (%en-find number %en-kernel)))))))
+($define! %en-chapters
+  ($lambda (rs chapter section)
+    ($if (null? rs) ()
+      ($let* ((number (car (car rs))) (c (%en-cut number 0 1)) (s (%en-cut number 0 2)))
+        (append
+          ($if (string=? c chapter) ()
+            (append (%en-gap chapter c) (list (%en-head ($quote h1) c))))
+          (append
+            ($if (string=? s section) () (list (%en-head ($quote h2) s)))
+            (append (%en-entry-blocks (car rs))
+              (%en-chapters (cdr rs) c s))))))))
+; a section of the Kernel Report with no entries still has its heading here
+($define! %en-gap
+  ($lambda (from to)
+    ($if (string=? from "") ()
+      ($let ((next (number->string (+ (%en-digits from 0 (string-length from) 0) 1))))
+        ($if (string=? next to) ()
+          (cons (%en-head ($quote h1) next)
+            (append (cdr (%en-find next vau-empty-sections)) (%en-gap next to))))))))
+
+($define! %en-before
+  (apply append (map cdr (filter ($lambda (o) (string=? (car o) "")) %en-owned))))
+
+; ---- facts for the prose ---------------------------------------------------
+; A run in vau-report.vau whose text is a symbol is filled from this list.
+
+($define! %en-num ($lambda (n) (number->string n)))
+($define! %en-derived (filter ($lambda (r) (not? (eq? (%en-shutt-of r) ($quote none)))) %en-records))
+($define! %en-primitive? ($lambda (b) (cadddr (cdr b))))
+($define! %en-klisp
+  ; (counts (key n) ...) at the head of the klisp record
+  ($let ((counts (cdr (car (%en-read-file "r1rk/conformance/klisp-baseline.vau")))))
+    ($lambda (key) (%en-num (cadr (assq key counts))))))
+($define! %en-real-bindings (apply append (map ($lambda (r) (list-ref r 6)) %en-records)))
+($define! vau-facts
+  (list
+    (cons ($quote klisp-checks) (%en-klisp ($quote checks)))
+    (cons ($quote klisp-passed) (%en-klisp ($quote passed)))
+    (cons ($quote klisp-core) (%en-klisp ($quote core-failures)))
+    (cons ($quote klisp-budget) (%en-klisp ($quote form-budget)))
+    (cons ($quote date) report-date)
+    (cons ($quote kernel-pages) (%en-num kernel-page-count))
+    (cons ($quote bindings) (%en-num (length %en-bindings)))
+    (cons ($quote modules) (%en-num (length %en-modules)))
+    (cons ($quote entries) (%en-num (length %en-records)))
+    (cons ($quote derivations) (%en-num (length %en-derived)))
+    (cons ($quote derivations-same)
+      (%en-num (%en-count ($lambda (r) (eq? (%en-shutt-of r) ($quote same))) %en-derived)))
+    (cons ($quote library-inside)
+      (%en-num (%en-count ($lambda (b) ($if (%en-primitive? b) #f (%en-in-evaluator? (car b))))
+        %en-real-bindings)))
+    (cons ($quote primitive-derived)
+      (%en-num (%en-count ($lambda (b) ($if (%en-primitive? b) (not? (%en-in-evaluator? (car b))) #f))
+        %en-real-bindings)))))
+($define! %en-fill-run
+  ($lambda (run)
+    ($if (symbol? (caddr run))
+      ($let ((f (assq (caddr run) vau-facts)))
+        ($if (pair? f) (list (car run) (cadr run) (cdr f))
+          (%en-stop "no such fact" (symbol->string (caddr run)))))
+      run)))
+($define! %en-fill
+  ($lambda (block)
+    ($if ($and? (pair? (cdr block)) (pair? (cadr block)))
+      (cons (car block) (map %en-fill-run (cdr block)))
+      ($if (eq? (car block) ($quote center))
+        (cons (car block) (%en-fill-run (cdr block)))
+        block))))
+; (constants), (before), and (evaluator) stand for blocks made here
+($define! %en-expand
+  ($lambda (blocks)
+    ($if (null? blocks) ()
+      ($let ((tag (car (car blocks))) (rest (%en-expand (cdr blocks))))
+        ($if (eq? tag ($quote constants))
+          (append (%en-examples (map car %en-constants)) rest)
+          ($if (eq? tag ($quote before))
+            (append (map %en-item-block %en-before) rest)
+            ($if (eq? tag ($quote evaluator))
+              (cons (%en-src (cdddr (car (%en-forms-named "%ev" %en-self-items)))) rest)
+              (cons (%en-fill (car blocks)) rest))))))))

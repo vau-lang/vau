@@ -1,0 +1,54 @@
+; traces.vau -- sections, traces, and holonomy.
+; Not in the report.  Loads beside core-self.vau and shares its helpers.
+
+($define! %section-tools (make-encapsulation-type))
+($define! %section-seal (car %section-tools))
+($define! %section1? (cadr %section-tools))
+($define! %section-open (caddr %section-tools))
+($define! make-section
+  ($lambda (address form env m port)
+    ($if (environment? env)
+      (%section-seal (list address form env m port))
+      (%fail))))
+($define! section? ($lambda xs (%all? %section1? xs)))
+($define! section-address ($lambda (s) (list-ref (%section-open s) 0)))
+($define! section-form ($lambda (s) (list-ref (%section-open s) 1)))
+($define! section-env ($lambda (s) (list-ref (%section-open s) 2)))
+($define! section-m ($lambda (s) (list-ref (%section-open s) 3)))
+($define! section-port ($lambda (s) (list-ref (%section-open s) 4)))
+($define! %trace-tools (make-encapsulation-type))
+($define! %trace-seal (car %trace-tools))
+($define! %trace1? (cadr %trace-tools))
+($define! %trace-open (caddr %trace-tools))
+($define! make-trace
+  ($lambda (op form result)
+    (%trace-seal (list op form result))))
+($define! trace? ($lambda xs (%all? %trace1? xs)))
+($define! trace-op ($lambda (t) (list-ref (%trace-open t) 0)))
+($define! trace-form ($lambda (t) (list-ref (%trace-open t) 1)))
+($define! trace-result ($lambda (t) (list-ref (%trace-open t) 2)))
+; A traced move: evaluate a raw form in the dynamic environment and record
+; (op form result) as a trace. The evaluator supplies every field.
+($define! $traced
+  ($vau (form) env
+    (make-trace
+      ($if (pair? form) (car form) form)
+      form
+      (eval form env))))
+
+($define! %last
+  ($lambda (xs)
+    ($if (null? (cdr xs)) (car xs) (%last (cdr xs)))))
+($define! %result-of
+  ($lambda (t) (trace-result t)))
+($define! %holonomy
+  ($lambda (start end)
+    ($if (eq? start end) ($quote zero) ($quote moved))))
+($define! section-period ($lambda (section) (section-m section)))
+($define! section-holonomy ($lambda (start end) (%holonomy start end)))
+($define! section-closed-holonomy
+  ($lambda (traces)
+    ($if (null? traces) ($quote zero)
+      ($if (null? (cdr traces)) ($quote zero)
+        (%holonomy (%result-of (car traces))
+                   (%result-of (%last traces)))))))

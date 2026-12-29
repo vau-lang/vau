@@ -1,0 +1,39 @@
+; turns.vau - the turns taken on the Kernel Report, oldest first.  Data, read by
+; turn.vau; turn-page.vau writes the report's entries from it.
+;
+; (turn NUMBER NAME FIELD ...), where the fields are
+;   requires    what the entry needs, from the Kernel Report
+;   compromise  where vau gave way
+;   misstep     the earlier step that caused it
+;   file, was, now   the correction
+;   motive      the principle that decides it
+;   then        what the correction made possible, and its answer
+;   evidence    what was run, and what it showed, when the turn was taken
+;   check       true when Shutt's own derivation works; run again on every reading
+;   answer      waiting, accepted, or declined: the person's
+; A turn that found no misstep has finding in place of the compromise, the misstep,
+; and the correction, and has no answer, since nothing was asked.
+((turn "15.2.3" "get-module"
+  (requires "Shutt builds get-module from load. He makes a fresh environment, evaluates (load filename) in it, and returns it. So load must define names in the environment it is called from.")
+  (compromise "Run in vau, his get-module returns an environment without the module's names. vau hid this by building get-module a second way, without load.")
+  (misstep "load (15.2.2). Called with a file name alone, it evaluated the file in its own private environment, and the names were lost when it returned.")
+  (file "src/kernel/core-self.vau")
+  (was "($define! load\n  ($lambda args\n    ...\n        (%load-file #f (car args) (get-current-environment))")
+  (now "($define! load\n  (wrap ($vau args env\n    ...\n        (%load-file #f (car args) env)")
+  (motive "0.1.1: a compromise is a sign of an earlier misstep, so correct that step. The Kernel Report leaves 15.2.2 as a bare heading, so this derivation is the main evidence of what load must do.")
+  (then "With load corrected, the second get-module was not needed. get-module is now built from load as Shutt builds it, with an optional capability passed on to load, and the two helpers of the old one are gone. This was accepted too.")
+  (evidence "In a copy of vau with the correction, Shutt's get-module ran as printed. Conformance stayed at 210 of 210, and all 37 suites passed, for load and again for get-module.")
+  (check ($sequence
+    (call-with-output-file "/tmp/vau-turn-module.txt"
+      ($lambda (p) (write ($quote ($define! turn-x 43)) p)))
+    (eq? 43 (eval ($quote turn-x) (get-module "/tmp/vau-turn-module.txt")))))
+  (answer accepted))
+ (turn "5.4.2" "caar, cadr, ... cddddr"
+  (requires "Twenty-eight applicatives, each a composition of car and cdr, up to four deep.")
+  (finding "No misstep. Shutt prints the first two definitions and the last, with dots for the other twenty-five. The loop stopped at the dots and reported the rest as missing.")
+  (motive "Definitions the report leaves out are not a compromise in vau. vau defines all twenty-eight by composition, the first of the two ways Shutt gives.")
+  (evidence "The definitions he prints agree with vau's, and vau's twenty-eight pass the conformance probes.")
+  (check ($let ((t (list (list 1 2) 3 4 5 6))
+                (last ($lambda ((#ignore #ignore #ignore #ignore . x)) x)))
+    ($and? (equal? (caar t) 1) (equal? (cadr t) 3)
+           (equal? (last t) (list 6)) (equal? (cddddr t) (last t)))))))

@@ -1,0 +1,313 @@
+; card.vau -- one call turned over: its definition, given its arguments.
+;
+; The tree says that (sort (9 7 1)) answered (1 7 9).  Its card says what sort
+; is, what each parameter was, and which calls it made in turn, so arguments can
+; be followed down and answers back up.  Shutt asks for this of wikis: the unit
+; to look at is a page with its arguments, not a page alone (Lisp, mud, and
+; wikis, 2018).
+;
+; A call is known by its number in the whole run; see trees-calls.  -1 is no
+; choice, which stands for the call the machine would show: the one asked about,
+; or the one control is in at T.  answers is #f when nothing is being asked.
+;
+; The definition is the $define! that was evaluated, laid out again; reading it
+; dropped the comments.
+($provide! (card-drawing card-frame card-move card-lay card-text)
+
+  ($import! text-module join clip pad repeat)
+
+  ; ---- finding calls -------------------------------------------------------
+  ($define! %first
+    ($lambda (pick xs) ($if (null? xs) () ($if (pick (car xs)) (car xs) (%first pick (cdr xs))))))
+  ($define! %numbered ($lambda (calls n) (%first ($lambda (e) (=? n (car e))) calls)))
+  ; The calls an entry made itself, and the calls it is in, outermost first.
+  ($define! %made
+    ($lambda (calls (n end #ignore))
+      ($define! go
+        ($lambda (es next)
+          ($cond
+            (($or? (null? es) (<? end (car (car es)))) ())
+            ((=? next (car (car es)))
+              (cons (car es) (go (cdr es) (+ (cadr (car es)) 1))))
+            (#t (go (cdr es) next)))))
+      (go calls (+ n 1))))
+  ($define! %around
+    ($lambda (calls (n . #ignore))
+      (filter ($lambda (e) ($and? (<? (car e) n) (<=? n (cadr e)))) calls)))
+  ($define! %last ($lambda (xs) ($if (null? (cdr xs)) (car xs) (%last (cdr xs)))))
+
+  ; The entry shown, or () when the run made no calls.
+  ($define! %current
+    ($lambda (r t answers calls at)
+      ($cond
+        ((null? calls) ())
+        ((<=? 0 at) (%numbered calls at))
+        ((not? (eq? answers #f)) (%numbered calls (ask-current r answers)))
+        (#t
+          ($let ((here (%first ($lambda (e) (pair? (filter ($lambda (f) (eq? f ($quote here)))
+                                                     (cadr (caddr e)))))
+                         (trees-calls (trees-at r t)))))
+            ($if (null? here) (car calls)
+              (%numbered calls (trees-number (caddr here)))))))))
+
+  ; ---- moving --------------------------------------------------------------
+  ; The member of xs beside the one that here? picks.  At an end it stays, and
+  ; when there is none it is the default.
+  ($define! %beside
+    ($lambda (xs here? key default)
+      ($define! go
+        ($lambda (before xs)
+          ($cond
+            ((null? xs) default)
+            ((here? (car xs))
+              ($if (eq? key ($quote up)) ($if (null? before) (car xs) (car before))
+                ($if (null? (cdr xs)) (car xs) (cadr xs))))
+            (#t (go xs (cdr xs))))))
+      (go () xs)))
+  ; Where a key leads: (call choice), choice being the call picked out of those
+  ; the card lists.  key is up, down, in, out, or stay.
+  ($define! card-move
+    ($lambda (r t answers at choice turned? key)
+      ($let* ((calls (trees-all-calls r))
+              (e (%current r t answers calls at)))
+        ($cond
+          ((null? e) (list -1 -1))
+          ((eq? key ($quote stay)) (list (car e) choice))
+          (turned? (%move-card calls e choice key))
+          ; The first press shows where the pointer is.
+          (($and? (<? at 0) (eq? answers #f)) (list (car e) -1))
+          (#t
+            ($let ((seen ($if (eq? answers #f) (trees-calls (trees-at r t)) calls)))
+              ($if (null? seen) (list (car e) -1)
+                (list
+                  (trees-number
+                    (caddr (%beside seen ($lambda (x) (trees-same? (caddr x) (caddr e)))
+                             key (%last seen))))
+                  -1))))))))
+  ($define! %move-card
+    ($lambda (calls e choice key)
+      ($let* ((made (%made calls e)) (around (%around calls e)) (stay (list (car e) choice))
+              (chosen (%chosen made choice)))
+        ($cond
+          ((eq? key ($quote out)) ($if (null? around) stay (list (car (%last around)) (car e))))
+          ((null? made) stay)
+          ((eq? key ($quote in)) (list (car chosen) -1))
+          (#t (list (car e)
+                (car (%beside made ($lambda (x) (=? (car x) (car chosen))) key chosen))))))))
+  ($define! %chosen
+    ($lambda (made choice)
+      ($let ((e (%numbered made choice)))
+        ($if ($and? (null? e) (pair? made)) (car made) e))))
+
+  ; ---- laying out a definition ---------------------------------------------
+  ; How many operands stay on the line of the operator, with the rest indented
+  ; under it, or 0 to line all of them up.
+  ($define! %kept
+    ($lambda (x)
+      ($let ((f (car x)))
+        ($define! is? ($lambda names (pair? (filter ($lambda (n) (eq? n f)) names))))
+        ($cond
+          ((is? ($quote $define!) ($quote $lambda) ($quote $let) ($quote $let*)
+                ($quote $letrec) ($quote $letrec*) ($quote $let/cc)) 1)
+          ((is? ($quote $vau)) 2)
+          ((is? ($quote $if)) ($if ($and? (<? 3 (length x)) (not? (pair? (caddr x)))) 2 1))
+          (#t 0)))))
+  ($define! %hang
+    ($lambda (prefix lines)
+      ($let ((space (repeat " " (string-length prefix))))
+        (cons (string-append prefix (car lines))
+          (map ($lambda (s) (string-append space s)) (cdr lines))))))
+  ; Each of xs under the one before.  tail is room to leave after the last.
+  ($define! %stack
+    ($lambda (show xs w tail)
+      ($if (null? (cdr xs)) (%lay show (car xs) w tail)
+        (append (%lay show (car xs) w 0) (%stack show (cdr xs) w tail)))))
+  ($define! %close
+    ($lambda (lines)
+      ($if (null? (cdr lines)) (list (string-append (car lines) ")"))
+        (cons (car lines) (%close (cdr lines))))))
+  ($define! %take
+    ($lambda (n xs) ($if ($or? (null? xs) (<? n 1)) () (cons (car xs) (%take (- n 1) (cdr xs))))))
+  ($define! %lay
+    ($lambda (show x w tail)
+      ($let ((flat (show x (+ (max w 1) 40))))
+        ($if ($or? (<=? (+ (string-length flat) tail) w) (not? (pair? x))
+                   (not? (finite-list? x)) (null? (cdr x)))
+          (list flat)
+          ($let* ((kept (%kept x)) (more (list-tail x 1))
+                  (head (show (car x) 40)))
+            (%close
+              ($cond
+                (($and? (<? 0 kept) (<? kept (length more)))
+                  ($let ((prefix (string-append "("
+                           (join " " (map ($lambda (y) (show y 40)) (%take kept x))) " ")))
+                    (append
+                      (%hang prefix
+                        (%lay show (list-ref x kept) (- w (string-length prefix)) 0))
+                      (map ($lambda (s) (string-append "  " s))
+                        (%stack show (list-tail more kept) (- w 2) (+ tail 1))))))
+                (($and? (not? (pair? (car x))) (<? (string-length head) 13))
+                  ($let ((prefix (string-append "(" head " ")))
+                    (%hang prefix
+                      (%stack show more (- w (string-length prefix)) (+ tail 1)))))
+                (#t (%hang "(" (%stack show x (- w 1) (+ tail 1)))))))))))
+  ; Count pairs down from n, so that a cyclic form is found out.
+  ($define! %spend
+    ($lambda (x n)
+      ($if ($or? (not? (pair? x)) (<? n 1)) n (%spend (cdr x) (%spend (car x) (- n 1))))))
+  ; Any form as lines of about w characters.
+  ($define! card-lay
+    ($lambda (r x w)
+      ($let ((show ($lambda (y n) (trees-show r y n))))
+        ($if (<? (%spend x 5000) 1) (list (show x w)) (%lay show x w 0)))))
+
+  ; ---- parameters ----------------------------------------------------------
+  ; The parameter tree in ($define! name maker) as a list of one, or () when the
+  ; maker does not show it.
+  ($define! %parameters
+    ($lambda (x)
+      ($cond
+        ((not? ($and? (pair? x) (finite-list? x) (<? 1 (length x)))) ())
+        ((eq? (car x) ($quote $define!)) (%parameters (caddr x)))
+        ((eq? (car x) ($quote wrap)) (%parameters (cadr x)))
+        (($or? (eq? (car x) ($quote $lambda)) (eq? (car x) ($quote $vau))) (list (cadr x)))
+        (#t ()))))
+  ; (name . text) for each parameter.  Where the arguments do not fit the
+  ; parameters, the two are shown whole.
+  ($define! %bind
+    ($lambda (show tree args)
+      ($cond
+        (($and? (null? tree) (null? args)) ())
+        (($and? (pair? tree) (pair? args))
+          (append (%bind show (car tree) (car args)) (%bind show (cdr tree) (cdr args))))
+        (#t (list (cons (show tree) (show args)))))))
+  ($define! %given
+    ($lambda (r x width)
+      ($let* ((show ($lambda (v) (trees-show r v width)))
+              (tree (%parameters (trees-source x)))
+              (name ($if (null? tree) "given" (show (car tree)))))
+        ($cond
+          ; Changed since, so only the text from the time is true.
+          ((trees-changed? r x)
+            (list (cons name (string-append (car (car (caddr x))) "   (changed since)"))))
+          ((null? tree) (list (cons name (show (trees-given x)))))
+          (#t (%bind show (car tree) (trees-given x)))))))
+
+  ; ---- the picture ---------------------------------------------------------
+  ($define! %widest
+    ($lambda (ss most) (min most (apply max (cons 0 (map string-length ss))))))
+  ; At most n of the lines, saying how many are left out.
+  ($define! %at-most
+    ($lambda (n lines)
+      ($if (<=? (length lines) n) lines
+        (append (%take (- n 1) lines)
+          (list (list (string-append "  … "
+            (number->string (- (length lines) (- n 1))) " more lines")))))))
+  ($define! %crumbs
+    ($lambda (names room cut?)
+      ($let ((text (string-append ($if cut? "… › " "") (join " › " names))))
+        ($cond ((<=? (string-length text) room) text)
+               ((null? (cdr names)) "")
+               (#t (%crumbs (cdr names) room #t))))))
+  ; The calls made, n at most, with the one chosen among them.
+  ($define! %window
+    ($lambda (made chosen n)
+      ($if ($or? (<=? (length made) n)
+                 (pair? (%numbered (%take (- n 1) made) (car chosen))))
+        (%take n made) (%window (cdr made) chosen n))))
+  ($define! %made-lines
+    ($lambda (r width made chosen n)
+      ($if (null? made) (list (list "it called nothing"))
+        ($let* ((text ($lambda (e)
+                        (clip (trees-call-text r (caddr e) (div width 2)) (div width 2))))
+                (shown (%window made chosen n))
+                (wide (%widest (map text shown) (div width 2))))
+          (cons
+            (list ($if (<? (length shown) (length made))
+              (string-append "it called  (" (number->string (length made)) " calls)")
+              "it called"))
+            (map ($lambda (e)
+                   (list* ($if (=? (car e) (car chosen)) (span "▸ " ($quote now)) "  ")
+                     (trees-call-span (caddr e) (text e))
+                     (repeat " " (- (+ wide 2) (string-length (text e))))
+                     (trees-outcome r (caddr e) width)))
+              shown))))))
+
+  ; The card of a call, in about rows lines.  In a short pane the blank lines go
+  ; first, then the end of a long definition, so that the question stays.
+  ($define! card-drawing
+    ($lambda (r width rows t answers at choice)
+      ($let* ((calls (trees-all-calls r)) (e (%current r t answers calls at)))
+        ($if (null? e) (list (list "This run made no calls to turn over."))
+          ($let* ((x (caddr e))
+                  (made (%made calls e))
+                  (few ($if (<? rows 24) 3 8))
+                  (mark ($if (eq? answers #f) () (ask-mark r answers (car e))))
+                  (call (clip (trees-call-text r x (- width 10)) (- width 10)))
+                  (head (cons (trees-call-span x call) ($if (null? mark) () (cons "  " mark))))
+                  (crumbs (%crumbs
+                            (cons "program" (map ($lambda (a) (car (caddr a))) (%around calls e)))
+                            (- width (+ (line-length head) 3)) #f))
+                  (given (%given r x width))
+                  (wide (%widest (map car given) (div width 3)))
+                  (above
+                    (append
+                      (list (append (line-pad head (- width (string-length crumbs)))
+                              (list (span crumbs ($quote rule)))) ())
+                      (%at-most few
+                        (map ($lambda ((name . text))
+                               (list "  " (pad (clip name wide) wide) "  =  " text))
+                          given))
+                      ($if (null? given) () (list ()))))
+                  (below
+                    (append
+                      (list () (cons "  " (trees-outcome r x width)) ())
+                      (%made-lines r width made (%chosen made choice) few)
+                      ($if (eq? answers #f) () (list () (list (ask-say r answers (car e)))))))
+                  (lines (map ($lambda (s) (list "  " s))
+                           (card-lay r (trees-source x) (min 72 (- width 4)))))
+                  (tight? (<? rows (+ (length above) (length lines) (length below))))
+                  (fit ($lambda (ss)
+                         ($if tight? (filter pair? ss) ss)))
+                  (above (fit above))
+                  (below (fit below))
+                  (room (max 2 (- rows (+ (length above) (length below))))))
+            (map ($lambda (l) (line-clip l width))
+              (append above (%at-most room lines) below)))))))
+  ($define! card-frame
+    ($lambda args (join "\n" (map line-text (apply card-drawing args)))))
+
+  ; ---- the card as text ----------------------------------------------------
+  ; Lines for a reader with no screen and no keys.  A number stands where the
+  ; pointer was, since the number is what such a reader gives next.  The
+  ; definition and the calls are whole; only a very long value is cut.
+  ($define! %long 2000)
+  ($define! %numbered-lines
+    ($lambda (r es)
+      ($let* ((label ($lambda (e) (number->string (car e))))
+              (text ($lambda (e) (trees-call-text r (caddr e) %long)))
+              (deep (%widest (map label es) 8)) (wide (%widest (map text es) 60)))
+        (map ($lambda (e)
+               (string-append "  " (pad (label e) deep) "  " (pad (text e) wide) "  "
+                 (line-text (trees-outcome r (caddr e) %long))))
+          es))))
+  ($define! card-text
+    ($lambda (r n)
+      ($let* ((calls (trees-all-calls r)) (e (%numbered calls n)) (x (caddr e))
+              (made (%made calls e)) (around (%around calls e)) (given (%given r x %long))
+              (wide (%widest (map car given) 30)))
+        (append
+          (list (string-append "call " (number->string n) "  " (trees-call-text r x %long)))
+          ($if (null? around) ()
+            (list (string-append "in      "
+              (join " › "
+                (map ($lambda (a) (string-append (number->string (car a)) " " (car (caddr a))))
+                  around)))))
+          (list "")
+          (map ($lambda ((name . text)) (string-append "  " (pad name wide) "  =  " text)) given)
+          ($if (null? given) () (list ""))
+          (map ($lambda (s) (string-append "  " s)) (card-lay r (trees-source x) 72))
+          (list "" (string-append "  " (line-text (trees-outcome r x %long))) "")
+          ($if (null? made) (list "it called nothing")
+            (cons "it called" (%numbered-lines r made)))))))
+)

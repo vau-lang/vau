@@ -1,0 +1,165 @@
+; pick.vau -- a pick over word actors.
+; Each word is one actor (CREATE ...).  An actor holds its own view and its
+; own trail.  The pick view selects an actor and sees its view.  Keys go to
+; the picked actor; undo walks that actor's trail.  A field move inside a
+; lowered word stays in the actor; down/up at the top level moves the pick.
+
+($provide!
+ (pick-view? make-pick-view
+  pick-view-index pick-view-count pick-view-picked-view
+  pick-view-key pick-view-put pick-view-undo
+  pick-view-text pick-view-locus pick-view-depth pick-view-trail-length
+  pick-view-left-w pick-view-right-w pick-view-invariant-w)
+
+  ($import! lists-module every?)
+  ($import! text-module join wrap-lines)
+
+  ; ---- actor: one word, one view, one trail -----------------------------
+
+  ($define! %hold!
+    ($lambda (box view trail last)
+      ($sequence
+        (set-car! box (list view trail last))
+        #inert)))
+
+  ($define! %word-loop
+    ($lambda (box view trail last)
+      ($behavior (msg)
+        ($if (eq? msg ($quote undo))
+          ($if (null? trail)
+            (%hold! box view trail #f)
+            ($let ((step (car trail)))
+              ($let ((prev (cadr step))
+                     (rest (cdr trail)))
+                ($sequence
+                  (%hold! box prev rest #f)
+                  (BECOME! (%word-loop box prev rest #f))))))
+          ($if (pair? msg)
+            ($if (eq? (car msg) ($quote put))
+              ($let ((next (view-put view (cadr msg))))
+                ($if (view? next)
+                  ($if (eq? next view)
+                    (%hold! box view trail #f)
+                    ($let ((nt (cons (list ($quote put) view) trail)))
+                      ($sequence
+                        (%hold! box next nt #f)
+                        (BECOME! (%word-loop box next nt #f)))))
+                  (%hold! box view trail next)))
+              (%hold! box view trail
+                (list ($quote halt) ($quote operator) msg)))
+            ($let ((next (view-key view msg)))
+              ($if (view? next)
+                ($if (eq? next view)
+                  (%hold! box view trail #f)
+                  ($let ((nt (cons (list msg view) trail)))
+                    ($sequence
+                      (%hold! box next nt #f)
+                      (BECOME! (%word-loop box next nt #f)))))
+                (%hold! box view trail next))))))))
+
+  ($define! %make-entry
+    ($lambda (word present lens-index)
+      ($let* ((e0 (make-editor (make-book (list word)) (list 0) present))
+              (view0 (make-view e0 lens-index))
+              (box (cons (list view0 () #f) ()))
+              (actor (CREATE (%word-loop box view0 () #f))))
+        (list actor box word))))
+
+  ($define! %entries-go
+    ($lambda (words present lens-index acc)
+      ($if (null? words) (reverse acc)
+        (%entries-go (cdr words) present lens-index
+          (cons (%make-entry (car words) present lens-index) acc)))))
+
+  ; ---- pick view --------------------------------------------------------
+
+  ($define! %pick-tools (make-encapsulation-type))
+  ($define! %pick-seal (car %pick-tools))
+  ($define! %pick1? (cadr %pick-tools))
+  ($define! %pick-open (caddr %pick-tools))
+  ($define! make-pick-view
+    ($lambda (book present lens-index)
+      ($let ((entries (%entries-go (book-words book) present lens-index ())))
+        (%pick-seal (list entries (make-picker entries 0))))))
+  ($define! pick-view? ($lambda xs (every? %pick1? xs)))
+  ($define! %pv-entries ($lambda (pv) (list-ref (%pick-open pv) 0)))
+  ($define! %pv-picker ($lambda (pv) (list-ref (%pick-open pv) 1)))
+  ($define! %pv-with-picker
+    ($lambda (pv picker) (%pick-seal (list (%pv-entries pv) picker))))
+  ($define! pick-view-index
+    ($lambda (pv) (picker-index (%pv-picker pv))))
+  ($define! pick-view-count
+    ($lambda (pv) (length (%pv-entries pv))))
+  ($define! %pv-picked
+    ($lambda (pv) (picker-row (%pv-picker pv))))
+  ($define! %pv-picked-view
+    ($lambda (pv)
+      (car (car (list-ref (%pv-picked pv) 1)))))
+  ($define! pick-view-picked-view %pv-picked-view)
+  ($define! %pv-picked-trail
+    ($lambda (pv)
+      (list-ref (car (list-ref (%pv-picked pv) 1)) 1)))
+  ($define! pick-view-trail-length
+    ($lambda (pv) (length (%pv-picked-trail pv))))
+  ($define! pick-view-depth
+    ($lambda (pv) (editor-depth (view-editor (%pv-picked-view pv)))))
+  ($define! pick-view-locus
+    ($lambda (pv) (editor-locus (view-editor (%pv-picked-view pv)))))
+  ($define! pick-view-text
+    ($lambda (pv) (editor-text (view-editor (%pv-picked-view pv)))))
+  ($define! %send
+    ($lambda (pv msg)
+      ($let ((entry (%pv-picked pv)))
+        ($sequence
+          (SEND! (car entry) msg)
+          (RUN!)
+          pv))))
+  ($define! pick-view-key
+    ($lambda (pv key)
+      ($if (eq? key ($quote down))
+        ($if (= 2 (pick-view-depth pv))
+          (%send pv key)
+          (%pv-with-picker pv (picker-next (%pv-picker pv))))
+        ($if (eq? key ($quote up))
+          ($if (= 2 (pick-view-depth pv))
+            (%send pv key)
+            (%pv-with-picker pv (picker-prev (%pv-picker pv))))
+          ($if (eq? key ($quote undo))
+            (%send pv ($quote undo))
+            (%send pv key))))))
+  ($define! pick-view-put
+    ($lambda (pv text)
+      (%send pv (list ($quote put) text))))
+  ($define! pick-view-undo
+    ($lambda (pv) (%send pv ($quote undo))))
+
+  ; ---- panes ------------------------------------------------------------
+
+  ($define! %pick-row-lines
+    ($lambda (entries idx i)
+      ($if (null? entries) ()
+        (cons (string-append
+                ($if (= i idx) "> " "  ")
+                (number->string i) " "
+                (guard-show (word-name (list-ref (car entries) 2))))
+              (%pick-row-lines (cdr entries) idx (+ i 1))))))
+  ($define! pick-view-left-w
+    ($lambda (pv width)
+      ($let* ((entries (%pv-entries pv))
+              (idx (pick-view-index pv))
+              (v (%pv-picked-view pv))
+              (e (view-editor v))
+              (lines (append
+                       (%pick-row-lines entries idx 0)
+                       (list (string-append "locus " (guard-show (editor-locus e))))
+                       (list (string-append "trail "
+                               (number->string (pick-view-trail-length pv))))
+                       (editor-field-bar e))))
+        (join "\n" (wrap-lines lines width)))))
+  ($define! pick-view-right-w
+    ($lambda (pv width)
+      (view-right-w (%pv-picked-view pv) width)))
+  ($define! pick-view-invariant-w
+    ($lambda (pv width)
+      (view-invariant-w (%pv-picked-view pv) width)))
+)

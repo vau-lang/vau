@@ -1,0 +1,177 @@
+; bugs.vau -- small programs, each with one planted bug.
+; A bug is (name about definitions broken main): definitions are the correct
+; program, broken is one definition that replaces the one of the same name, and
+; main is the expression to run.  Programs are pure and call by name, so that a
+; correct definition can be asked again what a recorded call should have answered.
+($define! bugs ($quote (
+
+  (insert-drops-equal "sorting loses an item equal to one already placed"
+    (($define! insert ($lambda (x l)
+       ($cond ((null? l) (list x))
+              ((<=? x (car l)) (cons x l))
+              (#t (cons (car l) (insert x (cdr l)))))))
+     ($define! sort ($lambda (l) ($if (null? l) () (insert (car l) (sort (cdr l)))))))
+    ($define! insert ($lambda (x l)
+      ($cond ((null? l) (list x))
+             ((<? x (car l)) (cons x l))
+             ((=? x (car l)) l)
+             (#t (cons (car l) (insert x (cdr l)))))))
+    (sort (list 4 7 2 9 7 1)))
+
+  (merge-drops-tail "merging forgets what is left of the second list"
+    (($define! merge ($lambda (a b)
+       ($cond ((null? a) b) ((null? b) a)
+              ((<=? (car a) (car b)) (cons (car a) (merge (cdr a) b)))
+              (#t (cons (car b) (merge a (cdr b)))))))
+     ($define! evens ($lambda (l)
+       ($if ($or? (null? l) (null? (cdr l))) l (cons (car l) (evens (cddr l))))))
+     ($define! msort ($lambda (l)
+       ($if ($or? (null? l) (null? (cdr l))) l
+         (merge (msort (evens l)) (msort (evens (cdr l))))))))
+    ($define! merge ($lambda (a b)
+      ($cond ((null? a) ($if (null? b) () (list (car b)))) ((null? b) a)
+             ((<=? (car a) (car b)) (cons (car a) (merge (cdr a) b)))
+             (#t (cons (car b) (merge a (cdr b)))))))
+    (msort (list 1 6 2 8 3 7 5)))
+
+  (tree-loses-branch "adding to the left of a node loses its right side"
+    (($define! add ($lambda (x t)
+       ($cond ((null? t) (list x () ()))
+              ((<? x (car t)) (list (car t) (add x (cadr t)) (caddr t)))
+              (#t (list (car t) (cadr t) (add x (caddr t)))))))
+     ($define! build ($lambda (l t) ($if (null? l) t (build (cdr l) (add (car l) t)))))
+     ($define! walk ($lambda (t)
+       ($if (null? t) () (append (walk (cadr t)) (list (car t)) (walk (caddr t)))))))
+    ($define! add ($lambda (x t)
+      ($cond ((null? t) (list x () ()))
+             ((<? x (car t)) (list (car t) (add x (cadr t)) ()))
+             (#t (list (car t) (cadr t) (add x (caddr t)))))))
+    (walk (build (list 5 8 9 3 6) ())))
+
+  (flatten-skips-last "flattening drops an atom that ends a nested list"
+    (($define! flat ($lambda (x)
+       ($cond ((null? x) ()) ((not? (pair? x)) (list x))
+              (#t (append (flat (car x)) (flat (cdr x))))))))
+    ($define! flat ($lambda (x)
+      ($cond ((null? x) ()) ((not? (pair? x)) (list x))
+             (($and? (pair? (car x)) (null? (cdr x))) (flat (cdr x)))
+             (#t (append (flat (car x)) (flat (cdr x)))))))
+    (flat (list 1 (list 2 3) (list 4 (list 5 6)) 7)))
+
+  (prime-misses-squares "a square of a prime passes for a prime"
+    (($define! tries ($lambda (n d)
+       ($cond ((>? (* d d) n) #t) ((=? (mod n d) 0) #f) (#t (tries n (+ d 1))))))
+     ($define! prime? ($lambda (n) ($and? (>? n 1) (tries n 2))))
+     ($define! primes ($lambda (a b)
+       ($cond ((>? a b) ()) ((prime? a) (cons a (primes (+ a 1) b)))
+              (#t (primes (+ a 1) b))))))
+    ($define! tries ($lambda (n d)
+      ($cond ((>=? (* d d) n) #t) ((=? (mod n d) 0) #f) (#t (tries n (+ d 1))))))
+    (primes 5 15))
+
+  (power-forgets-odd "an odd exponent loses one factor"
+    (($define! power ($lambda (b n)
+       ($cond ((=? n 0) 1) ((=? (mod n 2) 0) (power (* b b) (div n 2)))
+              (#t (* b (power b (- n 1)))))))
+     ($define! powers ($lambda (b ns)
+       ($if (null? ns) () (cons (power b (car ns)) (powers b (cdr ns)))))))
+    ($define! power ($lambda (b n)
+      ($cond ((=? n 0) 1) ((=? (mod n 2) 0) (power (* b b) (div n 2)))
+             ((=? n 1) b)
+             (#t (power b (- n 1))))))
+    (powers 3 (list 2 4 1 6 0)))
+
+  (minus-turned-round "subtraction takes its operands the wrong way round"
+    (($define! op ($lambda (o a b)
+       ($cond ((eq? o ($quote plus)) (+ a b)) ((eq? o ($quote minus)) (- a b))
+              (#t (* a b)))))
+     ($define! value ($lambda (x)
+       ($if (pair? x) (op (car x) (value (cadr x)) (value (caddr x))) x))))
+    ($define! op ($lambda (o a b)
+      ($cond ((eq? o ($quote plus)) (+ a b)) ((eq? o ($quote minus)) (- b a))
+             (#t (* a b)))))
+    (value ($quote (plus (times 3 (plus 1 4)) (times 2 (minus 9 (plus 2 3)))))))
+
+  (product-rule-half "the derivative of a product keeps one term of two"
+    (($define! derive ($lambda (x)
+       ($cond ((number? x) 0) ((symbol? x) 1)
+              ((eq? (car x) ($quote plus))
+                (list ($quote plus) (derive (cadr x)) (derive (caddr x))))
+              (#t (list ($quote plus)
+                    (list ($quote times) (derive (cadr x)) (caddr x))
+                    (list ($quote times) (cadr x) (derive (caddr x))))))))
+     ($define! at ($lambda (x n)
+       ($cond ((number? x) x) ((symbol? x) n)
+              ((eq? (car x) ($quote plus)) (+ (at (cadr x) n) (at (caddr x) n)))
+              (#t (* (at (cadr x) n) (at (caddr x) n)))))))
+    ($define! derive ($lambda (x)
+      ($cond ((number? x) 0) ((symbol? x) 1)
+             ((eq? (car x) ($quote plus))
+               (list ($quote plus) (derive (cadr x)) (derive (caddr x))))
+             (#t (list ($quote times) (derive (cadr x)) (caddr x))))))
+    (at (derive ($quote (plus (times 3 x) (plus (times x x) 5)))) 4))
+
+  (run-count-restarts "a new run starts counting from nothing"
+    (($define! runs ($lambda (l now n)
+       ($cond ((null? l) (list (list now n)))
+              ((equal? (car l) now) (runs (cdr l) now (+ n 1)))
+              (#t (cons (list now n) (runs (cdr l) (car l) 1))))))
+     ($define! encode ($lambda (l) (runs (cdr l) (car l) 1)))
+     ($define! total ($lambda (rs) ($if (null? rs) 0 (+ (cadr (car rs)) (total (cdr rs)))))))
+    ($define! runs ($lambda (l now n)
+      ($cond ((null? l) (list (list now n)))
+             ((equal? (car l) now) (runs (cdr l) now (+ n 1)))
+             (#t (cons (list now n) (runs (cdr l) (car l) 0))))))
+    (total (encode ($quote (a a b b b c a a)))))
+
+  (digits-skip-zero "a zero inside a number is dropped"
+    (($define! digits ($lambda (n)
+       ($if (<? n 10) (list n) (append (digits (div n 10)) (list (mod n 10))))))
+     ($define! number ($lambda (ds n)
+       ($if (null? ds) n (number (cdr ds) (+ (* n 10) (car ds))))))
+     ($define! back ($lambda (ns)
+       ($if (null? ns) () (cons (number (digits (car ns)) 0) (back (cdr ns)))))))
+    ($define! digits ($lambda (n)
+      ($cond ((<? n 10) (list n)) ((=? (mod n 10) 0) (digits (div n 10)))
+             (#t (append (digits (div n 10)) (list (mod n 10)))))))
+    (back (list 42 317 5082 96)))
+
+  (dot-stops-early "a sum of products leaves out the last one"
+    (($define! dot ($lambda (a b)
+       ($if (null? a) 0 (+ (* (car a) (car b)) (dot (cdr a) (cdr b))))))
+     ($define! rows ($lambda (m v)
+       ($if (null? m) () (cons (dot (car m) v) (rows (cdr m) v))))))
+    ($define! dot ($lambda (a b)
+      ($if (null? (cdr a)) 0 (+ (* (car a) (car b)) (dot (cdr a) (cdr b))))))
+    (rows (list (list 1 2 3) (list 4 5 6) (list 7 8 9)) (list 1 0 2)))
+
+  (lookup-fails-missing "looking up a missing name stops with an error"
+    (($define! look ($lambda (k t)
+       ($cond ((null? t) 0) ((eq? k (car (car t))) (cadr (car t))) (#t (look k (cdr t))))))
+     ($define! prices ($lambda (ks t)
+       ($if (null? ks) () (cons (look (car ks) t) (prices (cdr ks) t)))))
+     ($define! sum ($lambda (l) ($if (null? l) 0 (+ (car l) (sum (cdr l)))))))
+    ($define! look ($lambda (k t)
+      ($cond ((eq? k (car (car t))) (cadr (car t))) (#t (look k (cdr t))))))
+    (sum (prices ($quote (tea salt oil)) ($quote ((oil 7) (rice 2) (tea 4))))))
+
+  (average-of-none "the average of no numbers divides by zero"
+    (($define! sum ($lambda (l) ($if (null? l) 0 (+ (car l) (sum (cdr l))))))
+     ($define! average ($lambda (l) ($if (null? l) 0 (/ (sum l) (length l)))))
+     ($define! each ($lambda (ls)
+       ($if (null? ls) () (cons (average (car ls)) (each (cdr ls)))))))
+    ($define! average ($lambda (l) (/ (sum l) (length l))))
+    (each (list (list 2 4) (list 9) () (list 1 2 3))))
+
+  (place-off-by-one "a wrong place is returned here, and fails somewhere else"
+    (($define! place ($lambda (x l n)
+       ($cond ((null? l) n) ((equal? x (car l)) n) (#t (place x (cdr l) (+ n 1))))))
+     ($define! pick ($lambda (l n) ($if (=? n 0) (car l) (pick (cdr l) (- n 1)))))
+     ($define! partner ($lambda (x from to) (pick to (place x from 0))))
+     ($define! all ($lambda (xs from to)
+       ($if (null? xs) () (cons (partner (car xs) from to) (all (cdr xs) from to))))))
+    ($define! place ($lambda (x l n)
+      ($cond ((null? l) n) ((equal? x (car l)) ($if (null? (cdr l)) (+ n 1) n))
+             (#t (place x (cdr l) (+ n 1))))))
+    (all ($quote (b a c)) ($quote (a b c)) (list 10 20 30)))
+)))

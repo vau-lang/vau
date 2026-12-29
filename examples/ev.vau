@@ -1,0 +1,22 @@
+; ev.vau -- the evaluator, plain Kernel, only R-1RK names.
+; run: bin/vau ev.vau
+($let ()
+  ($define! ev
+    ($lambda (term env)
+      ($if (symbol? term) (eval term env)
+        ($if (pair? term)
+          ($let ((c (ev (car term) env)))
+            ($if (applicative? c)
+              (apply c (map ($lambda (x) (ev x env)) (cdr term)))
+              (eval (cons c (cdr term)) env)))
+          term))))
+
+  (list
+    (list ($quote self) (= (ev 42 (get-current-environment)) 42))
+    (list ($quote symbol) (= (ev ($quote x) ($bindings->environment (x 7))) 7))
+    (list ($quote pair) (= (ev ($quote (+ 1 2)) (get-current-environment)) 3))
+    (list ($quote operative) (= (ev ($quote (($vau (a) #ignore a) 5)) (get-current-environment)) 5))
+    (list ($quote applicative) (= (ev ($quote (($lambda (a) (+ a 1)) 5)) (get-current-environment)) 6))
+    (list ($quote quote) (equal? (ev ($quote ($quote (a b))) (get-current-environment)) ($quote (a b))))
+    (list ($quote if) (= (ev ($quote ($if #t 1 2)) (get-current-environment)) 1))
+    (list ($quote let) (= (ev ($quote ($let ((x 2)) (* x 3))) (get-current-environment)) 6))))

@@ -1,0 +1,113 @@
+; card.vau checks: what a card shows, where keys lead, and judging any call.
+($let ()
+  ($define! forms
+    ($quote (($define! leaf ($lambda (n) (* n 10)))
+             ($define! pair ($lambda (n) (+ (leaf n) (leaf (+ n 1)))))
+             ($define! top ($lambda (n) (+ (pair n) (pair (+ n 2)))))
+             (top 1))))
+  ; Calls: 0 (top 1), 1 (pair 1), 2 (leaf 1), 3 (leaf 2), 4 (pair 3), 5 (leaf 3), 6 (leaf 4).
+  ($define! r (run-trees forms))
+  ($define! end (trees-moves r))
+  ($define! move
+    ($lambda (at choice turned? key) (card-move r end #f at choice turned? key)))
+  ($define! has?
+    ($lambda (text part)
+      ($define! n (string-length part))
+      ($define! go
+        ($lambda (i)
+          ($if (<? (string-length text) (+ i n)) #f
+            ($if (equal? (substring text i (+ i n)) part) #t (go (+ i 1))))))
+      (go 0)))
+  ($define! card-of
+    ($lambda (forms) ($let ((r (run-trees forms))) (card-frame r 70 40 (trees-moves r) #f 0 -1))))
+  (list
+    (list ($quote card)
+      (equal? (card-frame r 60 40 end () 1 3)
+        (string-append
+          "(pair 1)  ◀ ?                                  program › top\n\n"
+          "  n  =  1\n\n"
+          "  ($define! pair\n    ($lambda (n) (+ (leaf n) (leaf (+ n 1)))))\n\n"
+          "  ⇒ 30\n\n"
+          "it called\n"
+          "  (leaf 1)  ⇒ 10\n"
+          "▸ (leaf 2)  ⇒ 20\n\n"
+          "Is this right?  (7 calls left)")))
+    (list ($quote no-question-unless-asking)
+      (not? (has? (card-frame r 60 40 end #f 2 -1) "right?")))
+    (list ($quote step-in-and-out)
+      (and? (equal? (move 0 -1 #t ($quote in)) (list 1 -1))
+            (equal? (move 0 -1 #t ($quote down)) (list 0 4))
+            (equal? (move 0 4 #t ($quote down)) (list 0 4))
+            (equal? (move 0 4 #t ($quote in)) (list 4 -1))
+            ; Out again, the call left is the one picked.
+            (equal? (move 4 -1 #t ($quote out)) (list 0 4))
+            (equal? (move 0 -1 #t ($quote out)) (list 0 -1))
+            (equal? (move 2 -1 #t ($quote in)) (list 2 -1))))
+    (list ($quote move-in-the-tree)
+      (and? (equal? (move -1 -1 #f ($quote down)) (list 0 -1))
+            (equal? (move 3 -1 #f ($quote down)) (list 4 -1))
+            (equal? (move 4 -1 #f ($quote up)) (list 3 -1))
+            (equal? (move 6 -1 #f ($quote down)) (list 6 -1))
+            ; At T 3 only the first two calls have begun.
+            (equal? (card-move r 3 #f 1 -1 #f ($quote down)) (list 1 -1))
+            ; While asking, it starts from the call asked about.
+            (equal? (card-move r end () -1 -1 #f ($quote down)) (list 2 -1))))
+    (list ($quote pointer-opens-folds)
+      (equal? (trees-frame r 60 end trees-eventful? ($quote values) 3)
+        (string-append "WHAT YOU WROTE   WHAT RAN\n"
+          "program          program\n"
+          "├─ leaf          └─ (top 1) ⇒ 100\n"
+          "├─ pair             ├─ (pair 1) ⇒ 30\n"
+          "└─ top              │  ├─ (leaf 1) ⇒ 10\n"
+          "               ▸    │  └─ (leaf 2) [] ⇒ 20\n"
+          "                    └─ … 3 calls folded\n\nresult: 100")))
+    (list ($quote no-calls)
+      ($let ((r (run-trees ($quote ((+ 1 2))))))
+        (and? (equal? (card-move r 1 #f -1 -1 #f ($quote down)) (list -1 -1))
+              (equal? (card-move r 1 () -1 -1 #f ($quote stay)) (list -1 -1))
+              (string? (card-frame r 60 40 1 () -1 -1)))))
+    ; The person may judge a call that was not asked about.
+    (list ($quote judge-another)
+      ($let ((at ($lambda answers (ask-current r answers))))
+        (and? (=? (at) 1)
+              (=? (at ($quote (4 no))) 5)
+              (equal? (car (ask-next r ($quote ((4 no) (5 yes) (6 yes))))) ($quote found))
+              (=? (at ($quote (4 no)) ($quote (5 yes)) ($quote (6 yes))) 4)
+              ; 1 is settled once 4 is wrong, so it cannot be judged.
+              (=? (ask-judge r ($quote ((4 no))) 1) -1)
+              (=? (ask-judge r ($quote ((4 no))) 6) 6)
+              (equal? (at ($quote (4 no)) ($quote (1 no))) (at ($quote (4 no))))
+              (equal? (ask-say r ($quote ((4 no))) 1) "This call is not in question now.")
+              (equal? (line-text (ask-mark r ($quote ((4 no))) 4)) "✗ wrong"))))
+    (list ($quote parameters)
+      (and?
+        (has? (card-of ($quote (($define! f ($lambda ((a . b) . c) a)) (f (list 1 2 3) 4 5))))
+              "  a  =  1\n  b  =  (2 3)\n  c  =  (4 5)\n")
+        ; An operative is given its operands as written.
+        (has? (card-of ($quote (($define! q ($vau (x) #ignore x)) (q (+ 1 2)))))
+              "  x  =  (+ 1 2)\n")
+        (has? (card-of ($quote (($define! f ($lambda (x y) x)) (f 1)))) "  (y)  =  ()\n")
+        ; No parameters to be seen in the source.
+        (has? (card-of ($quote (($define! f (($lambda (n) ($lambda (x) (+ x n))) 1)) (f 5))))
+              "  given  =  (5)\n")
+        (has? (card-of ($quote (($define! f ($lambda (l) (set-car! l 9) 0)) (f (list 1 2)))))
+              "((1 2))   (changed since)")))
+    (list ($quote lays-out)
+      (equal? (card-lay r ($quote ($define! insert
+                 ($lambda (x l) ($cond ((null? l) (list x)) ((<? x (car l)) (cons x l)))))) 44)
+        (list "($define! insert"
+              "  ($lambda (x l)"
+              "    ($cond ((null? l) (list x))"
+              "           ((<? x (car l)) (cons x l)))))")))
+    (list ($quote cyclic-form-ends)
+      ($let ((c (list 1 2)))
+        (encycle! c 0 2)
+        (=? (length (card-lay r c 40)) 1)))
+    (list ($quote fits-the-pane)
+      ($let ((r (run-trees (append forms ($quote
+                (($define! many ($lambda (l) (map leaf l))) (many (list 1 2 3 4 5 6 7 8 9 10 11 12))))))))
+        (has? (card-frame r 60 20 1 #f 7 19) "▸ (leaf 12)")))
+    (list ($quote short-pane-keeps-the-question)
+      ($let ((text (card-frame r 50 9 end () 1 -1)))
+        (and? (has? text "Is this right?") (has? text "▸ (leaf 1)")
+              (=? (length (filter ($lambda (c) (char=? c #\newline)) (string->list text))) 8))))))

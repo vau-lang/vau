@@ -1,0 +1,424 @@
+; outline.vau -- a live outline: rows with depth, fold, filter, and selection.
+; Row: (depth kind name note locus).  An outline holds rows, folded raw row
+; indices, a filter text, and the selected visible index.  `outline-lines`
+; folds the outline to lines for a width; builders make rows from text or
+; from flow actor rows.  No IO sits here.
+($provide!
+ (outline? make-outline outline-rows outline-visible outline-count outline-index
+  outline-row outline-row-at outline-index-set outline-locus outline-text
+  outline-depth outline-kind outline-note
+  outline-filter outline-folded? outline-key outline-set-filter outline-toggle
+  outline-lines outline-from-text outline-from-actors)
+
+  ($import! lists-module every?)
+  ($import! text-module clip join pad)
+
+  ; ---- small list and string helpers -------------------------------------
+
+  ($define! %rev-go
+    ($lambda (xs acc)
+      ($if (null? xs) acc (%rev-go (cdr xs) (cons (car xs) acc)))))
+  ($define! %rev ($lambda (xs) (%rev-go xs ())))
+  ($define! %take
+    ($lambda (n xs)
+      ($if (or? (= n 0) (null? xs)) () (cons (car xs) (%take (- n 1) (cdr xs))))))
+  ($define! %drop
+    ($lambda (n xs)
+      ($if (or? (= n 0) (null? xs)) xs (%drop (- n 1) (cdr xs)))))
+  ($define! %slice
+    ($lambda (xs start end) (%take (- end start) (%drop start xs))))
+  ($define! %member?
+    ($lambda (x xs)
+      ($if (null? xs) #f
+        ($if (equal? x (car xs)) #t (%member? x (cdr xs))))))
+  ($define! %unique
+    ($lambda (xs)
+      ($if (null? xs) ()
+        (cons (car xs)
+          (%unique (filter ($lambda (x) (not? (equal? x (car xs)))) (cdr xs)))))))
+
+  ($define! %starts?
+    ($lambda (s p)
+      ($if (< (string-length s) (string-length p)) #f
+        (equal? (substring s 0 (string-length p)) p))))
+  ($define! %starts-at?
+    ($lambda (s p i)
+      (equal? (substring s i (+ i (string-length p))) p)))
+  ($define! %contains-from?
+    ($lambda (s p i last)
+      ($if (< last i) #f
+        ($if (%starts-at? s p i) #t
+          (%contains-from? s p (+ i 1) last)))))
+  ($define! %contains?
+    ($lambda (s p)
+      ($if (= 0 (string-length p)) #t
+        ($if (< (string-length s) (string-length p)) #f
+          (%contains-from? s p 0 (- (string-length s) (string-length p)))))))
+
+  ($define! %ws?
+    ($lambda (n) (or? (= n 32) (= n 9) (= n 13))))
+  ($define! %trim-left-go
+    ($lambda (s i)
+      ($if (< i (string-length s))
+        ($if (%ws? (char->integer (string-ref s i))) (%trim-left-go s (+ i 1)) i)
+        i)))
+  ($define! %trim-left
+    ($lambda (s) (substring s (%trim-left-go s 0) (string-length s))))
+  ($define! %trim-right-go
+    ($lambda (s i)
+      ($if (< 0 i)
+        ($if (%ws? (char->integer (string-ref s (- i 1)))) (%trim-right-go s (- i 1)) i)
+        i)))
+  ($define! %trim
+    ($lambda (s)
+      ($let ((l (%trim-left s)))
+        (substring l 0 (%trim-right-go l (string-length l))))))
+
+  ($define! %lead-run
+    ($lambda (s i code)
+      ($if (< i (string-length s))
+        ($if (= code (char->integer (string-ref s i))) (%lead-run s (+ i 1) code) i)
+        i)))
+  ($define! %sep?
+    ($lambda (n)
+      (or? (= n 32) (= n 9) (= n 40) (= n 41) (= n 91) (= n 93)
+        (= n 123) (= n 125) (= n 59))))
+  ($define! %token-end
+    ($lambda (s i)
+      ($if (< i (string-length s))
+        ($if (%sep? (char->integer (string-ref s i))) i (%token-end s (+ i 1)))
+        i)))
+  ($define! %token
+    ($lambda (s start) (substring s start (%token-end s start))))
+
+  ($define! %split-lines
+    ($lambda (cs cur acc)
+      ($if (null? cs)
+        (%rev (cons (list->string (%rev cur)) acc))
+        ($if (= 10 (char->integer (car cs)))
+          (%split-lines (cdr cs) () (cons (list->string (%rev cur)) acc))
+          (%split-lines (cdr cs) (cons (car cs) cur) acc)))))
+  ($define! %lines
+    ($lambda (text) (%split-lines (string->list text) () ())))
+
+  ; ---- rows ---------------------------------------------------------------
+
+  ($define! %depth ($lambda (r) (list-ref r 0)))
+  ($define! %kind ($lambda (r) (list-ref r 1)))
+  ($define! %name ($lambda (r) (list-ref r 2)))
+  ($define! %note ($lambda (r) (list-ref r 3)))
+  ($define! %locus ($lambda (r) (list-ref r 4)))
+
+  ($define! %heading
+    ($lambda (line code)
+      ($let ((n (%lead-run line 0 code)))
+        ($if (< 0 n)
+          ($if (< n (string-length line))
+            ($if (= 32 (char->integer (string-ref line n)))
+              (list ($if (< 6 n) 5 (- n 1))
+                    (%trim (substring line n (string-length line))))
+              #f)
+            #f)
+          #f))))
+  ($define! %def-rest
+    ($lambda (t)
+      ($cond
+        ((%starts? t "($define! ") (substring t 10 (string-length t)))
+        ((%starts? t "(define ") (substring t 8 (string-length t)))
+        ((%starts? t "(defn ") (substring t 6 (string-length t)))
+        ((%starts? t "(def ") (substring t 5 (string-length t)))
+        (#t #f))))
+  ($define! %def-name
+    ($lambda (line)
+      ($let ((rest (%def-rest (%trim line))))
+        ($if (eq? rest #f) #f
+          ($let ((name (%token rest 0)))
+            ($if (equal? name "") #f name))))))
+
+  ($define! %text-rows-go
+    ($lambda (lines n hdepth acc)
+      ($if (null? lines) (%rev acc)
+        ($let* ((line (car lines))
+                (t (%trim line))
+                (h ($if (equal? t "")
+                      #f
+                      ($let ((h1 (%heading line 35)))
+                        ($if (eq? h1 #f) (%heading line 42) h1)))))
+          ($if (not? (eq? h #f))
+            (%text-rows-go (cdr lines) (+ n 1) (car h)
+              (cons (list (car h) ($quote heading) (cadr h) ""
+                          (number->string n))
+                    acc))
+            ($let ((d (%def-name line)))
+              ($if (eq? d #f)
+                (%text-rows-go (cdr lines) (+ n 1) hdepth acc)
+                (%text-rows-go (cdr lines) (+ n 1) hdepth
+                  (cons (list ($if (< hdepth -1) 0 (+ hdepth 1)) ($quote def) d ""
+                              (number->string n))
+                        acc)))))))))
+
+  ($define! %first-text
+    ($lambda (lines)
+      ($if (null? lines) ""
+        ($let ((t (%trim (car lines))))
+          ($if (equal? t "") (%first-text (cdr lines)) t)))))
+  ($define! %text-rows
+    ($lambda (lines)
+      ($let ((rows (%text-rows-go lines 1 -1 ())))
+        ($if (null? rows)
+          ($let ((first (%first-text lines)))
+            ($if (equal? first "") ()
+              (list (list 0 ($quote text) (clip first 80) "" "1"))))
+          rows))))
+  ($define! %cap-rows
+    ($lambda (rows)
+      ($let ((n (length rows)))
+        ($if (<= n 60) rows
+          (append (%take 60 rows)
+            (list (list 0 ($quote more)
+                        (string-append "… " (number->string (- n 60)) " more")
+                        "" "")))))))
+
+  ; ---- flow actor rows ----------------------------------------------------
+
+  ($define! %field
+    ($lambda (row i)
+      ($if (< i 0) ""
+        ($if (null? row) ""
+          ($if (= i 0)
+            ($if (string? (car row)) (car row) (guard-show (car row)))
+            (%field (cdr row) (- i 1)))))))
+
+  ($define! %a-name ($lambda (r) (%field r 1)))
+  ($define! %a-age ($lambda (r) (%field r 2)))
+  ($define! %a-phase ($lambda (r) (%field r 3)))
+  ($define! %a-session ($lambda (r) (%field r 12)))
+  ($define! %a-window ($lambda (r) (%field r 13)))
+
+  ($define! %actor-rows
+    ($lambda (rows)
+      ($if (null? rows) ()
+        ($let ((r (car rows)))
+          ($let ((name (%a-name r)))
+            (cons (list 2 ($quote actor) name
+                        (string-append (%a-age r) " " (%a-phase r))
+                        (string-append "(actor " name ")"))
+                  (%actor-rows (cdr rows))))))))
+
+  ($define! %session-members
+    ($lambda (actors s)
+      (filter ($lambda (r) (equal? (%a-session r) s)) actors)))
+  ($define! %window-members
+    ($lambda (actors s w)
+      (filter ($lambda (r)
+                ($if (equal? (%a-session r) s) (equal? (%a-window r) w) #f))
+              actors)))
+  ($define! %window-rows
+    ($lambda (actors s wins)
+      ($if (null? wins) ()
+        ($let* ((w (car wins))
+                (inw (%window-members actors s w))
+                (label ($if (equal? w "") "(no window)" w))
+                (head (list 1 ($quote window) label
+                            (string-append (number->string (length inw)) " actors")
+                            (string-append "(window " label ")"))))
+          (append (cons head (%actor-rows inw))
+                  (%window-rows actors s (cdr wins)))))))
+  ($define! %session-rows
+    ($lambda (actors s)
+      ($let* ((ins (%session-members actors s))
+              (label ($if (equal? s "") "(no session)" s))
+              (head (list 0 ($quote session) label
+                          (string-append (number->string (length ins)) " actors")
+                          (string-append "(session " label ")"))))
+        (append (list head)
+          (%window-rows actors s (%unique (map %a-window ins)))))))
+  ($define! %session-fold
+    ($lambda (actors sessions)
+      ($if (null? sessions) ()
+        (append (%session-rows actors (car sessions))
+                (%session-fold actors (cdr sessions))))))
+
+  ; ---- outline value ------------------------------------------------------
+
+  ($define! %tools (make-encapsulation-type))
+  ($define! %seal (car %tools))
+  ($define! %one? (cadr %tools))
+  ($define! %open (caddr %tools))
+
+  ($define! outline-rows ($lambda (o) (list-ref (%open o) 0)))
+  ($define! %folded ($lambda (o) (list-ref (%open o) 1)))
+  ($define! outline-filter ($lambda (o) (list-ref (%open o) 2)))
+  ($define! %index ($lambda (o) (list-ref (%open o) 3)))
+
+  ($define! %match?
+    ($lambda (row f)
+      ($if (equal? f "") #t
+        ($if (%contains? (%name row) f) #t
+          ($if (%contains? (%note row) f) #t
+            (%contains? (%locus row) f))))))
+  ($define! %desc-match?
+    ($lambda (rows d f)
+      ($if (null? rows) #f
+        ($if (<= (%depth (car rows)) d) #f
+          ($if (%match? (car rows) f) #t
+            (%desc-match? (cdr rows) d f))))))
+  ($define! %visible?
+    ($lambda (rows f)
+      ($if (equal? f "") #t
+        ($if (%match? (car rows) f) #t
+          (%desc-match? (cdr rows) (%depth (car rows)) f)))))
+  ($define! %pop-cuts
+    ($lambda (cuts d)
+      ($if (null? cuts) ()
+        ($if (<= d (car cuts)) (%pop-cuts (cdr cuts) d) cuts))))
+  ($define! %visible-go
+    ($lambda (rows folded f i cuts acc)
+      ($if (null? rows) (%rev acc)
+        ($let* ((row (car rows))
+                (d (%depth row))
+                (cuts1 (%pop-cuts cuts d))
+                (hidden ($if (null? cuts1) #f (> d (car cuts1))))
+                (vis ($if hidden #f (%visible? rows f)))
+                (cuts2 ($if (and? vis (%member? i folded)) (cons d cuts1) cuts1)))
+          (%visible-go (cdr rows) folded f (+ i 1) cuts2
+            ($if vis (cons (list i row) acc) acc))))))
+  ($define! %visible-i
+    ($lambda (o)
+      (%visible-go (outline-rows o) (%folded o) (outline-filter o) 0 () ())))
+  ($define! %count-of
+    ($lambda (rows folded f)
+      (length (%visible-go rows folded f 0 () ()))))
+  ($define! %clamp
+    ($lambda (n i)
+      ($if (< n 1) 0
+        ($if (< i 0) 0
+          ($if (< (- n 1) i) (- n 1) i)))))
+  ($define! %with
+    ($lambda (o folded f i)
+      ($let ((n (%count-of (outline-rows o) folded f)))
+        (%seal (list (outline-rows o) folded f (%clamp n i))))))
+
+  ($define! outline?
+    ($lambda xs (every? %one? xs)))
+  ($define! make-outline
+    ($lambda (rows) (%seal (list rows () "" 0))))
+  ($define! outline-visible
+    ($lambda (o) (map ($lambda (p) (cadr p)) (%visible-i o))))
+  ($define! outline-count
+    ($lambda (o) (length (%visible-i o))))
+  ($define! outline-index ($lambda (o) (%index o)))
+  ($define! %raw-current
+    ($lambda (o)
+      ($let ((vs (%visible-i o)))
+        ($if (null? vs) -1
+          ($if (< (length vs) (%index o)) -1 (car (list-ref vs (%index o))))))))
+  ($define! outline-row-at
+    ($lambda (o i)
+      ($let ((vs (%visible-i o)))
+        ($if (null? vs) ()
+          ($if (< i 0) ()
+            ($if (< (length vs) i) ()
+              (cadr (list-ref vs i))))))))
+  ($define! outline-row
+    ($lambda (o) (outline-row-at o (%index o))))
+  ($define! outline-index-set
+    ($lambda (o i) (%with o (%folded o) (outline-filter o) i)))
+  ($define! outline-locus
+    ($lambda (o) ($let ((r (outline-row o))) ($if (null? r) "" (%locus r)))))
+  ($define! outline-text
+    ($lambda (o) ($let ((r (outline-row o))) ($if (null? r) "" (%name r)))))
+  ($define! outline-depth
+    ($lambda (o) ($let ((r (outline-row o))) ($if (null? r) 0 (%depth r)))))
+  ($define! outline-kind
+    ($lambda (o) ($let ((r (outline-row o))) ($if (null? r) ($quote none) (%kind r)))))
+  ($define! outline-note
+    ($lambda (o) ($let ((r (outline-row o))) ($if (null? r) "" (%note r)))))
+  ($define! outline-folded?
+    ($lambda (o) (%member? (%raw-current o) (%folded o))))
+
+  ($define! outline-toggle
+    ($lambda (o)
+      ($let ((raw (%raw-current o)))
+        ($if (< raw 0) o
+          (%with o
+            ($if (%member? raw (%folded o))
+              (filter ($lambda (i) (not? (equal? i raw))) (%folded o))
+              (cons raw (%folded o)))
+            (outline-filter o) (%index o))))))
+  ($define! outline-set-filter
+    ($lambda (o f) (%with o (%folded o) f 0)))
+  ($define! outline-key
+    ($lambda (o key)
+      ($cond
+        ((eq? key ($quote down))
+         (%with o (%folded o) (outline-filter o) (+ (%index o) 1)))
+        ((eq? key ($quote up))
+         (%with o (%folded o) (outline-filter o) (- (%index o) 1)))
+        ((eq? key ($quote home))
+         (%with o (%folded o) (outline-filter o) 0))
+        ((eq? key ($quote end))
+         (%with o (%folded o) (outline-filter o) 1000000))
+        ((eq? key ($quote toggle)) (outline-toggle o))
+        ((eq? key ($quote enter)) o)
+        (#t (list ($quote halt) ($quote operator) key)))))
+
+  ; ---- lines --------------------------------------------------------------
+
+  ($define! %children?
+    ($lambda (rows raw)
+      ($if (< raw 0) #f
+        ($if (< (+ raw 1) (length rows))
+          (< (%depth (list-ref rows raw)) (%depth (list-ref rows (+ raw 1))))
+          #f))))
+  ($define! %window
+    ($lambda (count idx limit)
+      ($let ((lim ($if (< limit 1) 1 limit)))
+        ($if (<= count lim) (list 0 count)
+          ($let* ((raw (- idx (quotient lim 2)))
+                  (start ($if (< raw 0) 0
+                           ($if (< (- count lim) raw) (- count lim) raw))))
+            (list start (+ start lim)))))))
+  ($define! %indent
+    ($lambda (d) ($if (< d 1) "" (string-append "  " (%indent (- d 1))))))
+  ($define! %row-line
+    ($lambda (rows raw row sel? folded width)
+      ($let* ((d (%depth row))
+              (child? (%children? rows raw))
+              (mark ($if child? ($if (%member? raw folded) "+" "-") " "))
+              (name (%name row))
+              (note (%note row))
+              (body ($if (equal? note "")
+                       name
+                       (string-append (pad (clip name 18) 18) " " note))))
+        (clip
+          (string-append ($if sel? "▸ " "  ")
+                         (%indent d) mark " " body)
+          width))))
+  ($define! outline-lines
+    ($lambda (o width limit)
+      ($let* ((w ($if (< width 1) 1 width))
+              (lim ($if (< limit 1) 1 limit))
+              (vs (%visible-i o))
+              (n (length vs))
+              (idx ($if (< n 1) 0 (%index o)))
+              (win (%window n idx lim))
+              (start (car win))
+              (end (cadr win))
+              (sel-raw ($if (< 0 n) (car (list-ref vs idx)) -1)))
+        (map ($lambda (p)
+               (%row-line (outline-rows o) (car p) (cadr p)
+                          (equal? (car p) sel-raw) (%folded o) w))
+             (%slice vs start end)))))
+
+  ; ---- builders -----------------------------------------------------------
+
+  ($define! outline-from-text
+    ($lambda (text)
+      (make-outline (%cap-rows (%text-rows (%lines text))))))
+  ($define! outline-from-actors
+    ($lambda (actors)
+      (make-outline
+        (%cap-rows
+          (%session-fold actors (%unique (map %a-session actors)))))))
+)

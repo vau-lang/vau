@@ -1,0 +1,379 @@
+; font-measure.vau - pure vau text measure and line spacer over vau-font-widths/kerns.
+; width(font, size, text) decodes PDF string escapes, sums WX*size/1000 and KPX*size/1000.
+; spacer(margin, runs) returns x positions for (font size text) runs in one line.
+;
+; Hot loops are single-pass fused decode+width+kern walks over the char list.
+; Avoid $let/$cond/$and?/$or? and nested lambdas inside the walk: in the
+; self-host evaluator these expand through eval and cost far more than the
+; primitive lookups they bind.  Font metric strings are cached per font id.
+
+($sequence
+($define! %fm-wx-in
+  ($lambda (wvec code)
+    ($if (equal? wvec #f)
+      600
+      (- (char->integer (string-ref wvec code)) 57344))))
+
+($define! %fm-kern-in
+  ($lambda (kvec left right)
+    ($if (equal? kvec #f)
+      0
+      (- (char->integer (string-ref kvec (+ (* left 256) right))) 58344))))
+
+($define! %fm-wx
+  ($lambda (font code)
+    (%fm-wx-in (list-ref vau-font-widths font) code)))
+
+($define! %fm-kern
+  ($lambda (font left right)
+    (%fm-kern-in (list-ref vau-font-kerns font) left right)))
+
+($define! %mp-oct
+  ($lambda (text i len count val)
+    ($if (or? (equal? count 0) (>=? i len))
+      (cons val i)
+      ($let ((c (char->integer (string-ref text i))))
+        ($if (and? (>=? c 48) (<=? c 55))
+          (%mp-oct text (+ i 1) len (- count 1) (+ (* val 8) (- c 48)))
+          (cons val i))))))
+
+($define! %mp-esc
+  ($lambda (text i len)
+    ($let ((c (char->integer (string-ref text (+ i 1)))))
+      ($if (and? (>=? c 48) (<=? c 55))
+        (%mp-oct text (+ i 1) len 3 0)
+        (cons
+          ($if (equal? c 110) 10
+            ($if (equal? c 114) 13
+              ($if (equal? c 116) 9
+                ($if (equal? c 98) 8
+                  ($if (equal? c 102) 12 c)))))
+          (+ i 2))))))
+
+($define! %mp-codes
+  ($lambda (text i len acc)
+    ($if (>=? i len)
+      (reverse acc)
+      ($let ((c (char->integer (string-ref text i))))
+        ($if (and? (equal? c 92) (<? (+ i 1) len))
+          ($let ((r (%mp-esc text i len)))
+            (%mp-codes text (cdr r) len (cons (car r) acc)))
+          (%mp-codes text (+ i 1) len (cons c acc)))))))
+
+; ---- fast single-pass decoder and metric walk ------------------------------
+
+($define! %nf-bslash (integer->char 92))
+
+($define! %nf-named
+  ($lambda (c)
+    ($if (= c 110) 10
+      ($if (= c 114) 13
+        ($if (= c 116) 9
+          ($if (= c 98) 8
+            ($if (= c 102) 12 c)))))))
+
+($define! %nf-oct
+  ($lambda (rest n val)
+    ($if (= n 0)
+      (cons val rest)
+      ($if (null? rest)
+        (cons val rest)
+        (%nf-oct-1 rest n val (char->integer (car rest)))))))
+
+($define! %nf-oct-1
+  ($lambda (rest n val c)
+    ($if (< c 48)
+      (cons val rest)
+      ($if (> c 55)
+        (cons val rest)
+        (%nf-oct (cdr rest) (- n 1) (+ (* val 8) (- c 48)))))))
+
+($define! %nf-decode
+  ($lambda (cs)
+    (%nf-decode-c (char->integer (car cs)) (cdr cs))))
+
+($define! %nf-decode-c
+  ($lambda (c rest)
+    ($if (< c 48)
+      (cons c rest)
+      ($if (> c 55)
+        (cons (%nf-named c) rest)
+        (%nf-oct rest 2 (- c 48))))))
+
+; width only, kvec absent
+($define! %nf-w-take
+  ($lambda (w r acc)
+    (%nf-w-loop w (cdr r)
+      (+ acc (- (char->integer (string-ref w (car r))) 57344)))))
+
+($define! %nf-w-esc
+  ($lambda (w esc acc)
+    ($if (< (char->integer (car esc)) 48)
+      (%nf-w-loop w (cdr esc)
+        (+ acc (- (char->integer (string-ref w (char->integer (car esc)))) 57344)))
+      ($if (> (char->integer (car esc)) 55)
+        (%nf-w-loop w (cdr esc)
+          (+ acc (- (char->integer (string-ref w (%nf-named (char->integer (car esc))))) 57344)))
+        (%nf-w-take w (%nf-decode esc) acc)))))
+
+($define! %nf-w-loop
+  ($lambda (w cs acc)
+    ($if (null? cs)
+      acc
+      ($if (char=? (car cs) %nf-bslash)
+        ($if (null? (cdr cs))
+          (+ acc (- (char->integer (string-ref w 92)) 57344))
+          (%nf-w-esc w (cdr cs) acc))
+        (%nf-w-loop w (cdr cs)
+          (+ acc (- (char->integer (string-ref w (char->integer (car cs)))) 57344)))))))
+
+; width with kerning
+($define! %nf-wk-take
+  ($lambda (w k r prev acc)
+    (%nf-wk-loop w k (cdr r) (car r) prev acc)))
+
+($define! %nf-wk-esc-next
+  ($lambda (w k esc prev acc)
+    ($if (< (char->integer (car esc)) 48)
+      (%nf-wk-loop w k (cdr esc) (char->integer (car esc)) prev acc)
+      ($if (> (char->integer (car esc)) 55)
+        (%nf-wk-loop w k (cdr esc) (%nf-named (char->integer (car esc))) prev acc)
+        (%nf-wk-take w k (%nf-decode esc) prev acc)))))
+
+($define! %nf-wk-loop
+  ($lambda (w k rest code prev acc)
+    ($if (null? rest)
+      (+ acc
+         (- (char->integer (string-ref w code)) 57344)
+         (- (char->integer (string-ref k (+ (* prev 256) code))) 58344))
+      ($if (char=? (car rest) %nf-bslash)
+        ($if (null? (cdr rest))
+          (%nf-wk-loop w k () 92 code
+            (+ acc
+               (- (char->integer (string-ref w code)) 57344)
+               (- (char->integer (string-ref k (+ (* prev 256) code))) 58344)))
+          (%nf-wk-esc-next w k (cdr rest) code
+            (+ acc
+               (- (char->integer (string-ref w code)) 57344)
+               (- (char->integer (string-ref k (+ (* prev 256) code))) 58344))))
+        (%nf-wk-loop w k (cdr rest) (char->integer (car rest)) code
+          (+ acc
+             (- (char->integer (string-ref w code)) 57344)
+             (- (char->integer (string-ref k (+ (* prev 256) code))) 58344)))))))
+
+($define! %nf-wk-next
+  ($lambda (w k rest prev acc)
+    ($if (null? rest)
+      acc
+      ($if (char=? (car rest) %nf-bslash)
+        ($if (null? (cdr rest))
+          (%nf-wk-loop w k () 92 prev acc)
+          (%nf-wk-esc-next w k (cdr rest) prev acc))
+        (%nf-wk-loop w k (cdr rest) (char->integer (car rest)) prev acc)))))
+
+($define! %nf-wk-first-pair
+  ($lambda (w k r)
+    (%nf-wk-next w k (cdr r) (car r)
+      (- (char->integer (string-ref w (car r))) 57344))))
+
+($define! %nf-wk-start
+  ($lambda (w k cs)
+    ($if (null? cs)
+      0
+      ($if (char=? (car cs) %nf-bslash)
+        ($if (null? (cdr cs))
+          (- (char->integer (string-ref w 92)) 57344)
+          (%nf-wk-first-pair w k (%nf-decode (cdr cs))))
+        (%nf-wk-next w k (cdr cs) (char->integer (car cs))
+          (- (char->integer (string-ref w (char->integer (car cs)))) 57344))))))
+
+; fixed width, no wvec
+($define! %nf-c-take
+  ($lambda (r n)
+    (%nf-c-loop (cdr r) (+ n 1))))
+
+($define! %nf-c-esc
+  ($lambda (esc n)
+    ($if (< (char->integer (car esc)) 48)
+      (%nf-c-loop (cdr esc) (+ n 1))
+      ($if (> (char->integer (car esc)) 55)
+        (%nf-c-loop (cdr esc) (+ n 1))
+        (%nf-c-take (%nf-decode esc) n)))))
+
+($define! %nf-c-loop
+  ($lambda (cs n)
+    ($if (null? cs)
+      n
+      ($if (char=? (car cs) %nf-bslash)
+        ($if (null? (cdr cs))
+          (+ n 1)
+          (%nf-c-esc (cdr cs) n))
+        (%nf-c-loop (cdr cs) (+ n 1))))))
+
+; cached font records: index 0..6 mirrors vau-font-widths/kerns positions
+($define! %nf-fonts
+  (list
+    (cons (car vau-font-widths) (car vau-font-kerns))
+    (cons (car (cdr vau-font-widths)) (car (cdr vau-font-kerns)))
+    (cons (car (cdr (cdr vau-font-widths))) (car (cdr (cdr vau-font-kerns))))
+    (cons (car (cdr (cdr (cdr vau-font-widths)))) (car (cdr (cdr (cdr vau-font-kerns)))))
+    (cons (car (cdr (cdr (cdr (cdr vau-font-widths))))) (car (cdr (cdr (cdr (cdr vau-font-kerns))))))
+    (cons (car (cdr (cdr (cdr (cdr (cdr vau-font-widths)))))) (car (cdr (cdr (cdr (cdr (cdr vau-font-kerns)))))))
+    (cons (car (cdr (cdr (cdr (cdr (cdr (cdr vau-font-widths))))))) (car (cdr (cdr (cdr (cdr (cdr (cdr vau-font-kerns))))))))))
+
+($define! %nf-font
+  ($lambda (font)
+    ($if (= font 1)
+      (car (cdr %nf-fonts))
+      ($if (= font 2)
+        (car (cdr (cdr %nf-fonts)))
+        ($if (= font 3)
+          (car (cdr (cdr (cdr %nf-fonts))))
+          ($if (= font 6)
+            (car (cdr (cdr (cdr (cdr (cdr (cdr %nf-fonts)))))))
+            ($if (= font 4)
+              (car (cdr (cdr (cdr (cdr %nf-fonts)))))
+              ($if (= font 5)
+                (car (cdr (cdr (cdr (cdr (cdr %nf-fonts))))))
+                (list-ref %nf-fonts font)))))))))
+
+; ---- old vector helpers kept for compatibility -----------------------------
+
+($define! %mp-sum-wk
+  ($lambda (wvec kvec text i len prev units)
+    ($if (>=? i len)
+      units
+      (($lambda (c)
+         ($if (equal? c 92)
+           ($if (<? (+ i 1) len)
+             (($lambda (r)
+                (%mp-sum-wk wvec kvec text (cdr r) len (car r)
+                  (+ units
+                     (- (char->integer (string-ref wvec (car r))) 57344)
+                     ($if (<? prev 0) 0
+                       (- (char->integer (string-ref kvec (+ (* prev 256) (car r)))) 58344)))))
+              (%mp-esc text i len))
+             (%mp-sum-wk wvec kvec text (+ i 1) len c
+               (+ units (- (char->integer (string-ref wvec c)) 57344)
+                  ($if (<? prev 0) 0
+                    (- (char->integer (string-ref kvec (+ (* prev 256) c))) 58344)))))
+           (%mp-sum-wk wvec kvec text (+ i 1) len c
+             (+ units (- (char->integer (string-ref wvec c)) 57344)
+                ($if (<? prev 0) 0
+                  (- (char->integer (string-ref kvec (+ (* prev 256) c))) 58344))))))
+       (char->integer (string-ref text i))))))
+
+($define! %mp-sum-w
+  ($lambda (wvec text i len units)
+    ($if (>=? i len)
+      units
+      (($lambda (c)
+         ($if (equal? c 92)
+           ($if (<? (+ i 1) len)
+             (($lambda (r)
+                (%mp-sum-w wvec text (cdr r) len
+                  (+ units (- (char->integer (string-ref wvec (car r))) 57344))))
+              (%mp-esc text i len))
+             (%mp-sum-w wvec text (+ i 1) len
+               (+ units (- (char->integer (string-ref wvec c)) 57344))))
+           (%mp-sum-w wvec text (+ i 1) len
+             (+ units (- (char->integer (string-ref wvec c)) 57344)))))
+       (char->integer (string-ref text i))))))
+
+($define! %mp-sum-c
+  ($lambda (text i len units)
+    ($if (>=? i len)
+      units
+      (($lambda (c)
+         ($if (equal? c 92)
+           ($if (<? (+ i 1) len)
+             (($lambda (r) (%mp-sum-c text (cdr r) len (+ units 600)))
+              (%mp-esc text i len))
+             (%mp-sum-c text (+ i 1) len (+ units 600)))
+           (%mp-sum-c text (+ i 1) len (+ units 600))))
+       (char->integer (string-ref text i))))))
+
+($define! %mp-units-of
+  ($lambda (wvec kvec text)
+    ($if (eq? wvec #f)
+      (* 600 (%nf-c-loop (string->list text) 0))
+      ($if (eq? kvec #f)
+        (%nf-w-loop wvec (string->list text) 0)
+        (%nf-wk-start wvec kvec (string->list text))))))
+
+($define! %mp-milli
+  ($lambda (wvec kvec size text)
+    (* (%mp-units-of wvec kvec text) size)))
+
+($define! %nf-width-rec
+  ($lambda (rec size text)
+    ($if (eq? (car rec) #f)
+      (/ (* (* 600 (%nf-c-loop (string->list text) 0)) size) 1000)
+      ($if (eq? (cdr rec) #f)
+        (/ (* (%nf-w-loop (car rec) (string->list text) 0) size) 1000)
+        (/ (* (%nf-wk-start (car rec) (cdr rec) (string->list text)) size) 1000)))))
+
+($define! width
+  ($lambda (font size text)
+    (%nf-width-rec (%nf-font font) size text)))
+
+($define! %nf-milli-rec
+  ($lambda (rec size text)
+    (* (%mp-units-of (car rec) (cdr rec) text) size)))
+
+($define! %nf-milli-font
+  ($lambda (font size text)
+    (%nf-milli-rec (%nf-font font) size text)))
+
+($define! %mp-run-font ($lambda (run) (car run)))
+($define! %mp-run-size ($lambda (run) (car (cdr run))))
+($define! %mp-run-text ($lambda (run) (car (cdr (cdr run)))))
+
+($define! %mp-begins-word
+  ($lambda (text)
+    ($if (equal? (string-length text) 0)
+      #f
+      (not? (equal? (char->integer (string-ref text 0)) 32)))))
+
+($define! %mp-ends-space
+  ($lambda (text)
+    (($lambda (len)
+       ($if (equal? len 0)
+         #f
+         (equal? (char->integer (string-ref text (- len 1))) 32)))
+     (string-length text))))
+
+($define! %sp-run-width
+  ($lambda (run)
+    (%nf-milli-font (car run) (car (cdr run)) (car (cdr (cdr run))))))
+
+($define! %sp-widths
+  ($lambda (runs acc)
+    ($if (null? runs)
+      (reverse acc)
+      (%sp-widths (cdr runs) (cons (%sp-run-width (car runs)) acc)))))
+
+($define! %sp-gap
+  ($lambda (run next)
+    ($if (%mp-begins-word (car (cdr (cdr next))))
+      ($if (not? (%mp-ends-space (car (cdr (cdr run)))))
+        (%nf-milli-font (car next) (car (cdr next)) " ")
+        0)
+      0)))
+
+($define! %sp-go
+  ($lambda (x runs widths acc)
+    ($if (null? runs)
+      (reverse acc)
+      (%sp-go
+        ($if (null? (cdr runs))
+          0
+          (+ x (car widths) (%sp-gap (car runs) (cadr runs))))
+        (cdr runs)
+        (cdr widths)
+        (cons (/ x 1000) acc)))))
+
+($define! spacer
+  ($lambda (margin runs)
+    (%sp-go (round (* margin 1000)) runs (%sp-widths runs ()) ())))
+)

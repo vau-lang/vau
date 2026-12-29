@@ -1,0 +1,73 @@
+($provide!
+ (walk? make-walk walk-editor walk-trail walk-locus walk-step walk-keys
+  walk-all-loci walk-tour-keys walk-tour walk-covers? walk-closed?)
+
+  ($import! lists-module every? last)
+
+  ($define! %member?
+    ($lambda (x xs)
+      ($if (null? xs) #f
+        ($if (equal? (car xs) x) #t
+          (%member? x (cdr xs))))))
+  ($define! %append
+    ($lambda (a b)
+      ($if (null? a) b (cons (car a) (%append (cdr a) b)))))
+
+  ($define! %walk-tools (make-encapsulation-type))
+  ($define! %walk-seal (car %walk-tools))
+  ($define! %walk1? (cadr %walk-tools))
+  ($define! %walk-open (caddr %walk-tools))
+  ($define! make-walk
+    ($lambda (e) (%walk-seal (list e (list (editor-locus e))))))
+  ($define! walk? ($lambda xs (every? %walk1? xs)))
+  ($define! walk-editor ($lambda (w) (list-ref (%walk-open w) 0)))
+  ($define! walk-trail ($lambda (w) (list-ref (%walk-open w) 1)))
+  ($define! walk-locus ($lambda (w) (car (walk-trail w))))
+
+  ($define! walk-step
+    ($lambda (w key)
+      ($let ((next (editor-key (walk-editor w) key)))
+        ($if (editor? next)
+          (%walk-seal (list next (cons (editor-locus next) (walk-trail w))))
+          next))))
+  ($define! walk-keys
+    ($lambda (w keys)
+      ($if (null? keys) w
+        ($let ((next (walk-step w (car keys))))
+          ($if (walk? next) (walk-keys next (cdr keys)) next)))))
+
+  ($define! %field-loci
+    ($lambda (i n)
+      ($if (< n 1) ()
+        (cons (list i (- 5 n)) (%field-loci i (- n 1))))))
+  ($define! %all-loci
+    ($lambda (i n)
+      ($if (< n 1) ()
+        (cons (list i) (%append (%field-loci i 5) (%all-loci (+ i 1) (- n 1)))))))
+  ($define! walk-all-loci
+    ($lambda (e) (%all-loci 0 (book-count (editor-book e)))))
+
+  ($define! %repeat-key
+    ($lambda (k n)
+      ($if (< n 1) () (cons k (%repeat-key k (- n 1))))))
+  ($define! %tour-rows
+    ($lambda (remaining fields)
+      ($if (< remaining 1) ()
+        (%append
+          (cons ($quote enter)
+                (%append (%repeat-key ($quote down) (- fields 1))
+                         (list ($quote esc))))
+          ($if (< remaining 2) ()
+            (cons ($quote down) (%tour-rows (- remaining 1) fields)))))))
+  ($define! walk-tour-keys
+    ($lambda (tiers fields)
+      (%append (%tour-rows tiers fields) (%repeat-key ($quote up) (- tiers 1)))))
+  ($define! walk-tour
+    ($lambda (w tiers fields)
+      (walk-keys w (walk-tour-keys tiers fields))))
+
+  ($define! walk-covers?
+    ($lambda (w loci)
+      (every? ($lambda (l) (%member? l (walk-trail w))) loci)))
+  ($define! walk-closed?
+    ($lambda (w) (equal? (car (walk-trail w)) (last (walk-trail w))))))

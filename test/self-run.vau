@@ -1,0 +1,11 @@
+($let ()
+  ($define! term ($quote ($define! loaded-value (+ 2 3))))
+  (with-output-to-file "self-run" ($lambda () (write term)))
+  ($define! p (open-input-file "self-run"))
+  ($define! back (read p))
+  (close-input-file p)
+  ($define! mod (get-module "self-run"))
+  ($define! got (eval ($quote loaded-value) mod))
+  (list
+    (list ($quote roundtrip) (equal? back term))
+    (list ($quote load-run) (equal? got 5))))

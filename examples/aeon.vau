@@ -1,0 +1,152 @@
+($let ()
+  ; aeon.vau -- one loop over the actor/operative bend, in Kernel.
+  ; run: bin/vau examples/aeon.vau
+  ;
+  ; One move is (eval form env), recorded as a trace (op form result).
+  ; A section is a run of moves over one environment: (address form env m port).
+  ; Holonomy is eq? on the first and last trace result, read off the moves.
+  ; Period is read from the move list, not declared.
+  ; The context H is an environment. The prediction is a value.
+
+  ($define! all-true?
+    ($lambda (rows)
+      ($if (null? rows) #t
+        ($if (cadr (car rows)) (all-true? (cdr rows)) #f))))
+  ($define! square ($lambda (n) (* n n)))
+  ($define! last-of
+    ($lambda (xs)
+      ($if (null? (cdr xs)) (car xs) (last-of (cdr xs)))))
+  ($define! moved? ($lambda (a b) (not? (eq? a b))))
+
+  ; --- the loop: loss and admission on values ---
+  ($define! predict ($lambda (H) (+ (* 2 H) 1)))
+  ($define! loss ($lambda (p z) (square (- p z))))
+  ($define! H 2)
+  ($define! P (predict H))
+  ($define! z-admit 5)
+  ($define! z-miss 6)
+
+  ; --- one form, three moves ---
+  ($define! x 1)
+  ($define! form ($quote (+ x 1)))
+  ($define! env0 (get-current-environment))
+  ($define! ref (eval form env0))
+  ($define! snap (cons form ref))
+
+  ; syntax bend: raw operand tree, dynamic caller env, static captured env
+  ($define! bend-op
+    ($vau (f) env
+      (list (eval f env) x)))
+  ($define! seen ($let ((x 10)) (bend-op (+ x 1))))
+
+  ; control bend: the actor holds env0 by reference across wait and send
+  ($define! act
+    (make-actor ($quote a0)
+      ($lambda ()
+        ($let ((v (wait inbox)))
+          (list v x (+ x 1))))
+      env0
+      ($quote v1)))
+  ($define! waiting (run-actor act))
+  ($define! port (cadr waiting))
+  ($define! resumed ($let ((x 10)) (send port ($quote go))))
+  ($define! actor-row (cadr resumed))
+  ($define! actor-x (list-ref actor-row 1))
+  ($define! actor-val (list-ref actor-row 2))
+
+  ; --- three traces: the core $traced operative emits them ---
+  ($define! t-direct ($traced (+ x 1)))
+  ($define! t-op ($let ((x 10)) ($traced (+ x 1))))
+  ($define! t-actor (make-trace ($quote eval) form actor-val))
+  ($define! moves (list t-direct t-op t-actor))
+
+  ; measured moves: one eval gives value, trace, and cost
+  ($define! m-direct ($move (+ x 1)))
+  ($define! m-op ($let ((x 10)) ($move (+ x 1))))
+  ($define! m-direct2 ($move (+ x 1)))
+  ($define! move-closed-row (list m-direct m-direct2))
+  ($define! move-moved-row (list m-direct m-op))
+
+  ; period and holonomy read from the moves
+  ($define! period (- (length moves) 1))
+  ($define! holonomy (section-closed-holonomy moves))
+  ($define! guard (number? (trace-result t-op)))
+
+  ; the section: one run of moves over env0, ended by the actor port
+  ($define! sec (make-section ($quote a0) form env0 period port))
+
+  ; shared frame: $set! mutates the env the actor holds, so transport moves
+  ($define! act2
+    (make-actor ($quote a1)
+      ($lambda ()
+        ($let ((signal (wait inbox)))
+          x))
+      env0
+      ($quote v1)))
+  ($define! parked2 (run-actor act2))
+  ($define! port2 (cadr parked2))
+  ($define! before2 (eval ($quote x) env0))
+  ($set! env0 x ($quote new))
+  ($define! after2 (cadr (send port2 ($quote go))))
+  ($define! t-before (make-trace ($quote eval) ($quote x) before2))
+  ($define! t-after (make-trace ($quote eval) ($quote x) after2))
+  ($define! shared-holonomy (section-closed-holonomy (list t-before t-after)))
+
+  ; fold and unfold a value; the projection is idempotent
+  ($define! unfold ($lambda (n) (+ n 1)))
+  ($define! fold ($lambda (n) (- n 1)))
+  ($define! project ($lambda (n) (unfold (fold n))))
+
+  ($define! rows
+    (list
+      (list ($quote admission)
+        (list
+          (list ($quote admit-z5) (= (loss P z-admit) 0))
+          (list ($quote miss-z6) (= (loss P z-miss) 1))))
+      (list ($quote aeon)
+        (list
+          (list ($quote fit-idempotent) (= (project 7) (project (project 7))))
+          (list ($quote period-2) (= period 2))
+          (list ($quote trace-count-3) (= (length moves) 3))
+          (list ($quote holonomy-zero) (eq? holonomy ($quote zero)))
+          (list ($quote env-moved) (moved? 10 (cadr seen)))))
+      (list ($quote bend)
+        (list
+          (list ($quote direct-2) (= ref 2))
+          (list ($quote op-dynamic-11) (= (car seen) 11))
+          (list ($quote op-static-1) (= (cadr seen) 1))
+          (list ($quote actor-x-1) (= actor-x 1))
+          (list ($quote actor-val-2) (= actor-val 2))
+          (list ($quote version-v1) (eq? (actor-version act) ($quote v1)))))
+      (list ($quote records)
+        (list
+          (list ($quote trace?) (trace? t-op))
+          (list ($quote trace-form) (equal? (trace-form t-op) (car snap)))
+          (list ($quote guard) guard)
+          (list ($quote section?) (section? sec))
+          (list ($quote section-env) (eq? (section-env sec) env0))
+          (list ($quote section-period-is-m) (= (section-period sec) period))
+          (list ($quote section-port) (eq? (section-port sec) port))))
+      (list ($quote transport)
+        (list
+          (list ($quote before-1) (= before2 1))
+          (list ($quote after-new) (eq? after2 ($quote new)))
+          (list ($quote shared-moved) (eq? shared-holonomy ($quote moved)))
+          (list ($quote trace-kept) (equal? (trace-result t-after) after2))))
+      (list ($quote move)
+        (list
+          (list ($quote move?) (move? m-direct))
+          (list ($quote value) (= (move-value m-direct) 2))
+          (list ($quote trace?) (trace? (move-trace m-direct)))
+          (list ($quote cost?) (cost? (move-cost m-direct)))
+          (list ($quote op) (eq? (move-op m-direct) ($quote +)))
+          (list ($quote closed) (move-closed? move-closed-row))
+          (list ($quote moved) (eq? (moves-holonomy move-moved-row) ($quote moved)))))))
+
+  (list
+    (list ($quote admission) (all-true? (cadr (list-ref rows 0))))
+    (list ($quote aeon) (all-true? (cadr (list-ref rows 1))))
+    (list ($quote bend) (all-true? (cadr (list-ref rows 2))))
+    (list ($quote records) (all-true? (cadr (list-ref rows 3))))
+    (list ($quote transport) (all-true? (cadr (list-ref rows 4))))
+    (list ($quote move) (all-true? (cadr (list-ref rows 5))))))

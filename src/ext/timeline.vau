@@ -1,0 +1,263 @@
+; timeline.vau -- an immutable timeline of play, wait, and section calls.
+; A frame is a pure function of time.  Each play segment names a motion:
+; (from to locus rate run).  Channels check every frame.
+
+($provide!
+ (rate-apply rate-linear rate-smooth rate-smoothstep rate-there-and-back
+  make-motion motion? motion-run
+  motion-from motion-to motion-locus motion-rate
+  motion-begin motion-finish
+  make-play make-wait make-timeline-section
+  make-timeline timeline? timeline-total
+  timeline-frame timeline-frame-text timeline-frames
+  timeline-sections timeline-section-times
+  scene-demo-timeline)
+
+  ($import! lists-module tree-ref tree-put)
+  ($import! text-module show)
+
+  ($define! %lerp
+    ($lambda (a b u)
+      (+ a (* (- b a) u))))
+
+  ; ---- rate functions ----------------------------------------------------
+
+  ($define! rate-apply
+    ($lambda (rate t)
+      (rate ($if (< t 0) 0 ($if (< 1 t) 1 t)))))
+  ($define! rate-linear ($lambda (t) t))
+  ($define! rate-smooth
+    ($lambda (t) (+ (* 3 t t) (* -2 t t t))))
+  ($define! rate-smoothstep rate-smooth)
+  ($define! rate-there-and-back
+    ($lambda (t)
+      (rate-smooth ($if (< t 0.5) (* 2 t) (* 2 (- 1 t))))))
+
+  ; ---- motion ------------------------------------------------------------
+
+  ($define! make-motion
+    ($lambda (from to locus rate run)
+      (list ($quote motion) from to locus rate run)))
+  ($define! motion?
+    ($lambda (m) ($and? (pair? m) (eq? (car m) ($quote motion)))))
+  ($define! %m-from ($lambda (m) (list-ref m 1)))
+  ($define! %m-to ($lambda (m) (list-ref m 2)))
+  ($define! %m-locus ($lambda (m) (list-ref m 3)))
+  ($define! %m-rate ($lambda (m) (list-ref m 4)))
+  ($define! motion-run ($lambda (m) (list-ref m 5)))
+  ($define! motion-from %m-from)
+  ($define! motion-to %m-to)
+  ($define! motion-locus %m-locus)
+  ($define! motion-rate %m-rate)
+  ($define! %m-frame
+    ($lambda (m t)
+      ($let ((run (motion-run m)))
+        ($let ((u (rate-apply (%m-rate m) (/ t run))))
+          ($let ((a (tree-ref (%m-from m) (%m-locus m))))
+            ($let ((b (tree-ref (%m-to m) (%m-locus m))))
+              (tree-put (%m-from m) (%m-locus m) (%lerp a b u))))))))
+  ($define! motion-begin
+    ($lambda (m)
+      ($if (equal? (%m-frame m 0) (%m-from m))
+        ($quote ok) ($quote miss))))
+  ($define! motion-finish
+    ($lambda (m)
+      ($if (equal? (%m-frame m (motion-run m)) (%m-to m))
+        ($quote ok) ($quote miss))))
+
+  ($define! %motions
+    ($lambda (x)
+      ($if (motion? x) (list x) x)))
+  ($define! %motions-run
+    ($lambda (ms)
+      ($if (null? ms) 0
+        ($let ((m (%motions-run (cdr ms)))
+               (r (motion-run (car ms))))
+          ($if (< m r) r m)))))
+  ($define! %motions-apply
+    ($lambda (ms term t)
+      ($if (null? ms) term
+        (%motions-apply (cdr ms)
+          (tree-put term (motion-locus (car ms))
+            (tree-ref (%m-frame (car ms) t) (motion-locus (car ms))))
+          t))))
+  ($define! %motions-end
+    ($lambda (ms term)
+      (%motions-apply ms term (%motions-run ms))))
+
+  ; ---- raw segments ------------------------------------------------------
+
+  ($define! make-play
+    ($lambda (ms) (list ($quote play) ms)))
+  ($define! make-wait
+    ($lambda (run) (list ($quote wait) run)))
+  ($define! make-timeline-section
+    ($lambda (name) (list ($quote section) name)))
+
+  ; ---- compiled timeline -------------------------------------------------
+
+  ($define! %compile
+    ($lambda (term segs t acc)
+      ($if (null? segs) (reverse acc)
+        ($let ((s (car segs)))
+          ($if (eq? (car s) ($quote section))
+            (%compile term (cdr segs) t
+              (cons (list ($quote section) (cadr s) t 0 term) acc))
+            ($if (eq? (car s) ($quote wait))
+              ($let ((run (cadr s)))
+                (%compile term (cdr segs) (+ t run)
+                  (cons (list ($quote wait) () t run term) acc)))
+              ($let* ((ms (%motions (cadr s)))
+                      (run (%motions-run ms))
+                      (next (%motions-end ms term)))
+                (%compile next (cdr segs) (+ t run)
+                  (cons (list ($quote play) ms t run term) acc)))))))))
+
+  ($define! make-timeline
+    ($lambda (base segments channels)
+      ($let ((compiled (%compile base segments 0 ())))
+        (list ($quote timeline) base compiled channels
+              (%total-go compiled 0)))))
+  ($define! timeline?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote timeline)))))
+  ($define! %tl-compiled ($lambda (tl) (list-ref tl 2)))
+  ($define! %tl-channels ($lambda (tl) (list-ref tl 3)))
+  ($define! timeline-total
+    ($lambda (tl) (list-ref tl 4)))
+  ($define! %total-go
+    ($lambda (segs acc)
+      ($if (null? segs) acc
+        ($let ((s (car segs)))
+          (%total-go (cdr segs)
+            ($let ((end (+ (list-ref s 2) (list-ref s 3))))
+              ($if (< acc end) end acc)))))))
+  ($define! %find-seg
+    ($lambda (segs t last)
+      ($if (null? segs) last
+        ($let ((s (car segs)))
+          ($if (eq? (car s) ($quote section))
+            (%find-seg (cdr segs) t last)
+            ($let ((start (list-ref s 2))
+                   (run (list-ref s 3)))
+              ($if (< t start)
+                last
+                ($if (< t (+ start run))
+                  s
+                  (%find-seg (cdr segs) t s)))))))))
+  ($define! %section-go
+    ($lambda (segs t name)
+      ($if (null? segs) name
+        ($let ((s (car segs)))
+          ($if (eq? (car s) ($quote section))
+            ($if (<= (list-ref s 2) t)
+              (%section-go (cdr segs) t (cadr s))
+              (%section-go (cdr segs) t name))
+            (%section-go (cdr segs) t name))))))
+  ($define! timeline-frame
+    ($lambda (tl t)
+      ($let ((segs (%tl-compiled tl)))
+        ($let ((seg (%find-seg segs t #f)))
+          ($if (eq? seg #f)
+            (list ($quote none) (list-ref tl 1) 0 1)
+            ($let ((kind (car seg)))
+              ($let ((payload (cadr seg)))
+                ($let ((start (list-ref seg 2)))
+                  ($let ((run (list-ref seg 3)))
+                    ($let ((local ($if (< t start) 0
+                                 ($if (< (- t start) run) (- t start) run))))
+                      (list
+                        (%section-go segs t ($quote none))
+                        ($if (eq? kind ($quote play))
+                          (%motions-apply payload (list-ref seg 4) local)
+                          (list-ref seg 4))
+                        local run)))))))))))
+  ($define! timeline-sections
+    ($lambda (tl)
+      (%sections-go (%tl-compiled tl) ())))
+  ($define! %sections-go
+    ($lambda (segs acc)
+      ($if (null? segs) (reverse acc)
+        ($let ((s (car segs)))
+          ($if (eq? (car s) ($quote section))
+            (%sections-go (cdr segs)
+              (cons (list (cadr s) (list-ref s 2)) acc))
+            (%sections-go (cdr segs) acc))))))
+  ($define! timeline-section-times
+    ($lambda (tl)
+      (map ($lambda (s) (cadr s)) (timeline-sections tl))))
+
+  ; ---- text --------------------------------------------------------------
+
+  ($define! %stat
+    ($lambda (r)
+      ($if (number? r) (number->string r) (show r))))
+  ($define! %checks-text
+    ($lambda (chs term)
+      ($if (null? chs) ""
+        ($let ((c (car chs)))
+          (string-append (symbol->string (channel-name c)) " "
+                         (symbol->string (channel-check c term))
+                         ($if (null? (cdr chs)) "" "  ")
+                         (%checks-text (cdr chs) term))))))
+  ($define! timeline-frame-text
+    ($lambda (tl t width)
+      ($let ((fr (timeline-frame tl t)))
+        ($let ((sec (car fr)))
+          ($let ((term (cadr fr)))
+            ($let ((local (caddr fr)))
+              ($let ((run (list-ref fr 3)))
+                ($let ((total (timeline-total tl)))
+                  ($let ((head (string-append "T=" (%stat t) "/" (%stat total)
+                                 "  section " (symbol->string sec)
+                                 "  local " (%stat local) "/" (%stat run))))
+                    ($let ((term-line (string-append "term " (show term))))
+                      ($let ((chan-line (string-append "channels "
+                                           (%checks-text (%tl-channels tl) term))))
+                        (string-append head "\n" term-line "\n" chan-line))))))))))))
+  ($define! timeline-frames
+    ($lambda (tl steps width)
+      (%frames-go tl steps width 0 "")))
+  ($define! %frames-go
+    ($lambda (tl steps width i acc)
+      ($if (< steps i) acc
+        ($let ((total (timeline-total tl)))
+          ($let ((t (/ (* i total) steps)))
+            ($let ((text (timeline-frame-text tl t width)))
+              (%frames-go tl steps width (+ i 1)
+                (string-append acc text "\f"))))))))
+
+  ; ---- demo --------------------------------------------------------------
+
+  ($define! %locus (list 1 0 1 0))
+  ($define! %range-law
+    ($lambda (term)
+      ($let ((v (tree-ref term %locus)))
+        ($if (number? v)
+          ($if (<= 1 v)
+            ($if (<= v 9) ($quote ok) ($quote miss))
+            ($quote miss))
+          ($quote miss)))))
+  ($define! %pair-law
+    ($lambda (term)
+      ($let ((v (tree-ref term %locus)))
+        ($if (equal? (tree-ref (tree-put term %locus v) %locus) v)
+          ($quote ok) ($quote miss)))))
+  ($define! scene-demo-timeline
+    ($lambda ()
+      ($let ((base ($quote (a (b 1) (c 2)))))
+        ($let ((goal ($quote (a (b 9) (c 2)))))
+          ($let ((motion (make-motion base goal %locus rate-smooth 4)))
+            ($let ((segments
+                    (list
+                      (make-timeline-section ($quote open))
+                      (make-wait 1)
+                      (make-timeline-section ($quote move))
+                      (make-play motion)
+                      (make-timeline-section ($quote hold))
+                      (make-wait 2))))
+              ($let ((channels
+                      (list
+                        (make-channel ($quote range) %range-law)
+                        (make-channel ($quote pairing) %pair-law))))
+                (make-timeline base segments channels))))))))
+)

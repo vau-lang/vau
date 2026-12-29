@@ -1,0 +1,396 @@
+($provide!
+ (picker? make-picker picker-rows picker-index picker-row picker-next picker-prev
+  picker-choose picker-frame
+  panel? make-panel panel-id panel-label panel-rows
+  editor? make-editor editor-book editor-locus editor-index editor-field editor-depth
+  editor-present editor-row editor-current editor-value editor-text editor-at editor-edit
+  editor-key editor-frame editor-blocks editor-block editor-command book-index-of
+  editor-settled? editor-narrow editor-choose
+  word-field word-field-name word-field-literal editor-at-field? editor-field-bar
+  proposal? proposal-locus proposal-before proposal-after editor-propose editor-accept)
+
+  ($import! lists-module every?)
+  ($import! text-module join)
+
+  ($define! %picker-tools (make-encapsulation-type))
+  ($define! %picker-seal (car %picker-tools))
+  ($define! %picker1? (cadr %picker-tools))
+  ($define! %picker-open (caddr %picker-tools))
+  ($define! make-picker ($lambda (rows index) (%picker-seal (list rows index))))
+  ($define! picker? ($lambda xs (every? %picker1? xs)))
+  ($define! picker-rows ($lambda (p) (list-ref (%picker-open p) 0)))
+  ($define! picker-index ($lambda (p) (list-ref (%picker-open p) 1)))
+  ($define! picker-row
+    ($lambda (p)
+      ($let ((rows (picker-rows p)))
+        ($let ((i (picker-index p)))
+          ($if (< i (length rows)) (list-ref rows i) #f)))))
+  ($define! picker-next
+    ($lambda (p)
+      ($let ((rows (picker-rows p)))
+        ($let ((i (picker-index p)))
+          ($if (< (+ i 1) (length rows)) (make-picker rows (+ i 1)) p)))))
+  ($define! picker-prev
+    ($lambda (p)
+      ($let ((rows (picker-rows p)))
+        ($let ((i (picker-index p)))
+          ($if (< 0 i) (make-picker rows (- i 1)) p)))))
+  ($define! picker-choose ($lambda (p) (picker-row p)))
+  ($define! picker-frame
+    ($lambda (p)
+      (list ($quote picker) (length (picker-rows p)) (picker-index p)
+            (picker-row p))))
+
+  ($define! %panel-tools (make-encapsulation-type))
+  ($define! %panel-seal (car %panel-tools))
+  ($define! %panel1? (cadr %panel-tools))
+  ($define! %panel-open (caddr %panel-tools))
+  ($define! make-panel
+    ($lambda (id label rows) (%panel-seal (list id label rows))))
+  ($define! panel? ($lambda xs (every? %panel1? xs)))
+  ($define! panel-id ($lambda (p) (list-ref (%panel-open p) 0)))
+  ($define! panel-label ($lambda (p) (list-ref (%panel-open p) 1)))
+  ($define! panel-rows ($lambda (p) (list-ref (%panel-open p) 2)))
+
+  ($define! %editor-tools (make-encapsulation-type))
+  ($define! %editor-seal (car %editor-tools))
+  ($define! %editor1? (cadr %editor-tools))
+  ($define! %editor-open (caddr %editor-tools))
+  ($define! %valid-locus?
+    ($lambda (locus)
+      ($if (pair? locus)
+        ($if (integer? (car locus))
+          ($if (null? (cdr locus))
+            #t
+            ($if (pair? (cdr locus))
+              ($if (null? (cddr locus))
+                ($if (integer? (cadr locus)) #t #f)
+                #f)
+              #f))
+          #f)
+        #f)))
+  ($define! make-editor
+    ($lambda (book locus present)
+      ($if (%valid-locus? locus)
+        (%editor-seal (list book locus present))
+        (car 0))))
+  ($define! editor? ($lambda xs (every? %editor1? xs)))
+  ($define! editor-book ($lambda (e) (list-ref (%editor-open e) 0)))
+  ($define! editor-locus ($lambda (e) (list-ref (%editor-open e) 1)))
+  ($define! editor-present ($lambda (e) (list-ref (%editor-open e) 2)))
+  ($define! editor-index
+    ($lambda (e) (car (editor-locus e))))
+  ($define! editor-depth
+    ($lambda (e) (length (editor-locus e))))
+  ($define! editor-field
+    ($lambda (e)
+      ($let ((locus (editor-locus e)))
+        ($if (null? (cdr locus)) #f (cadr locus)))))
+  ($define! %word-at
+    ($lambda (words i)
+      ($if (< i 0) #f
+        ($if (null? words) #f
+          ($if (= i 0) (car words)
+            (%word-at (cdr words) (- i 1)))))))
+  ($define! editor-row
+    ($lambda (e)
+      (%word-at (book-words (editor-book e)) (editor-index e))))
+  ($define! editor-current ($lambda (e) (editor-row e)))
+  ($define! book-index-of
+    ($lambda (b name)
+      ($let ((words (book-words b)))
+        (%book-index-scan words name 0))))
+  ($define! %book-index-scan
+    ($lambda (words name i)
+      ($if (null? words) 0
+        ($if (eq? (word-name (car words)) name) i
+          (%book-index-scan (cdr words) name (+ i 1))))))
+  ; A word's fields by number, 0 to 4; #f for no word or no such field.
+  ($define! word-field
+    ($lambda (w f)
+      ($if (eq? w #f) #f
+        ($if (= f 0) (word-name w)
+          ($if (= f 1) (word-usage w)
+            ($if (= f 2) (word-summary w)
+              ($if (= f 3) (word-example w)
+                ($if (= f 4) (word-source w) #f))))))))
+  ($define! word-field-name
+    ($lambda (f)
+      ($if (= f 0) ($quote name)
+        ($if (= f 1) ($quote usage)
+          ($if (= f 2) ($quote summary)
+            ($if (= f 3) ($quote example)
+              ($quote source)))))))
+  ; The field as it would be written in source.
+  ($define! word-field-literal
+    ($lambda (w f)
+      ($let* ((x (word-field w f)) (text (guard-show x)))
+        ($if (string? x) (string-append "\"" text "\"")
+          ($if (symbol? x) (string-append "'" text) text)))))
+  ($define! editor-at-field?
+    ($lambda (e f)
+      ($if (= 2 (editor-depth e)) (equal? f (editor-field e)) #f)))
+  ; One line naming the fields with the current one marked, or no line at all
+  ; when the editor is not on a field.
+  ($define! editor-field-bar
+    ($lambda (e)
+      ($if (= 2 (editor-depth e))
+        (list
+          (join "  "
+            (map ($lambda (f)
+                   (string-append ($if (editor-at-field? e f) "> " "")
+                     (symbol->string (word-field-name f))))
+                 (list 0 1 2 3 4))))
+        ())))
+  ($define! editor-at
+    ($lambda (e)
+      ($let ((w (editor-row e)))
+        ($if (eq? w #f) #f
+          ($if (= (editor-depth e) 1) w
+            ($let ((f (editor-field e)))
+              ($if (< -1 f)
+                ($if (< f 5) (word-field w f) #f)
+                #f)))))))
+  ($define! editor-value ($lambda (e) (editor-at e)))
+  ($define! editor-text
+    ($lambda (e) (guard-show (editor-at e))))
+  ($define! %parse-field
+    ($lambda (f text)
+      ($if (= f 0) (string->symbol text)
+        ($if (= f 2) (string->symbol text)
+          ($if (= f 3)
+            ($if (equal? text "()") () text)
+            text)))))
+  ($define! %proposal-tools (make-encapsulation-type))
+  ($define! %proposal-seal (car %proposal-tools))
+  ($define! %proposal1? (cadr %proposal-tools))
+  ($define! %proposal-open (caddr %proposal-tools))
+  ($define! make-proposal
+    ($lambda (locus before after) (%proposal-seal (list locus before after))))
+  ($define! proposal? ($lambda xs (every? %proposal1? xs)))
+  ($define! proposal-locus ($lambda (p) (list-ref (%proposal-open p) 0)))
+  ($define! proposal-before ($lambda (p) (list-ref (%proposal-open p) 1)))
+  ($define! proposal-after ($lambda (p) (list-ref (%proposal-open p) 2)))
+  ($define! %locus-in-range?
+    ($lambda (book locus)
+      ($if (%valid-locus? locus)
+        ($let ((i (car locus)))
+          ($if (< i 0)
+            #f
+            ($if (< i (book-count book))
+              ($if (null? (cdr locus))
+                #t
+                ($let ((f (cadr locus)))
+                  ($if (< f 0) #f
+                    ($if (< f 5) #t #f))))
+              #f)))
+        #f)))
+  ($define! %locus-parse
+    ($lambda (locus text)
+      ($if (null? (cdr locus))
+        text
+        (%parse-field (cadr locus) text))))
+  ($define! editor-propose
+    ($lambda (e locus text)
+      ($if (%locus-in-range? (editor-book e) locus)
+        ($let ((probe (make-editor (editor-book e) locus (editor-present e))))
+          (make-proposal locus (editor-at probe) (%locus-parse locus text)))
+        #f)))
+  ($define! %replace-field
+    ($lambda (w f v)
+      ($if (= f 0)
+        (make-word v (word-usage w) (word-summary w) (word-example w) (word-source w))
+        ($if (= f 1)
+          (make-word (word-name w) v (word-summary w) (word-example w) (word-source w))
+          ($if (= f 2)
+            (make-word (word-name w) (word-usage w) v (word-example w) (word-source w))
+            ($if (= f 3)
+              (make-word (word-name w) (word-usage w) (word-summary w) v (word-source w))
+              (make-word (word-name w) (word-usage w) (word-summary w)
+                         (word-example w) v)))))))
+  ($define! %change-words
+    ($lambda (words i f v)
+      ($if (null? words) ()
+        ($if (= i 0)
+          (cons (%replace-field (car words) f v) (cdr words))
+          (cons (car words) (%change-words (cdr words) (- i 1) f v))))))
+  ($define! %change-at
+    ($lambda (book i f v)
+      (make-book (%change-words (book-words book) i f v))))
+  ($define! %change-row
+    ($lambda (words i v)
+      ($if (null? words) ()
+        ($if (= i 0)
+          (cons v (cdr words))
+          (cons (car words) (%change-row (cdr words) (- i 1) v))))))
+  ($define! editor-accept
+    ($lambda (e p)
+      ($if (proposal? p)
+        ($let ((locus (proposal-locus p)))
+          ($if (%locus-in-range? (editor-book e) locus)
+            ($let ((book (editor-book e)))
+              ($if (null? (cdr locus))
+                (make-editor
+                  (make-book (%change-row (book-words book) (car locus)
+                                          (proposal-after p)))
+                  (editor-locus e) (editor-present e))
+                (make-editor
+                  (%change-at book (car locus) (cadr locus) (proposal-after p))
+                  (editor-locus e) (editor-present e))))
+            (list ($quote halt) ($quote operator) ($quote accept) ($quote locus))))
+        (list ($quote halt) ($quote operator) ($quote accept) ($quote proposal)))))
+  ($define! editor-edit
+    ($lambda (e text)
+      ($if (not? (= (editor-depth e) 2))
+        (list ($quote halt) ($quote operator) ($quote edit) ($quote depth))
+        ($let ((w (editor-row e)))
+          ($if (eq? w #f)
+            (list ($quote halt) ($quote operator) ($quote edit) ($quote row))
+            ($let ((f (editor-field e)))
+              ($if (< -1 f)
+                ($if (< f 5)
+                  (make-editor
+                    (%change-at (editor-book e) (editor-index e) f
+                                (%parse-field f text))
+                    (editor-locus e) (editor-present e))
+                  (list ($quote halt) ($quote operator) ($quote edit) ($quote field)))
+                (list ($quote halt) ($quote operator) ($quote edit) ($quote field)))))))))
+
+  ; ---- unsettled fields: a field may hold the guard of what it could be ----
+
+  ($define! %field-focused?
+    ($lambda (e)
+      ($if (= (editor-depth e) 2) (%locus-in-range? (editor-book e) (editor-locus e)) #f)))
+  ($define! editor-settled?
+    ($lambda (e) (not? (guard? (editor-at e)))))
+  ($define! %put-field
+    ($lambda (e v)
+      (make-editor (%change-at (editor-book e) (editor-index e) (editor-field e) v)
+                   (editor-locus e) (editor-present e))))
+  ($define! %as-field-guard
+    ($lambda (v) ($if (guard? v) v (guard-cases v))))
+  ; Keep only what g admits.  One member left settles the field to that value.
+  ; Nothing left is a halt, and the editor given is unchanged.
+  ($define! editor-narrow
+    ($lambda (e g)
+      ($if (%field-focused? e)
+        ($let* ((left (guard-meet (%as-field-guard (editor-at e)) g))
+                (members (guard-members left)))
+          ($if (guard-empty? left)
+            (list ($quote halt) ($quote operator) ($quote narrow) ($quote empty))
+            (%put-field e
+              ($if (pair? members)
+                ($if (null? (cdr members)) (car members) left)
+                left))))
+        (list ($quote halt) ($quote operator) ($quote narrow) ($quote field)))))
+  ($define! %prefix?
+    ($lambda (p s)
+      ($if (<=? (string-length p) (string-length s))
+        (string=? p (substring s 0 (string-length p)))
+        #f)))
+  ; Narrow by typed text: an exact match wins, else every member it begins.
+  ; When the guard cannot list its members, the text is the value.
+  ($define! editor-choose
+    ($lambda (e text)
+      ($if (%field-focused? e)
+        ($let ((members (guard-members (%as-field-guard (editor-at e)))))
+          (editor-narrow e
+            ($if (pair? members)
+              ($let ((exact (filter ($lambda (x) (string=? text (guard-show x))) members)))
+                (apply guard-cases
+                  ($if (pair? exact) exact
+                    (filter ($lambda (x) (%prefix? text (guard-show x))) members))))
+              (guard-cases (%parse-field (editor-field e) text)))))
+        (list ($quote halt) ($quote operator) ($quote narrow) ($quote field)))))
+  ($define! editor-key
+    ($lambda (e key)
+      ($if (eq? key ($quote down))
+        ($if (= (editor-depth e) 1)
+          ($let ((i (editor-index e)))
+            ($let ((n (book-count (editor-book e))))
+              ($if (< i (- n 1))
+                (make-editor (editor-book e) (list (+ i 1)) (editor-present e))
+                e)))
+          ($let ((i (editor-index e)))
+            ($let ((f (editor-field e)))
+              ($if (< f 4)
+                (make-editor (editor-book e) (list i (+ f 1)) (editor-present e))
+                e))))
+        ($if (eq? key ($quote up))
+          ($if (= (editor-depth e) 1)
+            ($let ((i (editor-index e)))
+              ($if (< 0 i)
+                (make-editor (editor-book e) (list (- i 1)) (editor-present e))
+                e))
+            ($let ((i (editor-index e)))
+              ($let ((f (editor-field e)))
+                ($if (< 0 f)
+                  (make-editor (editor-book e) (list i (- f 1)) (editor-present e))
+                  e))))
+          ($if (eq? key ($quote enter))
+            ($if (= (editor-depth e) 1)
+              (make-editor (editor-book e)
+                           (list (editor-index e) 0)
+                           (editor-present e))
+              e)
+            ($if (eq? key ($quote esc))
+              ($if (= (editor-depth e) 2)
+                (make-editor (editor-book e)
+                             (list (editor-index e))
+                             (editor-present e))
+                e)
+              (list ($quote halt) ($quote operator) key)))))))
+  ($define! %preview-row
+    ($lambda (w e f)
+      (list ($if (equal? (editor-field e) f) ($quote >) ($quote |))
+            (word-field-name f)
+            (word-field w f))))
+  ($define! editor-frame
+    ($lambda (e)
+      ($let ((w (editor-row e)))
+        (list ($quote frame)
+          (make-panel ($quote pick) ($quote words)
+            (list (length (book-words (editor-book e)))
+                  (editor-index e) (word-name w)))
+          (make-panel ($quote preview) (word-name w)
+            (list (%preview-row w e 0)
+                  (%preview-row w e 1)
+                  (%preview-row w e 2)
+                  (%preview-row w e 3)
+                  (%preview-row w e 4)))
+          (make-panel ($quote docs) ($quote status)
+            (docs-cut (make-book (list w)) (editor-present e)))))))
+  ($define! editor-blocks
+    ($lambda (e) (list ($quote pick) ($quote preview) ($quote docs))))
+  ($define! editor-block
+    ($lambda (e id)
+      ($let ((f (editor-frame e)))
+        (%editor-panel-find (cdr f) id))))
+  ($define! %editor-panel-find
+    ($lambda (panels id)
+      ($if (null? panels) #f
+        ($if (eq? (panel-id (car panels)) id) (car panels)
+          (%editor-panel-find (cdr panels) id)))))
+  ($define! editor-command
+    ($lambda (e cmd)
+      ($if (null? cmd)
+        (list ($quote halt) ($quote empty))
+        ($let ((head (car cmd)))
+          ($if (eq? head ($quote down))
+            (editor-key e ($quote down))
+            ($if (eq? head ($quote up))
+              (editor-key e ($quote up))
+              ($if (eq? head ($quote enter))
+                (editor-key e ($quote enter))
+                ($if (eq? head ($quote esc))
+                  (editor-key e ($quote esc))
+                  ($if (eq? head ($quote edit))
+                    ($if (null? (cdr cmd))
+                      (list ($quote halt) ($quote edit))
+                      (editor-edit e (cadr cmd)))
+                    ($if (eq? head ($quote choose))
+                      ($if (null? (cdr cmd))
+                        (list ($quote halt) ($quote choose))
+                        (editor-choose e (cadr cmd)))
+                      (list ($quote halt) ($quote operator) cmd)))))))))))
+)

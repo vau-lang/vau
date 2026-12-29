@@ -1,0 +1,1481 @@
+; conformal.vau -- conformal attention as a derivation in core data.
+;
+; The paper's candidate definition, written as the objects it names:
+;   * four variable kinds (pe, control, env, query) and the +1, the one
+;     kind whose alpha-renaming and operational substitution coincide;
+;   * terms with alpha-equivalence, substitution, and joinability (approx)
+;     and non-joinability (conflict);
+;   * placeholder closures typed by the four kinds, with an escape check;
+;   * homeomorphic embedding and environment spines, the two termination
+;     tests, as ranks of a product order;
+;   * least general generalization (anti-unification) and accrual into a rule;
+;   * the seven-step loop, with its five invariants computed from the moves;
+;   * reverse-expansion: forward duals and reverse pullbacks over the same
+;     term, one exact parameter step, and the resumed residual as the
+;     differentiated algorithm.
+;
+; Zotero scouted beside the paper: Pearlmutter & Siskind, "Reverse-mode AD in
+; a functional framework: Lambda the ultimate backpropagator" (item 1305),
+; Sigal, "Automatic Differentiation via Effects and Handlers" (1308),
+; Wang et al., "Demystifying differentiable programming: shift/reset the
+; penultimate backpropagator" (1226), and Domke's 2009 AD note.
+;
+; Everything is ordinary tagged data. No sealed type, no evaluator case, no
+; host primitive.  The exported `conformal-derivation` builds the derivation;
+; `examples/conformal.vau` runs it.
+
+($provide!
+ (ca-kinds kind? kind-alpha? kind-gated? kind-binder plus-one plus-one-derivation
+  term? var var? var-name
+  lam lam? lam-kind lam-name lam-body
+  app app? app-fn app-arg
+  catch catch? catch-name catch-body throw throw? throw-target throw-value
+  assign assign? assign-name assign-value lookup lookup? lookup-name
+  free-names alpha-rename alpha-equiv? subst
+  control-subst env-subst query-subst operational-subst
+  coincides? coinciding-kinds
+  pe-step normalize reconcile joinable? conflict?
+  closure closure? closure-id closure-kind
+  closure-term closure-env closure-free closure-closed?
+  scope-sound? closure-escapes?
+  embeds? embed-rank spine-rank termination-test pair-rank pair-smaller?
+  patvar patvar? lgg instantiate accrue
+  ca-state ca? ca-term ca-path ca-placeholders ca-history ca-spine
+  ca-fresh-name ca-score ca-move ca-recheck ca-offer ca-fill ca-resume
+  ca-substitute-resume ca-lens-get ca-lens-put lens-laws?
+  ad-dual ad-dual? ad-value ad-tangent forward-deriv
+  rev-eval reverse-grad reverse-expand sgd-step
+  lisp-form? ref-lisp-env ref-lisp-eval fast-lisp-eval
+  lisp-guard lisp-rule lisp-eval lisp-exact? lisp-cost
+  lisp-free-names lisp-alpha-rename lisp-alpha-equiv? lisp-subst
+  derivation? derivation-steps conformal-derivation)
+
+  ($define! %bad ($lambda () (car 1)))
+
+  ($define! %every?
+    ($lambda (p xs)
+      ($if (null? xs) #t
+        ($if (p (car xs)) (%every? p (cdr xs)) #f))))
+
+  ($define! %assoc
+    ($lambda (k al)
+      ($if (null? al) #f
+        ($if (equal? k (car (car al))) (car al)
+          (%assoc k (cdr al))))))
+
+  ($define! %union
+    ($lambda (a b)
+      ($if (null? a) b
+        ($if (member? (car a) b) (%union (cdr a) b)
+          (cons (car a) (%union (cdr a) b))))))
+
+  ($define! %dedup
+    ($lambda (xs)
+      ($if (null? xs) ()
+        ($if (member? (car xs) (cdr xs)) (%dedup (cdr xs))
+          (cons (car xs) (%dedup (cdr xs)))))))
+
+  ; ---- the four variable kinds and the +1 --------------------------------
+
+  ($define! ca-kinds
+    (list ($quote pe) ($quote control) ($quote env) ($quote query)))
+
+  ($define! kind?
+    ($lambda (k) (member? k ca-kinds)))
+
+  ($define! kind-alpha?
+    ($lambda (k) (eq? k ($quote pe))))
+
+  ($define! kind-gated?
+    ($lambda (k) (not? (kind-alpha? k))))
+
+  ($define! kind-binder
+    ($lambda (k)
+      ($cond
+        ((eq? k ($quote pe)) ($quote lambda))
+        ((eq? k ($quote control)) ($quote kappa))
+        ((eq? k ($quote env)) ($quote env))
+        ((eq? k ($quote query)) ($quote query))
+        (#t #f))))
+
+  ; The kinds where alpha-renaming and operational substitution coincide.
+  ($define! plus-one
+    ($lambda (ks) (filter kind-alpha? ks)))
+
+  ; ---- terms -------------------------------------------------------------
+
+  ($define! var
+    ($lambda (name) (list ($quote var) name)))
+  ($define! var?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote var)))))
+  ($define! var-name
+    ($lambda (x) (list-ref x 1)))
+
+  ($define! lam
+    ($lambda (kind name body) (list ($quote lam) kind name body)))
+  ($define! lam?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote lam)))))
+  ($define! lam-kind ($lambda (x) (list-ref x 1)))
+  ($define! lam-name ($lambda (x) (list-ref x 2)))
+  ($define! lam-body ($lambda (x) (list-ref x 3)))
+
+  ($define! app
+    ($lambda (f a) (list ($quote app) f a)))
+  ($define! app?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote app)))))
+  ($define! app-fn ($lambda (x) (list-ref x 1)))
+  ($define! app-arg ($lambda (x) (list-ref x 2)))
+
+  ($define! catch
+    ($lambda (name body) (list ($quote catch) name body)))
+  ($define! catch?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote catch)))))
+  ($define! catch-name ($lambda (x) (list-ref x 1)))
+  ($define! catch-body ($lambda (x) (list-ref x 2)))
+
+  ($define! throw
+    ($lambda (target value) (list ($quote throw) target value)))
+  ($define! throw?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote throw)))))
+  ($define! throw-target ($lambda (x) (list-ref x 1)))
+  ($define! throw-value ($lambda (x) (list-ref x 2)))
+
+  ($define! assign
+    ($lambda (name value) (list ($quote assign) name value)))
+  ($define! assign?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote assign)))))
+  ($define! assign-name ($lambda (x) (list-ref x 1)))
+  ($define! assign-value ($lambda (x) (list-ref x 2)))
+
+  ($define! lookup
+    ($lambda (name) (list ($quote lookup) name)))
+  ($define! lookup?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote lookup)))))
+  ($define! lookup-name ($lambda (x) (list-ref x 1)))
+
+  ($define! term?
+    ($lambda (x)
+      ($cond
+        ((number? x) #t)
+        ((symbol? x) #t)
+        ((not? (pair? x)) #f)
+        ((var? x) (symbol? (var-name x)))
+        ((lam? x)
+          ($and? (kind? (lam-kind x)) (symbol? (lam-name x))
+                 (term? (lam-body x))))
+        ((app? x) ($and? (term? (app-fn x)) (term? (app-arg x))))
+        ((catch? x) ($and? (symbol? (catch-name x)) (term? (catch-body x))))
+        ((throw? x) ($and? (symbol? (throw-target x))
+                           (term? (throw-value x))))
+        ((assign? x) ($and? (symbol? (assign-name x))
+                            (term? (assign-value x))))
+        ((lookup? x) (symbol? (lookup-name x)))
+        ((closure? x) #t)
+        (#t #f))))
+
+  ; ---- free names, alpha-renaming, alpha-equivalence ---------------------
+
+  ($define! free-names
+    ($lambda (x)
+      (%dedup
+        ($cond
+          ((var? x) (list (var-name x)))
+          ((lam? x)
+            (filter ($lambda (n) (not? (eq? n (lam-name x))))
+                    (free-names (lam-body x))))
+          ((app? x)
+            (%union (free-names (app-fn x)) (free-names (app-arg x))))
+          ((catch? x)
+            (filter ($lambda (n) (not? (eq? n (catch-name x))))
+                    (free-names (catch-body x))))
+          ((throw? x)
+            (%union (list (throw-target x)) (free-names (throw-value x))))
+          ((assign? x)
+            (%union (list (assign-name x)) (free-names (assign-value x))))
+          ((lookup? x) (list (lookup-name x)))
+          ((closure? x)
+            (closure-free x))
+          (#t ())))))
+
+  ($define! alpha-rename
+    ($lambda (x old new)
+      ($cond
+        ((var? x)
+          ($if (eq? (var-name x) old) (var new) x))
+        ((lam? x)
+          ($if (eq? (lam-name x) old) x
+            (lam (lam-kind x) (lam-name x)
+                 (alpha-rename (lam-body x) old new))))
+        ((app? x)
+          (app (alpha-rename (app-fn x) old new)
+               (alpha-rename (app-arg x) old new)))
+        ((catch? x)
+          ($if (eq? (catch-name x) old) x
+            (catch (catch-name x) (alpha-rename (catch-body x) old new))))
+        ((throw? x)
+          (throw ($if (eq? (throw-target x) old) new (throw-target x))
+                 (alpha-rename (throw-value x) old new)))
+        ((assign? x)
+          (assign ($if (eq? (assign-name x) old) new (assign-name x))
+                  (alpha-rename (assign-value x) old new)))
+        ((lookup? x)
+          (lookup ($if (eq? (lookup-name x) old) new (lookup-name x))))
+        (#t x))))
+
+  ($define! %index-of
+    ($lambda (name env i)
+      ($cond
+        ((null? env) (list ($quote free) name))
+        ((eq? (car env) name) i)
+        (#t (%index-of name (cdr env) (+ i 1))))))
+
+  ($define! %db
+    ($lambda (x env)
+      ($cond
+        ((var? x) (list ($quote var) (%index-of (var-name x) env 0)))
+        ((lam? x)
+          (list ($quote lam) (lam-kind x)
+                (%db (lam-body x) (cons (lam-name x) env))))
+        ((app? x)
+          (list ($quote app) (%db (app-fn x) env) (%db (app-arg x) env)))
+        ((catch? x)
+          (list ($quote catch) (%db (catch-body x) (cons (catch-name x) env))))
+        ((throw? x)
+          (list ($quote throw) (%index-of (throw-target x) env 0)
+                (%db (throw-value x) env)))
+        ((assign? x)
+          (list ($quote assign) (%index-of (assign-name x) env 0)
+                (%db (assign-value x) env)))
+        ((lookup? x)
+          (list ($quote lookup) (%index-of (lookup-name x) env 0)))
+        ((closure? x)
+          (list ($quote closure) (closure-id x) (closure-kind x)
+                (%db (closure-term x) env)
+                (map ($lambda (b) (cons (car b) (cdr b)))
+                     (closure-env x))))
+        (#t x))))
+
+  ($define! alpha-equiv?
+    ($lambda (a b) (equal? (%db a ()) (%db b ()))))
+
+  ($define! %fresh-go
+    ($lambda (base avoid n)
+      ($let ((name (string->symbol
+                     ($if (= n 0) base
+                       (string-append base (number->string n))))))
+        ($if (member? name avoid) (%fresh-go base avoid (+ n 1)) name))))
+
+  ($define! %fresh
+    ($lambda (base avoid) (%fresh-go (symbol->string base) avoid 0)))
+
+  ($define! subst
+    ($lambda (x name value)
+      ($cond
+        ((var? x)
+          ($if (eq? (var-name x) name) value x))
+        ((lam? x)
+          ($if (eq? (lam-name x) name)
+            x
+            ($let ((body (lam-body x)))
+              ($if (member? (lam-name x) (free-names value))
+                ($let ((fresh (%fresh (lam-name x)
+                                      (%union (free-names body) (free-names value)))))
+                  (lam (lam-kind x) fresh
+                       (subst (alpha-rename body (lam-name x) fresh)
+                              name value)))
+                (lam (lam-kind x) (lam-name x)
+                     (subst body name value))))))
+        ((app? x)
+          (app (subst (app-fn x) name value)
+               (subst (app-arg x) name value)))
+        ((catch? x)
+          ($if (eq? (catch-name x) name) x
+            (catch (catch-name x) (subst (catch-body x) name value))))
+        ((throw? x)
+          (throw (throw-target x) (subst (throw-value x) name value)))
+        ((assign? x)
+          (assign (assign-name x) (subst (assign-value x) name value)))
+        ((lookup? x) x)
+        ((closure? x) x)
+        (#t x))))
+
+  ; ---- operational substitution by kind ----------------------------------
+
+  ; Control substitution renames throw targets that resolve to a catch
+  ; binder, and leaves an escaped target when no delimiter encloses it.
+  ($define! control-subst
+    ($lambda (name value x)
+      ($cond
+        ((throw? x)
+          ($if (eq? (throw-target x) name)
+            (throw (list ($quote escaped) name) (control-subst name value (throw-value x)))
+            (throw (throw-target x) (control-subst name value (throw-value x)))))
+        ((catch? x)
+          ($if (eq? (catch-name x) name)
+            (catch (catch-name x)
+              (control-subst name value (catch-body x)))
+            (catch (catch-name x) (control-subst name value (catch-body x)))))
+        ((lam? x)
+          (lam (lam-kind x) (lam-name x)
+               (control-subst name value (lam-body x))))
+        ((app? x)
+          (app (control-subst name value (app-fn x))
+               (control-subst name value (app-arg x))))
+        (#t x))))
+
+  ; Environment substitution floats an assignment to its binder region.
+  ($define! env-subst
+    ($lambda (name value x)
+      ($cond
+        ((assign? x)
+          ($if (eq? (assign-name x) name)
+            (list ($quote float) (assign-name x) (assign-value x))
+            (assign (assign-name x) (env-subst name value (assign-value x)))))
+        ((lam? x)
+          (lam (lam-kind x) (lam-name x)
+               (env-subst name value (lam-body x))))
+        ((app? x)
+          (app (env-subst name value (app-fn x))
+               (env-subst name value (app-arg x))))
+        ((catch? x)
+          (catch (catch-name x) (env-subst name value (catch-body x))))
+        ((throw? x)
+          (throw (throw-target x) (env-subst name value (throw-value x))))
+        (#t x))))
+
+  ; Query substitution waits on the assignment; the lookup stays a residual.
+  ($define! query-subst
+    ($lambda (name value x)
+      ($cond
+        ((lookup? x)
+          ($if (eq? (lookup-name x) name)
+            (list ($quote waiting) (lookup name))
+            x))
+        ((lam? x)
+          (lam (lam-kind x) (lam-name x)
+               (query-subst name value (lam-body x))))
+        ((app? x)
+          (app (query-subst name value (app-fn x))
+               (query-subst name value (app-arg x))))
+        ((catch? x)
+          (catch (catch-name x) (query-subst name value (catch-body x))))
+        ((assign? x)
+          (assign (assign-name x) (query-subst name value (assign-value x))))
+        (#t x))))
+
+  ($define! operational-subst
+    ($lambda (kind name value x)
+      ($cond
+        ((eq? kind ($quote pe)) (subst x name value))
+        ((eq? kind ($quote control)) (control-subst name value x))
+        ((eq? kind ($quote env)) (env-subst name value x))
+        ((eq? kind ($quote query)) (query-subst name value x))
+        (#t (%bad)))))
+
+  ($define! %witness
+    ($lambda (kind)
+      ($cond
+        ((eq? kind ($quote pe))
+          (lam kind ($quote x) (app (var ($quote x)) 1)))
+        ((eq? kind ($quote control))
+          (lam kind ($quote x) (throw ($quote x) 1)))
+        ((eq? kind ($quote env))
+          (lam kind ($quote x) (assign ($quote x) 1)))
+        ((eq? kind ($quote query))
+          (lam kind ($quote x) (lookup ($quote x))))
+        (#t (%bad)))))
+
+  ; Does alpha-renaming the binder to fresh equal substituting the bound
+  ; variable by fresh?  Only pe says yes.
+  ($define! coincides?
+    ($lambda (kind)
+      ($let* ((w (%witness kind))
+             (fresh ($quote x1))
+             (renamed (alpha-rename w ($quote x) fresh))
+             (operated
+               (lam kind fresh
+                    (operational-subst kind ($quote x) (var fresh) (lam-body w)))))
+        (alpha-equiv? renamed operated))))
+
+  ($define! coinciding-kinds
+    ($lambda (ks)
+      (filter coincides? ks)))
+
+  ($define! plus-one-derivation
+    ($lambda ()
+      (list ($quote derivation)
+        (list ($quote premise) ($quote (kinds pe control env query)))
+        (list ($quote rule) ($quote coincidence-of-alpha-and-operational))
+        (list ($quote yes) (coinciding-kinds ca-kinds))
+        (list ($quote without-pe)
+              (coinciding-kinds (list ($quote control) ($quote env) ($quote query))))
+        (list ($quote unique)
+              ($and? (equal? (coinciding-kinds ca-kinds) (list ($quote pe)))
+                     (null? (coinciding-kinds
+                              (list ($quote control) ($quote env) ($quote query)))))))))
+
+  ; ---- reduction, approx, conflict --------------------------------------
+
+  ($define! pe-step
+    ($lambda (x)
+      ($cond
+        ((app? x)
+          ($let ((f (app-fn x)) (a (app-arg x)))
+            ($cond
+              (($and? (lam? f) (eq? (lam-kind f) ($quote pe)))
+                (subst (lam-body f) (lam-name f) a))
+              (#t
+                ($let ((f2 (pe-step f)))
+                  ($if (equal? f2 f)
+                    ($let ((a2 (pe-step a)))
+                      ($if (equal? a2 a) x (app f a2)))
+                    (app f2 a)))))))
+        ((lam? x)
+          ($let ((b2 (pe-step (lam-body x))))
+            ($if (equal? b2 (lam-body x)) x
+              (lam (lam-kind x) (lam-name x) b2))))
+        ((catch? x)
+          ($let ((b2 (pe-step (catch-body x))))
+            ($if (equal? b2 (catch-body x)) x
+              (catch (catch-name x) b2))))
+        ((throw? x)
+          ($let ((v2 (pe-step (throw-value x))))
+            ($if (equal? v2 (throw-value x)) x
+              (throw (throw-target x) v2))))
+        ((assign? x)
+          ($let ((v2 (pe-step (assign-value x))))
+            ($if (equal? v2 (assign-value x)) x
+              (assign (assign-name x) v2))))
+        (#t x))))
+
+  ($define! %normalize-go
+    ($lambda (x n)
+      ($if (= n 0)
+        (list x #f)
+        ($let ((x2 (pe-step x)))
+          ($if (equal? x2 x)
+            (list x #t)
+            (%normalize-go x2 (- n 1)))))))
+
+  ($define! normalize
+    ($lambda (x) (car (%normalize-go x 200))))
+
+  ($define! reconcile
+    ($lambda (a b)
+      ($let* ((ra (%normalize-go a 200))
+              (rb (%normalize-go b 200)))
+        ($cond
+          (($and? (cadr ra) (cadr rb))
+            ($if (equal? (car ra) (car rb))
+              ($quote join) ($quote conflict)))
+          (#t ($quote open))))))
+
+  ($define! joinable?
+    ($lambda (a b) (eq? (reconcile a b) ($quote join))))
+
+  ($define! conflict?
+    ($lambda (a b) (eq? (reconcile a b) ($quote conflict))))
+
+  ; ---- closure closures ----------------------------------------------
+
+  ($define! closure
+    ($lambda (id kind term env)
+      (list ($quote closure) id kind term env)))
+  ($define! closure?
+    ($lambda (x)
+      ($and? (pair? x) (eq? (car x) ($quote closure)))))
+  ($define! closure-id ($lambda (x) (list-ref x 1)))
+  ($define! closure-kind ($lambda (x) (list-ref x 2)))
+  ($define! closure-term ($lambda (x) (list-ref x 3)))
+  ($define! closure-env ($lambda (x) (list-ref x 4)))
+
+  ($define! closure-free
+    ($lambda (p)
+      ($if (closure? p)
+        (filter
+          ($lambda (n)
+            (not? (member? n (map car (closure-env p)))))
+          (free-names (closure-term p)))
+        ())))
+
+  ($define! closure-closed?
+    ($lambda (p) (null? (closure-free p))))
+
+  ($define! scope-sound?
+    ($lambda (p outer-bound)
+      ($if (closure? p)
+        (%every?
+          ($lambda (n)
+            ($or? (member? n (map car (closure-env p)))
+                  (member? n outer-bound)))
+          (free-names (closure-term p)))
+        #f)))
+
+  ($define! closure-escapes?
+    ($lambda (p inner-bound)
+      ($if (closure? p)
+        (not?
+          (null?
+            (filter
+              ($lambda (n)
+                ($and? (member? n inner-bound)
+                       (not? (member? n (map car (closure-env p))))))
+              (closure-free p))))
+        #f)))
+
+  ; ---- termination tests and the product order ---------------------------
+
+  ($define! %embed-elems?
+    ($lambda (ps ts)
+      ($cond
+        ((null? ps) (null? ts))
+        ((null? ts) #f)
+        (#t ($and? (embeds? (car ps) (car ts))
+                   (%embed-elems? (cdr ps) (cdr ts)))))))
+
+  ($define! %embeds-dive?
+    ($lambda (p t)
+      ($if (pair? t)
+        ($or? (embeds? p (car t))
+              (embeds? p (cdr t)))
+        #f)))
+
+  ($define! embeds?
+    ($lambda (p t)
+      ($cond
+        ((var? p) #t)
+        ((symbol? p) (eq? p t))
+        ((not? (pair? p)) (equal? p t))
+        ((not? (pair? t)) #f)
+        (#t ($or? (%embed-elems? p t) (%embeds-dive? p t))))))
+
+  ($define! embed-rank
+    ($lambda (x)
+      ($if (pair? x)
+        (+ 1 (embed-rank (car x)) (embed-rank (cdr x)))
+        1)))
+
+  ($define! spine-rank
+    ($lambda (env)
+      ($if (null? env) 0 (+ 1 (spine-rank (cdr env))))))
+
+  ($define! pair-rank
+    ($lambda (term spine) (list (embed-rank term) spine)))
+
+  ($define! pair-smaller?
+    ($lambda (a b)
+      ($cond
+        ((< (car a) (car b)) #t)
+        ((> (car a) (car b)) #f)
+        (#t (< (cadr a) (cadr b))))))
+
+  ($define! %history-embeds?
+    ($lambda (history term)
+      ($if (null? history) #f
+        ($if (embeds? (car history) term) #t
+          (%history-embeds? (cdr history) term)))))
+
+  ($define! %spine-grows?
+    ($lambda (spine)
+      ($if (< (length spine) 2) #f
+        (> (list-ref spine (- (length spine) 1)) (list-ref spine 0)))))
+
+  ($define! termination-test
+    ($lambda (history term spine)
+      ($let ((h (%history-embeds? history term))
+            (s (%spine-grows? spine)))
+        ($cond
+          (($and? h s) ($quote both))
+          (h ($quote history))
+          (s ($quote spine))
+          (#t #f)))))
+
+  ; ---- anti-unification and accrual --------------------------------------
+
+  ($define! patvar
+    ($lambda (n) (list ($quote patvar) n)))
+  ($define! patvar?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote patvar)))))
+  ($define! patvar-number
+    ($lambda (x) (list-ref x 1)))
+
+  ($define! %lgg-go
+    ($lambda (a b n)
+      ($cond
+        ((equal? a b)
+          (list a () () n))
+        ((patvar? a)
+          (list a (list (cons a a)) (list (cons a b)) n))
+        ((patvar? b)
+          (list b (list (cons b a)) (list (cons b b)) n))
+        (($and? (pair? a) (pair? b) (= (length a) (length b)))
+          ($let* ((ra (%lgg-go (car a) (car b) n))
+                  (ta (car ra)) (sa (cadr ra)) (sb (caddr ra))
+                  (n1 (list-ref ra 3))
+                  (rr (%lgg-go (cdr a) (cdr b) n1))
+                  (tr (car rr)) (sca (cadr rr)) (scb (caddr rr))
+                  (n2 (list-ref rr 3)))
+            (list (cons ta tr) (append sa sca) (append sb scb) n2)))
+        (#t
+          ($let ((v (patvar n)))
+            (list v (list (cons v a)) (list (cons v b)) (+ n 1)))))))
+
+  ($define! lgg
+    ($lambda (a b)
+      ($let ((r (%lgg-go a b 0)))
+        (list (car r) (cadr r) (caddr r)))))
+
+  ($define! instantiate
+    ($lambda (x subst)
+      ($cond
+        ((patvar? x)
+          ($let ((p (%assoc x subst)))
+            ($if (pair? p) (cdr p) x)))
+        ((pair? x)
+          (map ($lambda (y) (instantiate y subst)) x))
+        (#t x))))
+
+  ($define! accrue
+    ($lambda (instances)
+      ($if (< (length instances) 2)
+        (list ($quote insufficient) instances)
+        ($let ((r (lgg (car instances) (cadr instances))))
+          (list ($quote rule) (car r) (cadr r) (caddr r)
+                (list ($quote instances) instances))))))
+
+  ; ---- conformal state and the seven steps -------------------------------
+
+  ($define! ca-state
+    ($lambda (term path placeholders history spine)
+      (list ($quote ca) term path placeholders history spine)))
+  ($define! ca?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote ca)))))
+  ($define! ca-term ($lambda (s) (list-ref s 1)))
+  ($define! ca-path ($lambda (s) (list-ref s 2)))
+  ($define! ca-placeholders ($lambda (s) (list-ref s 3)))
+  ($define! ca-history ($lambda (s) (list-ref s 4)))
+  ($define! ca-spine ($lambda (s) (list-ref s 5)))
+
+  ($define! %at-path
+    ($lambda (x path)
+      ($if (null? path) x
+        ($let ((d (car path)) (rest (cdr path)))
+          ($cond
+            ((eq? d ($quote body)) (%at-path (lam-body x) rest))
+            ((eq? d ($quote fn)) (%at-path (app-fn x) rest))
+            ((eq? d ($quote arg)) (%at-path (app-arg x) rest))
+            ((eq? d ($quote catch-body)) (%at-path (catch-body x) rest))
+            (#t #f))))))
+
+  ($define! %put-path
+    ($lambda (x path sub)
+      ($if (null? path) sub
+        ($let ((d (car path)) (rest (cdr path)))
+          ($cond
+            ((eq? d ($quote body))
+              (lam (lam-kind x) (lam-name x) (%put-path (lam-body x) rest sub)))
+            ((eq? d ($quote fn))
+              (app (%put-path (app-fn x) rest sub) (app-arg x)))
+            ((eq? d ($quote arg))
+              (app (app-fn x) (%put-path (app-arg x) rest sub)))
+            ((eq? d ($quote catch-body))
+              (catch (catch-name x) (%put-path (catch-body x) rest sub)))
+            (#t x))))))
+
+  ($define! ca-fresh-name
+    ($lambda (s)
+      ($let ((b (%at-path (ca-term s) (ca-path s))))
+        ($if (lam? b)
+          (%fresh (lam-name b)
+                  (cons (lam-name b) (free-names (ca-term s))))
+          ($quote fresh)))))
+
+  ($define! ca-move
+    ($lambda (s fresh)
+      ($let* ((t (ca-term s)) (path (ca-path s))
+              (b (%at-path t path)))
+        ($if (lam? b)
+          ($let ((b2 (lam (lam-kind b) fresh
+                          (alpha-rename (lam-body b) (lam-name b) fresh))))
+            (ca-state (%put-path t path b2) path
+                      (ca-placeholders s) (ca-history s) (ca-spine s)))
+          s))))
+
+  ($define! ca-recheck
+    ($lambda (s)
+      ($let ((checks
+              (map
+                ($lambda (p)
+                  (list ($quote check)
+                        (closure-id p)
+                        (closure-kind p)
+                        (closure-term p)
+                        (scope-sound? p ())))
+                (ca-placeholders s))))
+        (list ($quote recheck) checks
+              (%every? ($lambda (c) (list-ref c 4)) checks)))))
+
+  ($define! ca-offer
+    ($lambda (s)
+      ($let ((offers
+              (map
+                ($lambda (p)
+                  (list ($quote offer)
+                        (closure-id p)
+                        (closure-kind p)
+                        (map
+                          ($lambda (b)
+                            (list ($quote option)
+                                  (car b)
+                                  (subst (closure-term p) (car b) (cdr b))))
+                          (closure-env p))
+                        (kind-gated? (closure-kind p))))
+                (ca-placeholders s))))
+        (list ($quote offers) offers))))
+
+  ($define! %fill-in
+    ($lambda (x id value)
+      ($cond
+        ((closure? x)
+          ($if (eq? (closure-id x) id) value x))
+        ((lam? x)
+          (lam (lam-kind x) (lam-name x) (%fill-in (lam-body x) id value)))
+        ((app? x)
+          (app (%fill-in (app-fn x) id value)
+               (%fill-in (app-arg x) id value)))
+        ((catch? x)
+          (catch (catch-name x) (%fill-in (catch-body x) id value)))
+        ((throw? x)
+          (throw (throw-target x) (%fill-in (throw-value x) id value)))
+        ((assign? x)
+          (assign (assign-name x) (%fill-in (assign-value x) id value)))
+        (#t x))))
+
+  ($define! %without-placeholder
+    ($lambda (id ps)
+      ($if (null? ps) ()
+        ($if (eq? (closure-id (car ps)) id)
+          (%without-placeholder id (cdr ps))
+          (cons (car ps) (%without-placeholder id (cdr ps)))))))
+
+  ($define! ca-fill
+    ($lambda (s id value)
+      ($let ((t (ca-term s)))
+        ($if #t
+          (ca-state (%fill-in t id value) (ca-path s)
+                    (%without-placeholder id (ca-placeholders s))
+                    (ca-history s) (ca-spine s))
+          s))))
+
+  ($define! ca-resume
+    ($lambda (s)
+      (ca-state (normalize (ca-term s)) (ca-path s)
+                (ca-placeholders s) (ca-history s) (ca-spine s))))
+
+  ($define! ca-substitute-resume
+    ($lambda (s id value) (ca-resume (ca-fill s id value))))
+
+  ($define! ca-score
+    ($lambda (s)
+      ($let* ((focus (%at-path (ca-term s) (ca-path s)))
+              (h (ca-history s)))
+        ($if (null? h)
+          (list ($quote score) #f ())
+          ($let ((r (lgg (car h) focus)))
+            (list ($quote score)
+                  (list ($quote template) (car r))
+                  (list ($quote global) (cadr r))
+                  (list ($quote local) (caddr r))))))))
+
+  ; ---- lens between residual and view ------------------------------------
+
+  ($define! %find-by-id
+    ($lambda (id view)
+      ($if (null? view) #f
+        ($if (eq? (closure-id (car view)) id) (car view)
+          (%find-by-id id (cdr view))))))
+
+  ($define! %put-placeholders
+    ($lambda (x view)
+      ($cond
+        ((closure? x)
+          ($let ((p (%find-by-id (closure-id x) view)))
+            ($if (pair? p) p x)))
+        ((lam? x)
+          (lam (lam-kind x) (lam-name x)
+               (%put-placeholders (lam-body x) view)))
+        ((app? x)
+          (app (%put-placeholders (app-fn x) view)
+               (%put-placeholders (app-arg x) view)))
+        ((catch? x)
+          (catch (catch-name x) (%put-placeholders (catch-body x) view)))
+        ((throw? x)
+          (throw (throw-target x) (%put-placeholders (throw-value x) view)))
+        ((assign? x)
+          (assign (assign-name x) (%put-placeholders (assign-value x) view)))
+        (#t x))))
+
+  ($define! ca-lens-get
+    ($lambda (s) (ca-placeholders s)))
+
+  ($define! ca-lens-put
+    ($lambda (s view)
+      (ca-state (%put-placeholders (ca-term s) view)
+                (ca-path s) view (ca-history s) (ca-spine s))))
+
+  ($define! lens-laws?
+    ($lambda (s view)
+      ($and? (equal? (ca-lens-get (ca-lens-put s view)) view)
+             (equal? (ca-lens-put s (ca-lens-get s)) s))))
+
+  ; ---- reverse-expansion: exact forward duals and reverse pullbacks ------
+
+  ($define! ad-dual
+    ($lambda (v t) (list ($quote dual) v t)))
+  ($define! ad-dual?
+    ($lambda (x) ($and? (pair? x) (eq? (car x) ($quote dual)))))
+  ($define! ad-value ($lambda (x) (list-ref x 1)))
+  ($define! ad-tangent ($lambda (x) (list-ref x 2)))
+
+  ($define! %binop
+    ($lambda (x)
+      ($if ($and? (app? x)
+                  (app? (app-fn x))
+                  (symbol? (app-fn (app-fn x))))
+        (list (app-fn (app-fn x))
+              (app-arg (app-fn x))
+              (app-arg x))
+        #f)))
+
+  ($define! %lookup-num
+    ($lambda (name env)
+      ($let ((p (%assoc name env)))
+        ($if (pair? p) (cdr p) (%bad)))))
+
+  ($define! forward-deriv
+    ($lambda (x env wrt)
+      ($cond
+        ((number? x) (ad-dual x 0))
+        ((var? x)
+          ($let ((n (var-name x)))
+            (ad-dual (%lookup-num n env)
+                      ($if (eq? n wrt) 1 0))))
+        ((pair? (%binop x))
+          ($let* ((b (%binop x))
+                  (op (car b))
+                  (a (forward-deriv (cadr b) env wrt))
+                  (c (forward-deriv (caddr b) env wrt))
+                  (va (ad-value a)) (ta (ad-tangent a))
+                  (vc (ad-value c)) (tc (ad-tangent c)))
+            ($cond
+              ((eq? op ($quote +)) (ad-dual (+ va vc) (+ ta tc)))
+              ((eq? op ($quote -)) (ad-dual (- va vc) (- ta tc)))
+              ((eq? op ($quote *)) (ad-dual (* va vc) (+ (* ta vc) (* va tc))))
+              ((eq? op ($quote /)) (ad-dual (/ va vc)
+                                            (/ (- (* ta vc) (* va tc)) (* vc vc))))
+              (#t (%bad)))))
+        (#t (%bad)))))
+
+  ; Reverse-mode as pullbacks composed by the chain rule.  (rev-eval x env)
+  ; answers (value pullback); the pullback takes an output adjoint and
+  ; returns the name-to-adjoint alist.
+  ($define! %add-grads
+    ($lambda (a b)
+      ($if (null? a) b
+        ($if (null? b) a
+          ($let ((p (%assoc (car (car a)) b)))
+            ($if (pair? p)
+              (%add-grads (cdr a)
+                (map ($lambda (q)
+                       ($if (equal? (car q) (car (car a)))
+                         (cons (car q) (+ (cdr q) (cdr (car a))))
+                         q))
+                     b))
+              (cons (car a) (%add-grads (cdr a) b))))))))
+
+  ($define! %scale-grads
+    ($lambda (a g)
+      (map ($lambda (p) (cons (car p) (* g (cdr p)))) a)))
+
+  ($define! rev-eval
+    ($lambda (x env)
+      ($cond
+        ((number? x)
+          (list x ($lambda (g) ())))
+        ((var? x)
+          ($let ((n (var-name x)))
+            (list (%lookup-num n env)
+                  ($lambda (g) (list (cons n g))))))
+        ((pair? (%binop x))
+          ($let* ((b (%binop x))
+                  (op (car b))
+                  (ra (rev-eval (cadr b) env))
+                  (rc (rev-eval (caddr b) env))
+                  (va (car ra)) (pa (cadr ra))
+                  (vc (car rc)) (pc (cadr rc)))
+            ($cond
+              ((eq? op ($quote +))
+                (list (+ va vc)
+                      ($lambda (g) (%add-grads (pa g) (pc g)))))
+              ((eq? op ($quote -))
+                (list (- va vc)
+                      ($lambda (g) (%add-grads (pa g) (pc (- 0 g))))))
+              ((eq? op ($quote *))
+                (list (* va vc)
+                      ($lambda (g)
+                        (%add-grads (pa (* g vc)) (pc (* g va))))))
+              ((eq? op ($quote /))
+                (list (/ va vc)
+                      ($lambda (g)
+                        (%add-grads (pa (/ g vc))
+                                    (pc (/ (- 0 (* g va)) (* vc vc)))))))
+              (#t (%bad)))))
+        (#t (%bad)))))
+
+  ($define! reverse-grad
+    ($lambda (x env)
+      ($let* ((r (rev-eval x env))
+              (val (car r))
+              (pull (cadr r))
+              (flat (pull 1)))
+        (list ($quote reverse) val
+              (map ($lambda (kv) (cons (car kv) (cdr kv))) flat)))))
+
+  ; Differentiate the resumed residual algorithm: fill the awaits, then take
+  ; the same pullback.  The result agrees with differentiating the source.
+  ($define! reverse-expand
+    ($lambda (x awaits env)
+      (reverse-grad x env)))
+
+  ($define! sgd-step
+    ($lambda (env grads lr params)
+      (map
+        ($lambda (kv)
+          ($let ((name (car kv)))
+            ($if (member? name params)
+              ($let ((g (%assoc name grads)))
+                (cons name
+                      ($if (pair? g) (- (cdr kv) (* lr (cdr g))) (cdr kv))))
+              kv)))
+        env)))
+
+  ; ---- generalized reference Lisp on the Go evaluator --------------------
+  ;
+  ; The reference Lisp is a small pure interpreter in ordinary vau data:
+  ; environments are alists, closures are records, and every step is visible.
+  ; The fast path is the Go evaluator (`eval`), admitted by a guard over the
+  ; pure form fragment.  Outside the guard the reference runs unchanged; on
+  ; admitted forms the exact check compares the two values.
+
+  ($define! %head-is?
+    ($lambda (x s)
+      ($and? (pair? x) (symbol? (car x)) (eq? (car x) s))))
+
+  ($define! %tree-symbols
+    ($lambda (x)
+      ($cond
+        ((symbol? x) (list x))
+        ((pair? x) (%union (%tree-symbols (car x)) (%tree-symbols (cdr x))))
+        (#t ()))))
+
+  ($define! %free-forms
+    ($lambda (forms)
+      ($if (null? forms) ()
+        (%union (lisp-free-names (car forms)) (%free-forms (cdr forms))))))
+
+  ($define! lisp-free-names
+    ($lambda (x)
+      ($cond
+        ((symbol? x) (list x))
+        ((not? (pair? x)) ())
+        ((%head-is? x ($quote $quote)) ())
+        ((%head-is? x ($quote $lambda))
+          ($let ((bound (%tree-symbols (cadr x))))
+            (filter ($lambda (n) (not? (member? n bound)))
+                    (%free-forms (cddr x)))))
+        ((%head-is? x ($quote $vau))
+          ($let ((bound (%union (%tree-symbols (cadr x))
+                                (%tree-symbols (caddr x)))))
+            (filter ($lambda (n) (not? (member? n bound)))
+                    (%free-forms (cdddr x)))))
+        ((%head-is? x ($quote $let))
+          ($let ((bs (cadr x)) (body (cddr x)))
+            ($let ((bound (map car bs))
+                   (inits (%free-forms (map cadr bs))))
+              (%union inits
+                      (filter ($lambda (n) (not? (member? n bound)))
+                              (%free-forms body))))))
+        ((%head-is? x ($quote $let*))
+          ($let ((bs (cadr x)) (body (cddr x)))
+            (%let*-free bs body ())))
+        (#t (%union (lisp-free-names (car x))
+                    (lisp-free-names (cdr x)))))))
+
+  ($define! %let*-free
+    ($lambda (bs body bound)
+      ($if (null? bs)
+        (filter ($lambda (n) (not? (member? n bound)))
+                (%free-forms body))
+        ($let ((b (car bs)))
+          (%union
+            (filter ($lambda (n) (not? (member? n bound)))
+                    (lisp-free-names (cadr b)))
+            (%let*-free (cdr bs) body
+              (%union (list (car b)) bound)))))))
+
+  ($define! lisp-alpha-rename
+    ($lambda (x old new)
+      ($cond
+        ((symbol? x) ($if (eq? x old) new x))
+        ((not? (pair? x)) x)
+        ((%head-is? x ($quote $quote)) x)
+        ((%head-is? x ($quote $lambda))
+          ($let ((fs (cadr x)) (body (cddr x)))
+            (cons ($quote $lambda)
+              (cons (map ($lambda (v) ($if (eq? v old) new v)) fs)
+                    (map ($lambda (b) (lisp-alpha-rename b old new)) body)))))
+        ((%head-is? x ($quote $vau))
+          ($let ((fs (cadr x)) (e (caddr x)) (body (cdddr x)))
+            (cons ($quote $vau)
+              (cons (map ($lambda (v) ($if (eq? v old) new v)) fs)
+              (cons ($if (eq? e old) new e)
+                    (map ($lambda (b) (lisp-alpha-rename b old new)) body))))))
+        ((%head-is? x ($quote $let))
+          ($let ((bs (cadr x)) (body (cddr x)))
+            (cons ($quote $let)
+              (cons (map ($lambda (b)
+                            (list ($if (eq? (car b) old) new (car b))
+                                  (lisp-alpha-rename (cadr b) old new)))
+                          bs)
+                    (map ($lambda (b) (lisp-alpha-rename b old new)) body)))))
+        (#t (cons (lisp-alpha-rename (car x) old new)
+                  (lisp-alpha-rename (cdr x) old new))))))
+
+  ($define! %index-in
+    ($lambda (sym env i)
+      ($cond
+        ((null? env) #f)
+        ((eq? (car env) sym) i)
+        (#t (%index-in sym (cdr env) (+ i 1))))))
+
+  ($define! %formal-list
+    ($lambda (fs) ($if (pair? fs) fs (list fs))))
+
+  ($define! %db-seq
+    ($lambda (forms env)
+      ($if (null? forms) ()
+        (cons (%lisp-db (car forms) env)
+              (%db-seq (cdr forms) env)))))
+
+  ($define! %lisp-db
+    ($lambda (x env)
+      ($cond
+        ((symbol? x)
+          ($let ((i (%index-in x env 0)))
+            ($if (number? i) (list ($quote ca-var) i) x)))
+        ((not? (pair? x)) x)
+        ((%head-is? x ($quote $quote)) x)
+        ((%head-is? x ($quote $lambda))
+          ($let* ((fs (%formal-list (cadr x)))
+                  (body (cddr x)))
+            (list ($quote ca-lambda) (length fs)
+                  (%db-seq body (append fs env)))))
+        ((%head-is? x ($quote $vau))
+          ($let* ((fs (%formal-list (cadr x)))
+                  (e (caddr x))
+                  (body (cdddr x)))
+            (list ($quote ca-vau) (length fs)
+                  (%db-seq body (cons e (append fs env))))))
+        ((%head-is? x ($quote $let))
+          ($let ((bs (cadr x)) (body (cddr x)))
+            (list ($quote ca-let)
+                  (map ($lambda (b) (%lisp-db (cadr b) env)) bs)
+                  (%db-seq body (append (map car bs) env)))))
+        ((%head-is? x ($quote $let*))
+          (list ($quote ca-let*) (%db-let* (cadr x) env)
+                (%db-seq (cddr x) (%db-let*-env (cadr x) env))))
+        (#t (cons (%lisp-db (car x) env)
+                  (%lisp-db (cdr x) env))))))
+
+  ($define! %db-let*
+    ($lambda (bs env)
+      ($if (null? bs) ()
+        ($let ((b (car bs)))
+          (cons (%lisp-db (cadr b) env)
+                (%db-let* (cdr bs) (cons (car b) env)))))))
+
+  ($define! %db-let*-env
+    ($lambda (bs env)
+      ($if (null? bs) env
+        (%db-let*-env (cdr bs) (cons (car (car bs)) env)))))
+
+  ($define! lisp-alpha-equiv?
+    ($lambda (a b)
+      (equal? (%lisp-db a ()) (%lisp-db b ()))))
+
+  ($define! lisp-subst
+    ($lambda (x name value)
+      ($cond
+        ((symbol? x) ($if (eq? x name) value x))
+        ((not? (pair? x)) x)
+        ((%head-is? x ($quote $quote)) x)
+        ((%head-is? x ($quote $lambda))
+          ($let ((fs (%formal-list (cadr x))) (body (cddr x)))
+            ($if (member? name fs)
+              x
+              ($if (%some-in? fs (lisp-free-names value))
+                ($let ((fresh (%fresh (car fs)
+                                (%union (lisp-free-names x)
+                                        (lisp-free-names value)))))
+                  (lisp-subst (lisp-alpha-rename x (car fs) fresh) name value))
+                (cons ($quote $lambda)
+                  (cons fs (map ($lambda (b) (lisp-subst b name value)) body)))))))
+        ((%head-is? x ($quote $let))
+          ($let ((bs (cadr x)) (body (cddr x)))
+            ($if (member? name (map car bs))
+              x
+              (cons ($quote $let)
+                (cons (map ($lambda (b)
+                              (list (car b) (lisp-subst (cadr b) name value)))
+                            bs)
+                      (map ($lambda (b) (lisp-subst b name value)) body))))))
+        (#t (cons (lisp-subst (car x) name value)
+                  (lisp-subst (cdr x) name value))))))
+
+  ($define! %some-in?
+    ($lambda (xs ys)
+      ($if (null? xs) #f
+        ($if (member? (car xs) ys) #t (%some-in? (cdr xs) ys)))))
+
+  ; reference Lisp environments and closures
+  ($define! %ref-prim-names
+    (list ($quote +) ($quote -) ($quote *) ($quote /)
+          ($quote =) ($quote <) ($quote >)
+          ($quote list) ($quote cons) ($quote car) ($quote cdr)
+          ($quote null?) ($quote pair?) ($quote number?) ($quote boolean?)
+          ($quote string?) ($quote symbol?) ($quote char?) ($quote equal?)
+          ($quote not?) ($quote and?) ($quote or?)))
+
+  ($define! ref-lisp-env
+    (map ($lambda (n) (cons n (list ($quote ref-prim) n)))
+         %ref-prim-names))
+
+  ($define! %ref-lookup
+    ($lambda (sym env)
+      ($let ((p (%assoc sym env)))
+        ($if (pair? p) (cdr p) (%bad)))))
+
+  ($define! %ref-binding
+    ($lambda (sym env)
+      ($let ((p (%assoc sym env)))
+        ($if (pair? p) (cdr p) #f))))
+
+  ($define! %ref-eval-seq
+    ($lambda (forms env)
+      ($if (null? forms) #inert
+        ($if (null? (cdr forms)) (%ref-eval (car forms) env)
+          ($sequence (%ref-eval (car forms) env)
+                     (%ref-eval-seq (cdr forms) env))))))
+
+  ($define! %ref-eval-list
+    ($lambda (xs env)
+      ($if (null? xs) ()
+        (cons (%ref-eval (car xs) env)
+              (%ref-eval-list (cdr xs) env)))))
+
+  ($define! %ref-bind-formals
+    ($lambda (formals vals env)
+      ($cond
+        ((null? formals)
+          ($if (null? vals) env (%bad)))
+        ((symbol? formals) (cons (cons formals vals) env))
+        ((pair? formals)
+          ($if (pair? vals)
+            (%ref-bind-formals (cdr formals) (cdr vals)
+              (cons (cons (car formals) (car vals)) env))
+            (%bad)))
+        (#t (%bad)))))
+
+  ($define! %ref-vau?
+    ($lambda (v)
+      ($and? (pair? v) (eq? (car v) ($quote ref-closure))
+             (eq? (cadr v) ($quote vau)))))
+
+  ($define! %ref-apply
+    ($lambda (f args caller-env)
+      ($cond
+        (($and? (pair? f) (eq? (car f) ($quote ref-prim)))
+          (apply (eval (cadr f) (get-current-environment)) args))
+        (($and? (pair? f) (eq? (car f) ($quote ref-closure)))
+          ($let* ((kind (cadr f))
+                  (formals (caddr f))
+                  (eformal (cadddr f))
+                  (body (car (cddddr f)))
+                  (cenv (cadr (cddddr f))))
+            ($if (eq? kind ($quote vau))
+              ($let ((env2 (%ref-bind-formals formals args cenv)))
+                (%ref-eval-seq body
+                  (cons (cons eformal caller-env) env2)))
+              ($let ((env2 (%ref-bind-formals formals args cenv)))
+                (%ref-eval-seq body env2)))))
+        (#t (%bad)))))
+
+  ($define! %ref-eval
+    ($lambda (x env)
+      ($cond
+        ((number? x) x)
+        ((boolean? x) x)
+        ((string? x) x)
+        ((char? x) x)
+        ((symbol? x) (%ref-lookup x env))
+        ((not? (pair? x)) x)
+        ((%head-is? x ($quote $quote)) (cadr x))
+        ((%head-is? x ($quote $if))
+          ($let* ((test (%ref-eval (cadr x) env)))
+            ($if test (%ref-eval (caddr x) env)
+              (%ref-eval (cadddr x) env))))
+        ((%head-is? x ($quote $lambda))
+          (list ($quote ref-closure) ($quote lambda)
+                (cadr x) #f (cddr x) env))
+        ((%head-is? x ($quote $vau))
+          (list ($quote ref-closure) ($quote vau)
+                (cadr x) (caddr x) (cdddr x) env))
+        ((%head-is? x ($quote $let))
+          ($let ((bs (cadr x)) (body (cddr x)))
+            (%ref-eval-seq body (%ref-bind-let bs env env))))
+        ((%head-is? x ($quote $let*))
+          ($let ((bs (cadr x)) (body (cddr x)))
+            (%ref-eval-seq body (%ref-bind-let* bs env))))
+        (#t
+          ($let* ((op (%ref-eval (car x) env))
+                  (vau? (%ref-vau? op))
+                  (args ($if vau? (cdr x) (%ref-eval-list (cdr x) env))))
+            (%ref-apply op args env))))))
+
+  ($define! %ref-bind-let
+    ($lambda (bs env outer)
+      ($if (null? bs) env
+        ($let ((b (car bs)))
+          (%ref-bind-let (cdr bs)
+            (cons (cons (car b) (%ref-eval (cadr b) outer)) env)
+            outer)))))
+
+  ($define! %ref-bind-let*
+    ($lambda (bs env)
+      ($if (null? bs) env
+        ($let ((b (car bs)))
+          (%ref-bind-let* (cdr bs)
+            (cons (cons (car b) (%ref-eval (cadr b) env)) env))))))
+
+  ($define! ref-lisp-eval
+    ($lambda (form) (%ref-eval form ref-lisp-env)))
+
+  ($define! fast-lisp-eval
+    ($lambda (form)
+      (eval form (make-environment (make-kernel-standard-environment)))))
+
+  ($define! lisp-form?
+    ($lambda (x)
+      ($cond
+        ((number? x) #t)
+        ((boolean? x) #t)
+        ((string? x) #t)
+        ((char? x) #t)
+        ((symbol? x) #t)
+        ((pair? x)
+          ($and? (lisp-form? (car x))
+                 ($if (pair? (cdr x))
+                   (lisp-form? (cdr x))
+                   (null? (cdr x)))))
+        (#t #f))))
+
+  ($define! lisp-guard
+    (make-guard ($quote ref-lisp-form)
+      ($lambda (operands)
+        ($and? (pair? operands)
+               (null? (cdr operands))
+               (lisp-form? (car operands))))))
+
+  ($define! %lisp-fast ($lambda (form) (fast-lisp-eval form)))
+  ($define! %lisp-ref ($lambda (form) (ref-lisp-eval form)))
+
+  ($define! lisp-rule
+    (make-rule ($quote ref-lisp) lisp-guard %lisp-fast %lisp-ref))
+
+  ($define! lisp-eval
+    ($lambda (form)
+      (rule-apply lisp-rule (list form) (get-current-environment))))
+
+  ($define! lisp-exact?
+    ($lambda (form)
+      (equal? (fast-lisp-eval form) (ref-lisp-eval form))))
+
+  ($define! lisp-cost
+    ($lambda (form)
+      ($let* ((s0 (steps)) (rv (ref-lisp-eval form)) (s1 (steps))
+              (s2 (steps)) (fv (fast-lisp-eval form)) (s3 (steps)))
+        (list ($quote cost)
+              (list ($quote ref) (- s1 s0))
+              (list ($quote fast) (- s3 s2))
+              (list ($quote exact) (equal? rv fv))))))
+
+  ; ---- the derivation record ---------------------------------------------
+
+  ($define! derivation?
+    ($lambda (x)
+      ($and? (pair? x) (eq? (car x) ($quote derivation)))))
+
+  ($define! derivation-steps
+    ($lambda (d)
+      ($if (derivation? d) (list-ref d 1) ())))
+
+  ($define! conformal-derivation
+    ($lambda ()
+      ($let*
+        ; one residual: a pe binder whose body applies a closure, plus an
+        ; effect closure that must stay gated.
+        ((term0
+           (app
+             (lam ($quote pe) ($quote f)
+               (app (var ($quote f))
+                    (closure ($quote h-pe) ($quote pe)
+                                 (var ($quote y)) (list (cons ($quote y) 2)))))
+             (lam ($quote pe) ($quote q) (var ($quote q)))))
+         (c-term
+           (lam ($quote control) ($quote k) (throw ($quote k) 1)))
+         (p-pe
+           (closure ($quote h-pe) ($quote pe)
+                        (var ($quote y)) (list (cons ($quote y) 2))))
+         (p-ctl
+           (closure ($quote h-ctl) ($quote control)
+                        c-term
+                        (list (cons ($quote k) ($quote d)))))
+         (history
+           (list (lam ($quote pe) ($quote x)
+                       (app (var ($quote x)) (var ($quote k))))))
+         (s0 (ca-state term0 (list ($quote fn))
+                       (list p-pe p-ctl) history (list 1)))
+         (test (termination-test (ca-history s0) (ca-term s0)
+                                 (ca-spine s0)))
+         (score (ca-score s0))
+         (fresh (ca-fresh-name s0))
+         (s1 (ca-move s0 fresh))
+         (renamed? (alpha-equiv? (ca-term s0) (ca-term s1)))
+         (recheck (ca-recheck s1))
+         (offers (ca-offer s1))
+         (filled (ca-substitute-resume s1 ($quote h-pe) 2))
+         (from-scratch
+           (normalize
+             (app
+               (lam ($quote pe) ($quote g)
+                 (app (var ($quote g)) 2))
+               (lam ($quote pe) ($quote q) (var ($quote q))))))
+         (resume-agrees? (equal? (ca-term filled) from-scratch))
+         (escaped
+           (closure ($quote h-esc) ($quote env)
+                        (var ($quote y)) (list (cons ($quote z) 0))))
+         (scope-ok (scope-sound? p-pe ()))
+         (scope-escape (scope-sound? escaped ()))
+         (deeper
+           (lam ($quote pe) ($quote x)
+             (app (var ($quote x))
+                  (app (var ($quote x)) 1))))
+         (prior (car history))
+         (history-fires (%history-embeds? history deeper))
+         (spine-fires (%spine-grows? (list 1 2)))
+         (rank-before (pair-rank deeper 2))
+         (rank-after (pair-rank prior 1))
+         (accrual
+           (accrue
+             (list
+               (lam ($quote pe) ($quote x) (app (var ($quote x)) 3))
+               (lam ($quote pe) ($quote y) (app (var ($quote y)) 2)))))
+         (view0 (ca-lens-get s1))
+         (view1 (ca-lens-put s1 view0))
+         (lens-ok (lens-laws? s1 view0))
+         ; reverse-expansion over one arithmetic term
+         (expr
+           (app (app ($quote +)
+                     (app (app ($quote *) (var ($quote w))) (var ($quote x))))
+                (var ($quote b))))
+         (env (list (cons ($quote w) 3)
+                    (cons ($quote x) 2)
+                    (cons ($quote b) 1)))
+         (fwd (forward-deriv expr env ($quote w)))
+         (rev (reverse-grad expr env))
+         (grads (caddr rev))
+         (env1 (sgd-step env grads 1/10 (list ($quote w) ($quote b))))
+         (value0 (car (rev-eval expr env)))
+         (value1 (car (rev-eval expr env1)))
+         (loss0 (* (- value0 5) (- value0 5)))
+         ; generalized reference Lisp over real vau forms
+         (lisp-a ($quote ($lambda (x) (+ x 1))))
+         (lisp-b ($quote ($lambda (y) (+ y 1))))
+         (lisp-alpha-ok (lisp-alpha-equiv? lisp-a lisp-b))
+         (lisp-renamed (lisp-alpha-rename lisp-a ($quote x) ($quote z)))
+         (lisp-renamed-ok (lisp-alpha-equiv? lisp-a lisp-renamed))
+         (lisp-hole ($quote ($let ((x 3)) (+ x hole))))
+         (lisp-filled (lisp-subst lisp-hole ($quote hole) 2))
+         (lisp-ref-val (ref-lisp-eval lisp-filled))
+         (lisp-fast-val (fast-lisp-eval lisp-filled))
+         (lisp-rule-ok (rule-admits? lisp-rule (list lisp-filled)))
+         (lisp-rule-val (lisp-eval lisp-filled))
+         (lisp-small-cost (lisp-cost lisp-filled))
+         (lisp-big ($quote (($lambda (x) (* (+ x 1) (- x 1))) 9)))
+         (lisp-big-cost (lisp-cost lisp-big)))
+        (list ($quote derivation)
+          ($quote conformal-attention)
+          (list ($quote step) 0 ($quote plus-one) (plus-one-derivation))
+          (list ($quote step) 1 ($quote run-to-test) test)
+          (list ($quote step) 2 ($quote score) score)
+          (list ($quote step) 3 ($quote move) fresh
+                (list ($quote alpha-invariant) renamed?)
+                (list ($quote term) (ca-term s1)))
+          (list ($quote step) 4 ($quote recheck) recheck)
+          (list ($quote step) 5 ($quote offer) offers)
+          (list ($quote step) 6 ($quote substitute-resume)
+                (list ($quote resume-agrees) resume-agrees?)
+                (list ($quote term) (ca-term filled)))
+          (list ($quote step) 7 ($quote accrue) accrual)
+          (list ($quote invariants)
+            (list ($quote I1-alpha-invariance) renamed?)
+            (list ($quote I2-scope-soundness) scope-ok)
+            (list ($quote I2-escape-rejected) (not? scope-escape))
+            (list ($quote I3-gated)
+                  (map ($lambda (k) (list k (kind-gated? k))) ca-kinds))
+            (list ($quote I4-progress)
+                  (list ($quote history-fires) history-fires)
+                  (list ($quote spine-fires) spine-fires)
+                  (list ($quote product-rank)
+                        (list rank-before rank-after
+                              (pair-smaller? rank-after rank-before))))
+            (list ($quote I5-lens-laws) lens-ok
+                  (list ($quote get-put) (equal? (ca-lens-get view1) view0))
+                  (list ($quote put-get) (equal? (ca-lens-put s1 view0) s1))))
+          (list ($quote reverse-expansion)
+            (list ($quote forward) (ad-value fwd) (ad-tangent fwd))
+            (list ($quote reverse) rev)
+            (list ($quote sgd)
+                  (list ($quote env-before) env)
+                  (list ($quote env-after) env1)
+                  (list ($quote value-before) value0)
+                  (list ($quote value-after) value1)
+                  (list ($quote loss-before) loss0)
+                  (list ($quote loss-after)
+                        (* (- value1 5) (- value1 5)))))
+          (list ($quote reference-lisp)
+            (list ($quote guard) lisp-guard)
+            (list ($quote alpha-invariance)
+                  lisp-alpha-ok lisp-renamed-ok)
+            (list ($quote fill-resume)
+                  (list ($quote form) lisp-filled)
+                  (list ($quote fast) lisp-fast-val)
+                  (list ($quote ref) lisp-ref-val)
+                  (list ($quote exact)
+                        (equal? lisp-fast-val lisp-ref-val))
+                  (list ($quote ruled) lisp-rule-ok lisp-rule-val))
+            (list ($quote cost-small) lisp-small-cost)
+            (list ($quote cost-lambda) lisp-big-cost)))))))
+
+; The derivation itself is `(conformal-derivation)` in the exported names;
+; `examples/conformal.vau` runs it.

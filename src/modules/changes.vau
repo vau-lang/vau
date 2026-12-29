@@ -1,0 +1,361 @@
+; changes.vau -- a source file as changes to its definitions.
+; Not in the report.  Load with get-module, take names with $import!; see
+; lists.vau.
+;
+; A file is cut into pieces that make it again when they are joined.  A piece is
+; a form with the comment that touches it, or a comment that stands alone, and
+; its id is the name it defines, so two people who edit two definitions of one
+; file have not edited the same thing.
+;
+; A change is (actor seq parents writes note): what one actor wrote, after the changes
+; it names as parents.  note is () or (message seconds), for a person to read; nothing
+; is ordered by it.  A write is (id field value).  The fields are place, an
+; exact number, and text; both are #f for a piece taken out.  seq is one more than
+; any that the actor had seen, so a later change has a larger one, and no clock is
+; asked.  Changes are only ever added.  To join two sets is to take both; when a
+; field was written twice the last by (seq actor) shows, and clashes names it.
+; This is the shape of git's commits and of git-bug's operations.
+;
+; An actor must not write from two places at once under one name.  A definition
+; that gets a new name is one piece taken out and another put in.
+
+; ---- cutting ---------------------------------------------------------------
+
+($define! code ($lambda (s i) (char->integer (string-ref s i))))
+($define! line-end
+  ($lambda (s i n) ($if (= i n) n ($if (= (code s i) 10) i (line-end s (+ i 1) n)))))
+; the end of the space and comments at i
+($define! gap-end
+  ($lambda (s i n)
+    ($if (= i n) n
+      ($let ((c (code s i)))
+        ($if (<= c 32) (gap-end s (+ i 1) n)
+          ($if (= c 59) (gap-end s (line-end s i n) n) i))))))
+($define! string-end
+  ($lambda (s i n)
+    ($if (>= i n) n
+      ($let ((c (code s i)))
+        ($if (= c 34) (+ i 1) (string-end s (+ i ($if (= c 92) 2 1)) n))))))
+; Is there a character such as #\( at i?
+($define! char-at?
+  ($lambda (s i n) ($and? (< (+ i 2) n) (= (code s i) 35) (= (code s (+ i 1)) 92))))
+($define! atom-end
+  ($lambda (s i n)
+    ($if (>= i n) (min i n)
+      ($let ((c (code s i)))
+        ; Letters are above all the characters that end a word.
+        ($if (< 59 c) (atom-end s (+ i 1) n)
+          ($if ($or? (<= c 32) (= c 34) (= c 40) (= c 41) (= c 59)) i (atom-end s (+ i 1) n)))))))
+; the end of the form at i, inside depth parentheses
+($define! form-end
+  ($lambda (s i n depth)
+    ($if (>= i n) (min i n)
+      ($let ((c (code s i)))
+        ($if (<= c 32) (form-end s (+ i 1) n depth)
+          ($if (= c 40) (form-end s (+ i 1) n (+ depth 1))
+            ($if (= c 41) ($if (<= depth 1) (+ i 1) (form-end s (+ i 1) n (- depth 1)))
+              ($if (= c 59) (form-end s (line-end s i n) n depth)
+                ($let ((end ($if (= c 34) (string-end s (+ i 1) n)
+                              (atom-end s (+ i ($if (char-at? s i n) 3 1)) n))))
+                  ($if (= depth 0) end (form-end s end n depth)))))))))))
+; A form has the rest of its line, if nothing but a comment is there.
+($define! rest-end
+  ($lambda (s i n)
+    ($let* ((end (line-end s i n)) (gap (gap-end s i n)))
+      ($if (< gap end) i (min n (+ end 1))))))
+; where the comment that touches the form at to begins: after the last empty line
+($define! touching
+  ($lambda (s from to at blank?)
+    ($if (= from to) at
+      ($let ((c (code s from)))
+        ($cond ((= c 10) (touching s (+ from 1) to ($if blank? (+ from 1) at) #t))
+               ((<= c 32) (touching s (+ from 1) to at blank?))
+               (#t (touching s (line-end s from to) to at #f)))))))
+($define! blank? ($lambda (s from to) (= (space-end s from to) to)))
+($define! space-end
+  ($lambda (s i n) ($if (= i n) n ($if (<= (code s i) 32) (space-end s (+ i 1) n) i))))
+
+; The name a form at i gives, or else its first word.
+($define! word-at
+  ($lambda (s i n)
+    ($let* ((from (+ i 1)) (to (atom-end s from n)) (word (substring s from to)))
+      ($if (not? (= (code s i) 40)) (substring s i (atom-end s i n))
+        ($if (not? (string=? word "$define!")) word
+          ($let ((at (gap-end s to n)))
+            (substring s at ($if (= (code s at) 40) (form-end s at n 0) (atom-end s at n)))))))))
+($define! note-name
+  ($lambda (s from to)
+    ($let ((at (space-end s from to))) (substring s at (line-end s at to)))))
+; ((name text) ...), all of s in order.
+($define! cut
+  ($lambda (s i n out)
+    ($let ((at (gap-end s i n)))
+      ($if (= at n)
+        (reverse
+          ($cond ((= i n) out)
+                 (($and? (pair? out) (blank? s i n))
+                   (cons (list (car (car out)) (string-append (cadr (car out)) (substring s i n))) (cdr out)))
+                 (#t (cons (list (note-name s i n) (substring s i n)) out))))
+        ($let* ((lead (touching s i at i #f)) (lead ($if (blank? s i lead) i lead))
+                (end (rest-end s (form-end s at n 0) n))
+                (out ($if (= lead i) out
+                       (cons (list (note-name s i lead) (substring s i lead)) out))))
+          (cut s end n (cons (list (word-at s at n) (substring s lead end)) out)))))))
+
+; ---- a table from strings, so that looking up is quick -----------------------
+
+; An ordered tree of (key less more value).  A slot is the list whose car is a node or ().
+; An environment would do, but a miss there is an error, which costs more than the search.
+($define! make-table ($lambda () (list ())))
+($define! slot-of
+  ($lambda (slot key)
+    ($let ((node (car slot)))
+      ($if (null? node) slot
+        ($if (string=? key (car node)) slot
+          (slot-of ($if (string<? key (car node)) (car (cdr node)) (car (cdr (cdr node)))) key))))))
+($define! table-put!
+  ($lambda (t key v)
+    ($let ((slot (slot-of t key)))
+      ($if (null? (car slot)) (set-car! slot (list key (list ()) (list ()) v))
+        (set-car! (cdddr (car slot)) v)))))
+($define! table-get
+  ($lambda (t key other)
+    ($let ((node (car (slot-of t key)))) ($if (null? node) other (cadddr node)))))
+; all that f gives for each of xs, in one list
+($define! gather
+  ($lambda (f xs)
+    ($define! push ($lambda (ys out) ($if (null? ys) out (push (cdr ys) (cons (car ys) out)))))
+    ($define! go ($lambda (xs out) ($if (null? xs) (reverse out) (go (cdr xs) (push (f (car xs)) out)))))
+    (go xs ())))
+
+; pieces: the second piece of one name is name#2, and so on.
+($define! pieces
+  ($lambda (text)
+    ($define! seen (make-table))
+    (map ($lambda ((name text))
+           ($let ((n (+ 1 (table-get seen name 0))))
+             ($sequence
+               (table-put! seen name n)
+               (list ($if (= n 1) name (string-append name "#" (number->string n))) text))))
+      (cut text 0 (string-length text) ()))))
+
+; ---- changes -----------------------------------------------------------------
+
+($define! actor-of car)
+($define! seq-of cadr)
+($define! parents-of caddr)
+($define! writes-of cadddr)
+($define! note-of ($lambda ((#ignore #ignore #ignore #ignore note)) note))
+($define! change-id ($lambda (c) (list (actor-of c) (seq-of c))))
+($define! member-of? ($lambda (x xs) ($if (null? xs) #f ($if (equal? x (car xs)) #t (member-of? x (cdr xs))))))
+
+($define! merge
+  ($lambda (before? a b out)
+    ($cond ((null? a) (append (reverse out) b))
+           ((null? b) (append (reverse out) a))
+           ((before? (car b) (car a)) (merge before? a (cdr b) (cons (car b) out)))
+           (#t (merge before? (cdr a) b (cons (car a) out))))))
+($define! halves
+  ($lambda (xs a b) ($if (null? xs) (list a b) (halves (cdr xs) b (cons (car xs) a)))))
+($define! in-order?
+  ($lambda (before? xs)
+    ($if (null? xs) #t
+      ($if (null? (cdr xs)) #t
+        ($if (before? (cadr xs) (car xs)) #f (in-order? before? (cdr xs)))))))
+($define! sort
+  ($lambda (before? xs)
+    ($if (in-order? before? xs) xs
+      ($let (((a b) (halves xs () ())))
+        (merge before? (sort before? a) (sort before? b) ())))))
+($define! earlier?
+  ($lambda (a b)
+    ($or? (< (seq-of a) (seq-of b))
+          ($and? (= (seq-of a) (seq-of b)) (string<? (actor-of a) (actor-of b))))))
+
+; Both sets, each change once, oldest first: the same whichever comes first.
+($define! join-changes
+  ($lambda (a b)
+    ($let ((ids (map change-id a)))
+      (sort earlier?
+        (append a (filter ($lambda (c) (not? (member-of? (change-id c) ids))) b))))))
+; The changes that no other names as a parent.
+($define! heads
+  ($lambda (changes)
+    ($let ((named (apply append (map parents-of changes))))
+      (filter ($lambda (id) (not? (member-of? id named))) (map change-id changes)))))
+($define! add
+  ($lambda (changes actor writes note)
+    (join-changes changes
+      (list (list actor (+ 1 (apply max (cons 0 (map seq-of changes)))) (heads changes) writes note)))))
+
+; What stands after all the changes: ((id place text) ...) in the order of the file.
+($define! standing
+  ($lambda (changes)
+    ($define! places (make-table))
+    ($define! texts (make-table))
+    ($define! ids
+      (gather ($lambda ((id field value))
+                ($if (eq? field ($quote text)) ($sequence (table-put! texts id value) ())
+                  ($let ((new? (null? (table-get places id ()))))
+                    ($sequence (table-put! places id value) ($if new? (list id) ())))))
+        (gather writes-of (sort earlier? changes))))
+    (sort piece-before?
+      (filter ($lambda ((#ignore place text)) ($and? (number? place) (string? text)))
+        (map ($lambda (id) (list id (table-get places id #f) (table-get texts id #f))) ids)))))
+($define! piece-before?
+  ($lambda ((a at . #ignore) (b bt . #ignore))
+    ($or? (< at bt) ($and? (= at bt) (string<? a b)))))
+
+; The file.  A piece that ended its file without a new line gets one before another.
+($define! changes->text
+  ($lambda (changes)
+    ($define! go
+      ($lambda (ps)
+        ($if (null? ps) ()
+          ($let* ((s (caddr (car ps))) (n (string-length s)))
+            (cons s
+              ($if ($or? (null? (cdr ps)) (= (code s (- n 1)) 10)) (go (cdr ps))
+                (cons "\n" (go (cdr ps)))))))))
+    (apply string-append (go (standing changes)))))
+
+; The changes with one more, by actor, that makes the file text.  A piece keeps its
+; place if it can, and one that is new goes halfway between its neighbors, so what
+; others have placed does not move.
+($define! record-text
+  ($lambda (changes actor text . note)
+    (apply record-pieces (list* changes actor (pieces text) note))))
+; Pieces of one name are told apart by a count, which moves when one is put in or taken
+; out.  So a piece with a text that stands already has the id of that one, and the others
+; have ids that are left.
+($define! known-as
+  ($lambda (old new)
+    ($define! ids (make-table))
+    ($define! taken (make-table))
+    ($define! take ($lambda (id text) ($sequence (table-put! taken id #t) (list id text))))
+    ($define! free
+      ($lambda (name n)
+        ($let ((id ($if (= n 1) name (string-append name "#" (number->string n)))))
+          ($if (table-get taken id #f) (free name (+ n 1)) id))))
+    (map ($lambda ((id #ignore text)) (table-put! ids text (cons id (table-get ids text ())))) (reverse old))
+    ($define! found
+      (map ($lambda ((id text))
+             ($let ((same (table-get ids text ())))
+               ($if (null? same) (list id text #f)
+                 ($sequence (table-put! ids text (cdr same)) (take (car same) text)))))
+        new))
+    (map ($lambda ((id text . lost))
+           ($cond ((null? lost) (list id text))
+                  ((table-get taken id #f) (take (free (name-of text) 1) text))
+                  (#t (take id text))))
+      found)))
+($define! name-of ($lambda (text) (car (car (cut text 0 (string-length text) ())))))
+; The same from the pieces, for a host that has cut the text.
+($define! record-pieces
+  ($lambda (changes actor cuts . note)
+    ($define! old (standing changes))
+    ($define! new (known-as old cuts))
+    ($define! known (make-table))
+    ($define! kept (make-table))
+    (map ($lambda (p) (table-put! known (car p) p)) old)
+    ($define! next-place
+      ($lambda (ps last)
+        ($if (null? ps) (+ last 1)
+          ($let ((o (table-get known (car (car ps)) ())))
+            ($if ($and? (pair? o) (< last (cadr o))) (cadr o) (next-place (cdr ps) last))))))
+    ($define! go
+      ($lambda (ps last out)
+        ($if (null? ps) out
+          ($let* (((id text) (car ps)) (o (table-get known id ()))
+                  (stays? ($and? (pair? o) (piece-before? last o)))
+                  (place ($cond (stays? (cadr o))
+                                ((null? old) (+ (cadr last) 1))
+                                (#t (/ (+ (cadr last) (next-place (cdr ps) (cadr last))) 2))))
+                  (out ($if stays? out (cons (list id ($quote place) place) out)))
+                  (out ($if ($and? (pair? o) (string=? text (caddr o))) out
+                         (cons (list id ($quote text) text) out))))
+            ($sequence (table-put! kept id #t) (go (cdr ps) (list id place) out))))))
+    ($define! writes (reverse (go new (list "" 0) ())))
+    ($define! gone
+      (gather ($lambda ((id . #ignore))
+                ($if (table-get kept id #f) ()
+                  (list (list id ($quote place) #f) (list id ($quote text) #f))))
+        old))
+    ($let ((writes (append writes gone)))
+      ($if (null? writes) changes (add changes actor writes note)))))
+
+; One change that comes after every head, so that all agree on what was joined.
+($define! record-join
+  ($lambda (changes actor . note)
+    ($let ((hs (heads changes)))
+      ($if ($or? (null? hs) (null? (cdr hs))) changes (add changes actor () note)))))
+
+; ---- clashes -----------------------------------------------------------------
+
+; the ids of all that id comes after
+($define! before
+  ($lambda (changes id)
+    ($define! go
+      ($lambda (todo seen)
+        ($if (null? todo) seen
+          ($if (member-of? (car todo) seen) (go (cdr todo) seen)
+            (go (append (parents-of (find-change changes (car todo))) (cdr todo))
+              (cons (car todo) seen))))))
+    (go (parents-of (find-change changes id)) ())))
+($define! find-change
+  ($lambda (changes id)
+    ($if (equal? id (change-id (car changes))) (car changes) (find-change (cdr changes) id))))
+; ((id field (actor seq) ...) ...): fields that were written by changes of which none
+; had seen the others, and that nothing has written since.
+($define! clashes
+  ($lambda (changes)
+    ($define! writers (make-table))
+    ($define! keys
+      (gather ($lambda (c)
+                (gather ($lambda ((id field value))
+                          ($let* ((key (string-append (symbol->string field) " " id))
+                                  (was (table-get writers key ())))
+                            ($sequence
+                              (table-put! writers key (cons (list (change-id c) value) was))
+                              ; two writers, so it is worth asking
+                              ($if ($and? (pair? was) (null? (cdr was))) (list (list id field key)) ()))))
+                  (writes-of c)))
+        (sort earlier? changes)))
+    (apply append
+      (map ($lambda ((id field key))
+             ($let* ((all (table-get writers key ()))
+                     (past (apply append (map ($lambda (w) (before changes (car w))) all)))
+                     (last (filter ($lambda (w) (not? (member-of? (car w) past))) all)))
+               ($if ($or? (null? (cdr last))
+                          (every-same? (cadr (car last)) (cdr last))) ()
+                 (list (list* id field (reverse (map car last)))))))
+        keys))))
+($define! every-same?
+  ($lambda (v ws) ($if (null? ws) #t ($if (equal? v (cadr (car ws))) (every-same? v (cdr ws)) #f))))
+
+; ---- two texts made from one ---------------------------------------------------
+
+; What you and others have made of base, all in pieces: (text (id yours theirs) ...).
+; Each id is a clash, and the text has yours; "" is a piece taken out, and equal texts
+; were put in two places.  What one side took out and the other wrote stays, so that no
+; writing is lost.
+($define! join-pieces
+  ($lambda (base yours theirs)
+    ($define! start (record-pieces () "base" base))
+    ; By name "you" is after "file", so what you wrote shows.
+    ($define! a (record-pieces start "you" yours))
+    ($define! b (record-pieces start "file" theirs))
+    ($define! both (once (map car (clashes (join-changes a b)))))
+    ($define! keep
+      ($lambda ((actor seq parents writes note))
+        (list actor seq parents
+          (filter ($lambda ((id #ignore value)) ($or? (not? (eq? value #f)) (not? (member-of? id both)))) writes)
+          note)))
+    ($define! text-in
+      ($lambda (id ps) ($cond ((null? ps) "") ((string=? id (car (car ps))) (caddr (car ps))) (#t (text-in id (cdr ps))))))
+    ($let ((mine (standing a)) (others (standing b)))
+      (cons (changes->text (join-changes (map keep a) (map keep b)))
+        (map ($lambda (id) (list id (text-in id mine) (text-in id others))) both)))))
+($define! once
+  ($lambda (xs)
+    ($if (null? xs) ()
+      ($let ((rest (once (cdr xs)))) ($if (member-of? (car xs) rest) rest (cons (car xs) rest))))))

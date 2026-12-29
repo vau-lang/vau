@@ -1,0 +1,162 @@
+; nu.vau -- a Nushell pipeline as a combiner.
+;
+; The words of a pipeline must not be evaluated: size in where size > 1kb is a column, not
+; a variable.  An operative has its operands as they were written, and the environment of
+; its caller, so (nu ls | where size > 10) hands over the words.  A value goes in only
+; where it is asked for.  This part is from the nu.vau of vau-lang's ide, October 2026.
+;
+;   (nu ls | get name)               the line  ls | get name
+;   (nu "git log --oneline")         one string is the whole line, for what the reader of
+;                                    vau cannot take (-l, 1kb, {|x| ...}) or would change:
+;                                    it makes the capitals of a symbol small
+;   (nu ls | get (splice col))       the value of col, quoted if nu needs that
+;   (raw x) (quoted x) (group ...)   a value as text; a value in quotes; a pipeline in ( )
+;
+; The answer is data and not text: a table is a list of rows, a row is a list of pairs
+; ("name" . value), and null is ().  A line that fails is an error with what nu said.
+;
+;   (make-nu rule)    nu under a rule of harness.vau, whose acts are (nu "line"), the line
+;                     as it will run
+;   nu-reads          the guard of lines that only read, here in this folder.  It goes by
+;                     nu's own parse, so what is in a closure, a block, or a string with
+;                     a ( ) is seen too.  What it does not know it does not admit.
+;   (nu-parse line)   that parse: (#t (shape text) ...), or (#f why)
+($provide! (make-nu nu-line nu-parse nu-run nu-reads)
+
+  ($import! text-module join)
+
+  ; ---- the line --------------------------------------------------------------
+  ($define! chars ($lambda (s) (map ($lambda (c) (string c)) (string->list s))))
+  ($define! in? ($lambda (s xs) ($cond ((null? xs) #f) ((string=? s (car xs)) #t) (#t (in? s (cdr xs))))))
+  ($define! any? ($lambda (f xs) ($cond ((null? xs) #f) ((f (car xs)) #t) (#t (any? f (cdr xs))))))
+  ($define! all? ($lambda (f xs) ($cond ((null? xs) #t) ((f (car xs)) (all? f (cdr xs))) (#t #f))))
+  ; What would change how nu reads a word, so that a word with it is quoted.
+  ($define! special (chars " \t\n\r\"'|()[]{};$,#`\\&<>=*?~!^"))
+  ($define! bare? ($lambda (s) ($if (string=? s "") #f (all? ($lambda (c) (not? (in? c special))) (chars s)))))
+  ($define! escaped
+    ($lambda (c) ($cond ((in? c (list "\"" "\\")) (string-append "\\" c)) ((string=? c "\n") "\\n") ((string=? c "\r") "\\r") (#t c))))
+  ($define! in-quotes ($lambda (s) (string-append "\"" (join "" (map escaped (chars s))) "\"")))
+  ($define! text
+    ($lambda (v)
+      ($cond ((string? v) v) ((number? v) (number->string v)) ((null? v) "") ((boolean? v) ($if v "true" "false"))
+             ((pair? v) (join " " (map text v))) (#t (symbol->string v)))))
+  ; A string that looks like a number is quoted, or nu would take it for one.
+  ($define! literal
+    ($lambda (v)
+      ($cond ((string? v) ($if ($and? (bare? v) (not? (starts-as-number? v)) (not? (in? v (list "true" "false" "null")))) v (in-quotes v)))
+             ((null? v) "[]") ((pair? v) (string-append "[" (join " " (map literal v)) "]")) (#t (text v)))))
+  ($define! starts-as-number? ($lambda (s) (in? (substring s 0 1) (chars "0123456789+-."))))
+  ($define! word
+    ($lambda (w env)
+      ($cond ((pair? w) (form w env)) ((null? w) "()") ((string? w) ($if (bare? w) w (in-quotes w))) (#t (text w)))))
+  ($define! form
+    ($lambda ((head . rest) env)
+      ($define! value ($lambda () (eval (car rest) env)))
+      ($cond ((equal? head ($quote splice)) (literal (value)))
+             ((equal? head ($quote raw)) (text (value)))
+             ((equal? head ($quote quoted)) (in-quotes (text (value))))
+             ((equal? head ($quote group)) (string-append "(" (nu-line rest env) ")"))
+             ; Nothing else is guessed at.
+             (#t (fail "nu: only splice, raw, quoted, and group may stand in ( )")))))
+  ($define! nu-line
+    ($lambda (words env)
+      ($if ($and? (pair? words) (null? (cdr words)) (string? (car words))) (car words)
+        (join " " (map ($lambda (w) (word w env)) words)))))
+  ($define! fail
+    ($lambda (why) (apply-continuation error-continuation (list ($quote problem) ($quote nu) (list why)))))
+
+  ; ---- nu itself -------------------------------------------------------------
+  ($define! nu-parse ($lambda (line) (%act-host "parse" line)))
+  ($define! nu-run
+    ($lambda (line) ($let (((ok? value) (%act-host "run" line))) ($if ok? value (fail (string-append "nu: " value))))))
+  ($define! make-nu
+    ($lambda (rule)
+      ($let ((run (harness ($quote nu) rule nu-run)))
+        ($vau words env (run (nu-line words env))))))
+
+  ; ---- lines that only read ----------------------------------------------------
+  ($define! readers
+    ($quote
+      ("ls" "open" "glob" "du" "get" "select" "reject" "where" "first" "last" "skip" "skip until" "skip while"
+       "take" "take until" "take while" "length" "lines" "sort" "sort-by" "reverse" "uniq" "uniq-by" "group-by" "each"
+       "each while" "par-each" "reduce" "any" "all" "is-empty" "is-not-empty" "enumerate" "zip" "flatten" "transpose"
+       "rename" "update" "insert" "upsert" "default" "columns" "values" "merge" "append" "prepend" "compact"
+       "wrap" "window" "chunks" "find" "parse" "describe" "echo" "if" "for" "let" "mut" "match" "do" "try"
+       "return" "ignore" "items" "drop" "drop column" "drop nth" "char" "seq" "headers" "move" "table" "null"
+       "detect columns" "fill" "histogram" "interleave" "join" "not" "tee"
+       "into int" "into string" "into float" "into bool" "into datetime" "into duration" "into filesize" "into binary"
+       "into record" "into value" "into cell-path")))
+  ; All of these families only compute.
+  ($define! families ($quote ("str" "math" "path" "split" "date" "from" "to" "format" "bytes" "encode" "decode" "url" "ansi")))
+  ($define! family
+    ($lambda (name) ($letrec ((go ($lambda (cs out) ($if ($or? (null? cs) (string=? (car cs) " ")) out (go (cdr cs) (string-append out (car cs))))))) (go (chars name) ""))))
+  ($define! reader? ($lambda (name) ($or? (in? name readers) (in? (family name) families))))
+  ($define! quiet
+    ($quote ("pipe" "closure" "block" "variable" "vardecl" "string" "raw_string" "globpattern" "filepath" "directory" "int" "float" "range"
+             "bool" "flag" "list" "record" "table" "operator" "string_interpolation" "binary" "datetime" "keyword"
+             "signature" "nothing" "literal" "match_pattern")))
+  ($define! changes ($quote ("=" "+=" "-=" "*=" "/=" "++=")))
+  ($define! literals ($quote ("string" "raw_string" "globpattern" "filepath" "directory")))
+
+  ($define! has?
+    ($lambda (s part)
+      ($let ((n (string-length part)))
+        ($letrec ((go ($lambda (i) ($cond ((>? (+ i n) (string-length s)) #f) ((string=? (substring s i (+ i n)) part) #t) (#t (go (+ i 1)))))))
+          (go 0)))))
+  ($define! unquoted
+    ($lambda (s)
+      ($let ((n (string-length s)))
+        ($if ($and? (>? n 1) (in? (substring s 0 1) (list "\"" "'" "`"))) (substring s 1 (- n 1)) s))))
+  ; A path in this folder, and not hidden, since .env and .git hold what is private.  A
+  ; link that leads out of the folder is not noticed.
+  ($define! here?
+    ($lambda (s)
+      ($let ((s (unquoted s)))
+        ($if (string=? s "") #f
+          ($and? (not? (in? (substring s 0 1) (chars "/~.$(\\"))) (not? (has? s "/.")) (not? (has? s "..")) (not? (has? s "\\")))))))
+  ; What a command that takes paths is given, up to the next command: flags and paths
+  ; here, written out.  A path that is computed is not known.
+  ($define! paths-here?
+    ($lambda (tokens some?)
+      ($if (null? tokens) some?
+        ($let (((shape s) (car tokens)))
+          ($cond ((equal? shape "flag") (paths-here? (cdr tokens) some?))
+                 ((in? shape literals) ($and? (here? s) (paths-here? (cdr tokens) #t)))
+                 (#t ($and? some? (ended? tokens))))))))
+  ; Whether a command's words end here, so that none of them is computed.
+  ($define! ended?
+    ($lambda (tokens)
+      ($if (null? tokens) #t
+        ($let (((shape s) (car tokens)))
+          ($or? (in? shape (list "pipe" "internalcall" "external")) ($and? (in? shape (list "block" "closure")) (closes? s)))))))
+  ($define! closes?
+    ($lambda (s) ($letrec ((go ($lambda (cs) ($cond ((null? cs) #f) ((in? (car cs) (chars " \n\t")) (go (cdr cs))) (#t (in? (car cs) (chars ")}"))))))) (go (chars s)))))
+  ; git, where it only tells.  It is given nothing that writes a file or reads one that is
+  ; not in the repository.
+  ($define! git-tells?
+    ($lambda (args)
+      ($and? (pair? args) (in? (car args) (list "status" "log" "diff" "show"))
+        (all? ($lambda (a)
+                ($and? (here? a) (not? (any? ($lambda (bad) (has? a bad)) (list "output" "no-index" "ext-diff" "textconv")))
+                       (not? (string=? a "-o"))))
+          (cdr args)))))
+  ($define! outer
+    ($lambda (tokens) ($if ($and? (pair? tokens) (equal? (car (car tokens)) "externalarg")) (cons (cadr (car tokens)) (outer (cdr tokens))) ())))
+  ($define! after-outer
+    ($lambda (tokens) ($if ($and? (pair? tokens) (equal? (car (car tokens)) "externalarg")) (after-outer (cdr tokens)) tokens)))
+  ($define! reads?
+    ($lambda (tokens)
+      ($if (null? tokens) #t
+        ($let (((shape s) (car tokens)) (rest (cdr tokens)))
+          ($cond ((equal? shape "internalcall")
+                   ($and? (reader? s)
+                          ($cond ((equal? s "open") (paths-here? rest #f)) ((in? s (list "ls" "glob" "du")) (paths-here? rest #t)) (#t #t))
+                          (reads? rest)))
+                 ((equal? shape "external") ($and? (equal? s "git") (git-tells? (outer rest)) (ended? (after-outer rest)) (reads? (after-outer rest))))
+                 (($and? (equal? shape "operator") (in? s changes)) #f)
+                 (#t ($and? (in? shape quiet) (reads? rest))))))))
+  ($define! nu-reads
+    (make-guard ($quote nu-reads)
+      ($lambda ((#ignore line))
+        ($let (((ok? . tokens) (nu-parse line))) ($if ok? (reads? tokens) #f)))))
+)

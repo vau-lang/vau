@@ -1,0 +1,300 @@
+; ml.vau -- tensor reverse-mode, a dense network, SGD, and the ml lane.
+; Exact rationals where the arithmetic is rational; float only through
+; transcendental exp/log (softmax).
+
+($let ()
+  ($define! %list-set
+    ($lambda (xs i v)
+      ($if (= i 0)
+        (cons v (cdr xs))
+        (cons (car xs) (%list-set (cdr xs) (- i 1) v)))))
+
+  ($define! %adjust
+    ($lambda (x path delta)
+      ($if (null? path)
+        (+ x delta)
+        ($let ((i (car path)))
+          (%list-set x i
+            (%adjust (list-ref x i) (cdr path) delta))))))
+
+  ($define! %fd-exact-list
+    ($lambda (f root x g path h i)
+      ($if (= i (length x))
+        #t
+        ($if (%fd-exact-walk f root (list-ref x i) (list-ref g i)
+                             (append path (list i)) h)
+          (%fd-exact-list f root x g path h (+ i 1))
+          #f))))
+
+  ($define! %fd-exact-walk
+    ($lambda (f root x g path h)
+      ($if (pair? x)
+        (%fd-exact-list f root x g path h 0)
+        ($let ((ref (/ (- (f (%adjust root path h))
+                          (f (%adjust root path (- 0 h))))
+                       (* 2 h))))
+          (= g ref)))))
+
+  ($define! %fd-exact
+    ($lambda (f x g path h)
+      (%fd-exact-walk f x x g path h)))
+
+  ($define! %close?
+    ($lambda (a b)
+      ($if (and? (number? a) (number? b))
+        (< (abs (- a b)) 1/1000000)
+        #f)))
+
+  ($define! %fd-close-list
+    ($lambda (f root x g path h i)
+      ($if (= i (length x))
+        #t
+        ($if (%fd-close-walk f root (list-ref x i) (list-ref g i)
+                             (append path (list i)) h)
+          (%fd-close-list f root x g path h (+ i 1))
+          #f))))
+
+  ($define! %fd-close-walk
+    ($lambda (f root x g path h)
+      ($if (pair? x)
+        (%fd-close-list f root x g path h 0)
+        ($let ((ref (/ (- (f (%adjust root path h))
+                          (f (%adjust root path (- 0 h))))
+                       (* 2 h))))
+          (%close? g ref)))))
+
+  ($define! %fd-close
+    ($lambda (f x g path h)
+      (%fd-close-walk f x x g path h)))
+
+  ($define! %map1
+    ($lambda (f x)
+      ($if (pair? x)
+        (map ($lambda (y) (%map1 f y)) x)
+        (f x))))
+
+  ($define! %sqsum
+    ($lambda (x)
+      (sum (%map1 ($lambda (v) (* v v)) x))))
+
+  ($define! %xs-for-train
+    (list (list -1/2) (list 0) (list 1/2) (list 1)))
+  ($define! %ys-for-train
+    (list (list 0) (list 1) (list 2) (list 3)))
+  ($define! %held-x (list 3/4))
+  ($define! %held-y (list 5/2))
+
+  ($define! %loss-at
+    ($lambda (net x y)
+      (mse (layer-forward net x) y)))
+
+  ($define! %train-once
+    ($lambda (net xs ys lr)
+      ($if (null? xs) #inert
+        ($sequence
+          (train-step! net (car xs) (car ys) lr)
+          (%train-once net (cdr xs) (cdr ys) lr)))))
+
+  ($define! %train-epochs
+    ($lambda (net n lr)
+      ($if (= n 0) net
+        ($sequence
+          (%train-once net %xs-for-train %ys-for-train lr)
+          (%train-epochs net (- n 1) lr)))))
+
+  (list
+    (list ($quote tensor-matmul-grad)
+          ($let* ((A (list (list 1/2 1) (list 2 -1/2)))
+                  (B (list (list 1 2/3) (list -1/2 1)))
+                  (x (list 1/2 2))
+                  (rAB ($reverse (sum (matmul A B)) ((A A) (B B))))
+                  (gAB (reverse-grads rAB))
+                  (rAx ($reverse (sum (matmul A x)) ((A A) (x x))))
+                  (gAx (reverse-grads rAx))
+                  (fAB-A ($lambda (AA) (sum (matmul AA B))))
+                  (fAB-B ($lambda (BB) (sum (matmul A BB))))
+                  (fAx-A ($lambda (AA) (sum (matmul AA x))))
+                  (fAx-x ($lambda (xx) (sum (matmul A xx)))))
+            (and?
+              (= (reverse-value rAB) (sum (matmul A B)))
+              (%fd-exact fAB-A A (car gAB) () 1/8)
+              (%fd-exact fAB-B B (cadr gAB) () 1/8)
+              (= (reverse-value rAx) (sum (matmul A x)))
+              (%fd-exact fAx-A A (car gAx) () 1/8)
+              (%fd-exact fAx-x x (cadr gAx) () 1/8))))
+
+    (list ($quote tensor-relu-grad)
+          ($let* ((x (list 3/2 -1/2 2))
+                  (r ($reverse (sum (relu x)) ((x x))))
+                  (g (car (reverse-grads r)))
+                  (f ($lambda (xx) (sum (relu xx)))))
+            (and?
+              (= (reverse-value r) (sum (relu x)))
+              (equal? g (list 1 0 1))
+              (%fd-exact f x g () 1/4))))
+
+    (list ($quote mse-grad)
+          ($let* ((pred (list 1/2 3/2))
+                  (target (list 1 1/2))
+                  (r ($reverse (mse pred target)
+                               ((pred pred) (target target))))
+                  (g (reverse-grads r))
+                  (fp ($lambda (pp) (mse pp target)))
+                  (ft ($lambda (tt) (mse pred tt))))
+            (and?
+              (= (reverse-value r) (mse pred target))
+              (equal? (car g) (list -1/2 1))
+              (equal? (cadr g) (list 1/2 -1))
+              (%fd-exact fp pred (car g) () 1/4)
+              (%fd-exact ft target (cadr g) () 1/4))))
+
+    (list ($quote softmax-sum-zero)
+          ($let* ((x (list 1/2 1 3/2))
+                  (r ($reverse (sum (softmax x)) ((x x))))
+                  (g (car (reverse-grads r)))
+                  (f ($lambda (xx) (sum (softmax xx)))))
+            (and?
+              (< (abs (- (reverse-value r) 1)) 1/1000000)
+              (%close? (sum g) 0)
+              (%fd-close f x g () 1/1000))))
+
+    (list ($quote ml-square-ok)
+          ($let* ((x (list 3/2 -2))
+                  (r ($reverse (sum (* x x)) ((x x))))
+                  (g (car (reverse-grads r)))
+                  (analytic (map ($lambda (v) (* 2 v)) x))
+                  (f ($lambda (xx) (%sqsum xx))))
+            (and?
+              (= (reverse-value r) (%sqsum x))
+              (equal? g analytic)
+              (%fd-exact f x g () 1/4))))
+
+    (list ($quote ml-train-ok)
+          ($let* ((layer (dense ($quote ((0))) ($quote (0))
+                                ($quote identity)))
+                  (net (sequential (list layer)))
+                  (before (%loss-at net %held-x %held-y))
+                  (ignore (%train-epochs net 8 1/8))
+                  (after (%loss-at net %held-x %held-y))
+                  (w (parameter-value (list-ref layer 1)))
+                  (b (parameter-value (list-ref layer 2))))
+            (and?
+              (< after before)
+              (exact? after)
+              (not? (= before after))
+              (not? (equal? w ($quote ((0)))))
+              (not? (equal? b ($quote (0)))))))
+
+    (list ($quote ml-net-ok)
+          ($let* ((W ($quote ((1 0) (0 1))))
+                  (b ($quote (1 -1)))
+                  (layer (dense W b ($quote relu)))
+                  (net (sequential (list layer)))
+                  (out (layer-forward net ($quote (1 2))))
+                  (ps (network-params net)))
+            (and?
+              (equal? out ($quote (2 1)))
+              (= (length ps) 2)
+              (equal? (parameter-value (car ps)) W)
+              (equal? (parameter-value (cadr ps)) b)
+              (= (parameter-grad (car ps)) 0))))
+
+    (list ($quote ml-xor-ok)
+          ($let* ((W1 ($quote ((1 1) (1 1))))
+                  (b1 ($quote (0 -1)))
+                  (L1 (dense W1 b1 ($quote relu)))
+                  (W2 ($quote ((1 -2))))
+                  (b2 ($quote (0)))
+                  (L2 (dense W2 b2 ($quote identity)))
+                  (net (sequential (list L1 L2)))
+                  (f ($lambda (x) (layer-forward net x))))
+            (and?
+              (equal? (f ($quote (0 0))) ($quote (0)))
+              (equal? (f ($quote (0 1))) ($quote (1)))
+              (equal? (f ($quote (1 0))) ($quote (1)))
+              (equal? (f ($quote (1 1))) ($quote (0)))
+              (= (length (network-params net)) 4))))
+
+    (list ($quote derive-eq-diff-ok)
+          ($let* ((f ($derive (* x x) x))
+                  (g ($derive ($lambda (w z) (* w z)) w))
+                  (h ($derive ($lambda (w) (/ 1 w)) w)))
+            (and?
+              (= (f 3) (dual-tangent ($diff (* x x) x 3)))
+              (= (f 3) ($derivative (* x x) x 3))
+              (= (g 3 2)
+                 (car ($gradient ($lambda (w z) (* w z))
+                                 ((w 3) (z 2)))))
+              (= (h 2) ($derivative ($lambda (w) (/ 1 w)) w 2)))))
+
+    (list ($quote derive-eq-reverse-ok)
+          ($let* ((form ($quote (sum (* x x))))
+                  (point (list 3/2 -2))
+                  (h (derive-gradient form ($quote x)))
+                  (r ($reverse (sum (* x x))
+                               ((x (list 3/2 -2)))))
+                  (g (car (reverse-grads r))))
+            (and?
+              (equal? (h point) g)
+              (equal? (h point) (list 3 -4)))))
+
+    (list ($quote instruction-map-ok)
+          (and?
+            (equal? (instruction-targets ($quote Value))
+                    ($quote ($diff $derivative $gradient $reverse $derive)))
+            (equal? (instruction-targets ($quote MLArray))
+                    ($quote (matmul transpose scale sum mean)))
+            (equal? (instruction-target ($quote mse_loss)) ($quote mse))
+            (equal? (instruction-target ($quote SGD)) ($quote sgd-step!))
+            (= (length instruction-map) 12)))
+
+    (list ($quote learner-surface-ok)
+          ($let* ((net (NeuralNetwork
+                         (list (DenseLayer 1 1 ($quote identity)))))
+                  (xs (list (list -1/2) (list 0) (list 1/2) (list 1)))
+                  (ys (list (list 0) (list 1) (list 2) (list 3)))
+                  (held-x (list 3/4))
+                  (held-y (list 5/2))
+                  (before (mse_loss (layer-forward net held-x) held-y))
+                  (fitted (train net xs ys 8 1/8))
+                  (after (mse_loss (layer-forward fitted held-x) held-y)))
+            (and?
+              (< after before)
+              (exact? after)
+              (equal? (MLArray 1 2) (list 1 2))
+              (parameter? (Value 3))
+              (= (parameter-value (Value 3)) 3))))
+
+    (list ($quote train-loss-ok)
+          ($let* ((net (NeuralNetwork
+                         (list (DenseLayer 1 2 ($quote softmax)))))
+                  (xs (list (list 1)))
+                  (ys (list (list 1 0)))
+                  (before (categorical_cross_entropy
+                            (layer-forward net (list 1)) (list 1 0)))
+                  (fitted (train net xs ys 4 1/2
+                                 ($quote categorical_cross_entropy)))
+                  (after (categorical_cross_entropy
+                           (layer-forward fitted (list 1)) (list 1 0))))
+            (< after before)))
+
+    ; Exclusive or needs both layers, so it is learned only when the first one
+    ; learns too: layers of zeros never move.
+    (list ($quote two-layers-learn)
+          ($let* ((xs (list (list 0 0) (list 0 1) (list 1 0) (list 1 1)))
+                  (ys (list (list 0) (list 1) (list 1) (list 0)))
+                  (net (NeuralNetwork
+                         (list (DenseLayer 2 3 ($quote relu)) (DenseLayer 3 1))))
+                  (weights ($lambda () (parameter-value (car (network-params net)))))
+                  (loss ($lambda ()
+                          (apply + (map ($lambda (x y) (mse_loss (layer-forward net x) y))
+                                        xs ys))))
+                  (start (weights))
+                  (before (loss)))
+            (train net xs ys 8 0.1)
+            (and?
+              (equal? start (parameter-value (car (network-params (NeuralNetwork (list (DenseLayer 2 3)))))))
+              (not? (equal? (car start) (cadr start)))
+              (not? (equal? start (weights)))
+              ; One layer can do no better than a loss of 1.
+              (< 1 before) (< (loss) 1))))))

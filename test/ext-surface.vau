@@ -1,0 +1,31 @@
+; Standard-environment surface: extension and seed names stay private.
+($let ()
+  ($define! env (get-current-environment))
+  ($define! bound?
+    ($lambda (name)
+      (eval (list $binds? (list $quote env) name) env)))
+  (list
+    ; --- unbound: extension helpers and seed primitives
+    (list ($quote %floyd) (not? (bound? ($quote %floyd))))
+    (list ($quote %ref-map) (not? (bound? ($quote %ref-map))))
+    (list ($quote %peel) (not? (bound? ($quote %peel))))
+    (list ($quote %seed-steps) (not? (bound? ($quote %seed-steps))))
+    (list ($quote %env-bind-pattern!)
+          (not? (bound? ($quote %env-bind-pattern!))))
+    (list ($quote %write-to-string) (not? (bound? ($quote %write-to-string))))
+    (list ($quote %read-from-string) (not? (bound? ($quote %read-from-string))))
+    (list ($quote %split-alt-go) (not? (bound? ($quote %split-alt-go))))
+    (list ($quote %sum-grad) (not? (bound? ($quote %sum-grad))))
+    ; --- bound: public R-1RK names and extension surface
+    (list ($quote $provide!) (bound? ($quote $provide!)))
+    (list ($quote $define!) (bound? ($quote $define!)))
+    (list ($quote $vau) (bound? ($quote $vau)))
+    (list ($quote make-encapsulation-type)
+          (bound? ($quote make-encapsulation-type)))
+    (list ($quote make-environment) (bound? ($quote make-environment)))
+    (list ($quote $set!) (bound? ($quote $set!)))
+    (list ($quote eval) (bound? ($quote eval)))
+    (list ($quote apply) (bound? ($quote apply)))
+    (list ($quote $map) (bound? ($quote $map)))
+    (list ($quote make-cut) (bound? ($quote make-cut)))
+    (list ($quote re-enfold) (bound? ($quote re-enfold)))))

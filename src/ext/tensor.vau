@@ -1,0 +1,111 @@
+; tensor.vau -- first-class exact tensors over plain vau values.
+; A tensor is a nested list of exact numbers (scalar = number). No types:
+; shape is computed from the value, shape checks are predicates.
+($provide!
+ (tensor-shape tmap tzip tadd tsub tscale tneg tsum dot transpose matmul
+  identity rank sqnorm loss bound-guard)
+
+  ($define! tensor-shape
+    ($lambda (t)
+      ($if (pair? t) (cons (length t) (tensor-shape (car t))) ())))
+
+  ($define! tmap
+    ($lambda (f t)
+      ($if (pair? t)
+        (map ($lambda (x) (tmap f x)) t)
+        (f t))))
+
+  ($define! tzip
+    ($lambda (f a b)
+      ($if (null? a) ()
+        ($if (pair? a)
+          (cons (tzip f (car a) (car b)) (tzip f (cdr a) (cdr b)))
+          (f a b)))))
+
+  ($define! tadd ($lambda (a b) (tzip + a b)))
+  ($define! tsub ($lambda (a b) (tzip - a b)))
+  ($define! tscale ($lambda (k t) (tmap ($lambda (x) (* k x)) t)))
+  ($define! tneg ($lambda (t) (tscale -1 t)))
+
+  ($define! %flatten
+    ($lambda (t)
+      ($if (pair? t) (apply append (map %flatten t)) (list t))))
+  ($define! %sum-list
+    ($lambda (xs)
+      ($if (null? xs) 0 (+ (car xs) (%sum-list (cdr xs))))))
+  ($define! tsum ($lambda (t) (%sum-list (%flatten t))))
+
+  ($define! dot
+    ($lambda (a b) (tsum (tzip * a b))))
+
+  ($define! transpose
+    ($lambda (m)
+      ($if (null? m) ()
+        ($if (null? (car m)) ()
+          (cons (map car m) (transpose (map cdr m)))))))
+
+  ($define! %row-dot-cols
+    ($lambda (r cols) (map ($lambda (c) (dot r c)) cols)))
+  ($define! matmul
+    ($lambda (a b)
+      ($let ((bt (transpose b)))
+        (map ($lambda (r) (%row-dot-cols r bt)) a))))
+
+  ($define! %range
+    ($lambda (n)
+      ($if (= n 0) () (append (%range (- n 1)) (list (- n 1))))))
+  ($define! identity
+    ($lambda (n)
+      (map ($lambda (i) (map ($lambda (j) ($if (= i j) 1 0)) (%range n)))
+           (%range n))))
+
+  ; exact matrix rank by Gaussian elimination over exact rationals.
+  ($define! %drop-nth
+    ($lambda (xs i)
+      ($if (= i 0) (cdr xs) (cons (car xs) (%drop-nth (cdr xs) (- i 1))))))
+  ($define! %find-pivot
+    ($lambda (rows c i n)
+      ($if (>= i n) #f
+        ($if (= (list-ref (list-ref rows i) c) 0)
+          (%find-pivot rows c (+ i 1) n)
+          i))))
+  ($define! %scale-row
+    ($lambda (row k) (map ($lambda (x) (* k x)) row)))
+  ($define! %sub-scaled
+    ($lambda (row prow k)
+      ($if (null? row) ()
+        (cons (- (car row) (* k (car prow)))
+              (%sub-scaled (cdr row) (cdr prow) k)))))
+  ($define! %eliminate
+    ($lambda (rows c prow)
+      (map
+        ($lambda (r)
+          ($let ((a (list-ref r c)))
+            ($if (= a 0) r (%sub-scaled r prow a))))
+        rows)))
+  ($define! %rank-go
+    ($lambda (rows c ncols)
+      ($if (null? rows) 0
+        ($if (>= c ncols) 0
+          ($let ((i (%find-pivot rows c 0 (length rows))))
+            ($if (eq? i #f)
+              (%rank-go rows (+ c 1) ncols)
+              ($let ((prow (list-ref rows i)))
+                ($let ((prow2 (%scale-row prow (/ 1 (list-ref prow c)))))
+                  ($let ((rest (%eliminate (%drop-nth rows i) c prow2)))
+                    (+ 1 (%rank-go rest (+ c 1) ncols)))))))))))
+  ($define! rank
+    ($lambda (m)
+      ($if (null? m) 0 (%rank-go m 0 (length (car m))))))
+
+  ($define! sqnorm
+    ($lambda (t) (tsum (tmap ($lambda (x) (* x x)) t))))
+  ($define! loss
+    ($lambda (pred z) (sqnorm (tsub pred z))))
+  ; exact inequality guard: sqnorm(t) <= c*c. A miss names its problem.
+  ($define! bound-guard
+    ($lambda (c t)
+      ($let ((s (sqnorm t)))
+        ($if (<=? s (* c c))
+          (list ($quote ok) t)
+          (list ($quote problem) ($quote bound-exceeded) s (* c c)))))))

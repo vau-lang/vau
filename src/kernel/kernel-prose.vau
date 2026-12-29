@@ -1,0 +1,95 @@
+($define! kernel-prose
+  ($quote
+    (
+      ("1.3.5" 829 872
+        ("1.3.5    Expression equivalences"
+         "The semantics of a language feature are sometimes clarified, or even defined, in its"
+         "entry by specifying that two expressions are equivalent. For example, the semantics"
+         "of applicative list* are defined, in §5.2.2, by the equivalences"
+         ""
+         "        (list* arg1 )            ≡ arg1"
+         "        (list* arg1 . more-args) ≡ (cons arg1 (list* . more-args))"
+         ""
+         "Broadly speaking, the two expressions in such an equivalence are interchangeable"
+         "in any situation where they would be evaluated; but certain pathological cases are"
+         "excepted. Interchangeability means that evaluating either of the two expressions in"
+         "the same environment, starting from the same state of the entire runtime platform,"
+         "will have the same consequences — both resultant value (if any) and side-effects."
+         "Unless otherwise stated, there are four pathological cases excepted:"
+         ""
+         "   • Subexpressions (operands or arguments) are assumed to have the correct types"
+         "     for the combiners on the left side of the equivalence (or the first side, if the sides"
+         "     are presented on separate lines). The right/second side of the equivalence may"
+         "     place weaker constraints on the subexpression types, but the equivalence isn’t"
+         "     guaranteed under the weaker constraints."
+         ""
+         "                                           20"
+         "   • The expressions themselves are assumed not to be mutated before their struc-"
+         "     ture is used in evaluation. For example, the second equivalence above for list*"
+         "     doesn’t cover situations where evaluation of arg1 causes mutation to more-args."
+         ""
+         "   • If the expression evaluations involve subsidiary argument evaluations, then the"
+         "     equivalence only holds if either (1) the argument evaluations don’t have side-"
+         "     effects, or (2) the argument evaluations are performed in the same order for"
+         "     both sides of the equivalence. This is significant because, when an expression"
+         "     contains nested combinations, Kernel’s eager argument evaluation may prohibit"
+         "     some orderings. For example, in the second equivalence above for list* , the"
+         "     arguments to list* on the left may be evaluated in any order at all, while in"
+         "     the nested expression on the right, arg1 will be evaluated either before all of"
+         "     the other arguments or after all the other arguments."
+         ""
+         "   • If some named subexpression occurs multiple times on one side of an equivalence,"
+         "     evaluating that subexpression multiple times is assumed to produce identically"
+         "     the same object each time, without side-effects from the redundant evaluation."
+         "     This arises, for example, in an equivalence for the rationale discussion of map,"
+         "     §5.9.1."
+         ""
+         "If the conditions of a particular equivalence vary from these defaults, the variance"
+         "should be specified along with the equivalence."))
+      ("5.8.1" 3119 3128
+        ("5.8.1    encycle!"
+         ""
+         "(encycle! object integer1 integer2 )"
+         "    integer1 and integer2 should be exact and non-negative. The improper list start-"
+         "ing at object must contain at least integer1 + integer2 pairs."
+         "    If integer2 = 0, the applicative does nothing. If integer2 > 0, the applicative"
+         "mutates the improper list starting at object to have acyclic prefix length integer1 and"
+         "cycle length integer2 , by setting the cdr of the (integer1 + integer2 )th pair in the list"
+         "to refer to the (integer1 + 1)th pair in the list."
+         "    The result returned by encycle! is inert."))
+      ("5.9.1" 3151 3171
+        ("5.9.1    map"
+         ""
+         "(map applicative . lists)"
+         "   lists must be a nonempty list of lists; if there are two or more, they must all have"
+         "the same length (§6.3.1). If lists is empty, or if all of its elements are not lists of the"
+         "same length, an error is signaled."
+         ""
+         "                                              72"
+         "    The map applicative applies applicative element-wise to the elements of the lists"
+         "in lists (i.e., applies it to a list of the first elements of the lists, to a list of the second"
+         "elements of the lists, etc.), using the dynamic environment from which map was called,"
+         "and returns a list of the results, in order. The applications may be performed in any"
+         "order, as long as their results occur in the resultant list in the order of their arguments"
+         "in the original lists."
+         "    If lists is a cyclic list, each argument list to which applicative is applied is struc-"
+         "turally isomorphic to lists. If any of the elements of lists is a cyclic list, they all"
+         "must be, or they wouldn’t all have the same length. Let a1 . . . an be their acyclic"
+         "prefix lengths, and c1 . . . cn be their cycle lengths. The acyclic prefix length a of the"
+         "resultant list will be the maximum of the ak , while the cycle length c of the resultant"
+         "list will be the least common multiple of the ck . In the construction of the result,"
+         "applicative is called exactly a + c times.")))))
+
+($define! %kernel-prose-find
+  ($lambda (num xs)
+    ($cond
+      ((null? xs) #f)
+      ((eq? num (car (car xs))) (car xs))
+      (#t (%kernel-prose-find num (cdr xs))))))
+($define! kernel-prose-entry
+  ($lambda (num) (%kernel-prose-find num kernel-prose)))
+($define! kernel-prose-text
+  ($lambda (num)
+    ($cond
+      ((null? (kernel-prose-entry num)) ())
+      (#t (car (cdddr (kernel-prose-entry num)))))))

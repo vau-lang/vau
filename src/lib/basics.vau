@@ -1,0 +1,26 @@
+; basics.vau -- small names beside the report features.
+; Not in the report.  Loads beside core-self.vau and shares its helpers.
+
+($define! $and $and?)
+($define! $or $or?)
+($define! $when
+  ($vau (test . body) env
+    ($if (%finite-list1? body)
+      ($if (eval test env)
+        ($sequence (eval (cons $sequence body) env) #inert)
+        #inert)
+      (%fail))))
+($define! $unless
+  ($vau (test . body) env
+    ($if (%finite-list1? body)
+      ($if (eval test env)
+        #inert
+        ($sequence (eval (cons $sequence body) env) #inert))
+      (%fail))))
+($define! env-version %env-version)
+($define! $delay
+  ($vau (exp) env
+    (%promise-seal (list (cons (list memoize exp) env)))))
+($define! exact-integer?
+  ($lambda xs
+    (%all? ($lambda (x) ($if (exact? x) (integer? x) #f)) xs)))

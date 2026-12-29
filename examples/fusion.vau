@@ -1,0 +1,73 @@
+; fusion.vau -- guarded stream fusion on vau.
+; run: bin/vau examples/fusion.vau
+
+($let ()
+  ($define! %log (list ()))
+  ($define! %note
+    ($lambda (t)
+      ($sequence (set-car! %log (append (car %log) (list t))) #t)))
+
+  ; 1 raw fused loop shows the interleave: f g f g
+  ($define! %f ($lambda (x) (%note ($quote f)) x))
+  ($define! %g ($lambda (x) (%note ($quote g)) x))
+  ($sequence (set-car! %log ()) (fusion-reset))
+  ($define! %raw (fused-loop (compose-stages (list %g %f)) (list 1 2)))
+  ($define! %raw-order (car %log))
+  ($define! %raw-ok?
+    ($and (equal? %raw (list 1 2))
+          (equal? %raw-order
+                  (list ($quote f) ($quote g) ($quote f) ($quote g)))))
+
+  ; 2 effectful stages refuse fusion: reference order f f g g, steps 0
+  ($sequence (set-car! %log ()) (fusion-reset))
+  ($define! %eff
+    ($map ($lambda (x) ($sequence (%note ($quote g)) x))
+          (map ($lambda (x) ($sequence (%note ($quote f)) x))
+               (list 1 2))))
+  ($define! %eff-order (car %log))
+  ($define! %eff-steps (fusion-steps))
+  ($define! %eff-ok?
+    ($and (equal? %eff (list 1 2))
+          (equal? %eff-order
+                  (list ($quote f) ($quote f) ($quote g) ($quote g)))
+          (= %eff-steps 0)))
+
+  ; 3 pure stages fuse: one traversal, steps 2
+  ($sequence (set-car! %log ()) (fusion-reset))
+  ($define! %pure
+    ($map ($lambda (x) (+ x 1))
+          (map ($lambda (x) (+ x 1))
+               (list 1 2))))
+  ($define! %pure-steps (fusion-steps))
+  ($define! %pure-ok?
+    ($and (equal? %pure (list 3 4))
+          (= %pure-steps 2)))
+
+  ; 4 single map falls to the reference map, steps 0
+  (fusion-reset)
+  ($define! %single ($map ($lambda (x) (+ x 10)) (list 1 2)))
+  ($define! %single-ok?
+    ($and (equal? %single (list 11 12)) (= (fusion-steps) 0)))
+
+  ; 5 guarded fold: the guard gates the step, kept and skipped are counted
+  ($define! %gf
+    (guarded-fold ($lambda (x) (>? x 1)) ($lambda (a x) (+ a x)) 0
+                  (list 5 0 -2 3)))
+  ($define! %gf-ok? (equal? %gf (list 8 2 2)))
+
+  ($if ($and %raw-ok? %eff-ok? %pure-ok? %single-ok? %gf-ok?)
+    (list ($quote ok-fusion-raw)
+          ($quote ok-fusion-effectful-refused)
+          ($quote ok-fusion-pure)
+          ($quote ok-fusion-single)
+          ($quote ok-fusion-guarded-fold)
+          (list ($quote raw-order) %raw-order)
+          (list ($quote eff-order) %eff-order)
+          (list ($quote pure-steps) %pure-steps)
+          (list ($quote guarded-fold) %gf))
+    (list ($quote problem) ($quote fusion)
+          (list ($quote raw) %raw-ok? %raw %raw-order)
+          (list ($quote effectful) %eff-ok? %eff %eff-order %eff-steps)
+          (list ($quote pure) %pure-ok? %pure %pure-steps)
+          (list ($quote single) %single-ok? %single (fusion-steps))
+          (list ($quote guarded-fold) %gf-ok? %gf))))

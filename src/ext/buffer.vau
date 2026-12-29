@@ -1,0 +1,214 @@
+; buffer.vau -- immutable text buffer, selection ranges, and pure edit moves.
+; A buffer is a non-empty list of lines.  A point is (line col), and a selection
+; pairs an anchor with a cursor; edits return (list buffer selection).
+;
+; Inside, the lines are held open at one place: those before it, last first, and
+; those from it on.  Looking at another line moves the place, which no caller can
+; see, and an edit starts there.  So work near the last place costs the same in a
+; long text as in a short one.
+($provide!
+ (buffer? make-buffer buffer-lines buffer-line-count buffer-line buffer-text
+  buffer-from-text buffer-slice buffer-around
+  point-line point-col selection? make-selection selection-anchor
+  selection-cursor selection-start selection-end selection-collapsed?
+  buffer-move buffer-key buffer-insert buffer-delete-back buffer-delete)
+
+  ($import! lists-module every?)
+
+  ; ---- small list/string helpers -----------------------------------------
+  ($define! %rev-go
+    ($lambda (xs acc)
+      ($if (null? xs) acc (%rev-go (cdr xs) (cons (car xs) acc)))))
+  ($define! %rev ($lambda (xs) (%rev-go xs ())))
+  ($define! %take
+    ($lambda (n xs)
+      ($if (or? (< n 1) (null? xs)) () (cons (car xs) (%take (- n 1) (cdr xs))))))
+  ($define! %last
+    ($lambda (xs) ($if (null? (cdr xs)) (car xs) (%last (cdr xs)))))
+
+  ; ---- buffer -------------------------------------------------------------
+  ($define! %buf-tools (make-encapsulation-type))
+  ($define! %buf-seal (car %buf-tools))
+  ($define! %buf1? (cadr %buf-tools))
+  ($define! %buf-open (caddr %buf-tools))
+
+  ; Inside: (place before rest count).
+  ($define! %buf-at
+    ($lambda (k before rest count) (%buf-seal (list k before rest count))))
+  ($define! make-buffer
+    ($lambda (lines)
+      ($if (null? lines) (%buf-at 0 () (list "") 1) (%buf-at 0 () lines (length lines)))))
+  ($define! buffer? ($lambda xs (every? %buf1? xs)))
+  ($define! buffer-line-count ($lambda (b) (cadddr (%buf-open b))))
+  ; Move the place to line i, which must exist, and answer (place before rest count).
+  ($define! %open-at
+    ($lambda (b i)
+      ($define! parts (%buf-open b))
+      ($define! go
+        ($lambda (k before rest)
+          ($if (= k i)
+            ($sequence
+              (set-car! parts k)
+              (set-car! (cdr parts) before)
+              (set-car! (cddr parts) rest))
+            ($if (< k i) (go (+ k 1) (cons (car rest) before) (cdr rest))
+              (go (- k 1) (cdr before) (cons (car before) rest))))))
+      ($if (= i (car parts)) #inert (go (car parts) (cadr parts) (caddr parts)))
+      parts))
+  ; The lines as they are held: (place before rest), before being last first.
+  ($define! buffer-around
+    ($lambda (b) ($let (((k before rest #ignore) (%buf-open b))) (list k before rest))))
+  ($define! buffer-lines
+    ($lambda (b)
+      ($let (((#ignore before rest #ignore) (%buf-open b))) (%rev-go before rest))))
+  ($define! buffer-line
+    ($lambda (b i)
+      ($if (or? (< i 0) (< (- (buffer-line-count b) 1) i)) ""
+        (car (caddr (%open-at b i))))))
+  ; At most n lines from line i.
+  ($define! buffer-slice
+    ($lambda (b i n)
+      ($if (or? (< i 0) (< (- (buffer-line-count b) 1) i)) () (%take n (caddr (%open-at b i))))))
+  ($define! buffer-text
+    ($lambda (b)
+      ; All at once, so that the time is in step with the length.
+      ($define! after ($lambda (lines) ($if (null? lines) () (cons "\n" (cons (car lines) (after (cdr lines)))))))
+      ($let ((lines (buffer-lines b))) (apply string-append (cons (car lines) (after (cdr lines)))))))
+
+  ($define! %split-chars
+    ($lambda (cs cur acc)
+      ($if (null? cs)
+        (%rev (cons (list->string (%rev cur)) acc))
+        ($if (= 10 (char->integer (car cs)))
+          (%split-chars (cdr cs) () (cons (list->string (%rev cur)) acc))
+          (%split-chars (cdr cs) (cons (car cs) cur) acc)))))
+  ($define! buffer-from-text
+    ($lambda (text)
+      (make-buffer (%split-chars (string->list text) () ()))))
+
+  ; ---- points and selections ---------------------------------------------
+  ($define! point-line car)
+  ($define! point-col cadr)
+  ($define! %point<
+    ($lambda (a b)
+      ($if (< (point-line a) (point-line b)) #t
+        ($if (= (point-line a) (point-line b))
+          (< (point-col a) (point-col b))
+          #f))))
+  ($define! %point=
+    ($lambda (a b)
+      ($if (= (point-line a) (point-line b))
+        (= (point-col a) (point-col b))
+        #f)))
+
+  ($define! %sel-tools (make-encapsulation-type))
+  ($define! %sel-seal (car %sel-tools))
+  ($define! %sel1? (cadr %sel-tools))
+  ($define! %sel-open (caddr %sel-tools))
+  ($define! make-selection
+    ($lambda (anchor cursor) (%sel-seal (list anchor cursor))))
+  ($define! selection? ($lambda xs (every? %sel1? xs)))
+  ($define! selection-anchor
+    ($lambda (s) (car (%sel-open s))))
+  ($define! selection-cursor
+    ($lambda (s) (cadr (%sel-open s))))
+  ($define! selection-start
+    ($lambda (s)
+      ($if (%point< (selection-cursor s) (selection-anchor s))
+        (selection-cursor s)
+        (selection-anchor s))))
+  ($define! selection-end
+    ($lambda (s)
+      ($if (%point< (selection-cursor s) (selection-anchor s))
+        (selection-anchor s)
+        (selection-cursor s))))
+  ($define! selection-collapsed?
+    ($lambda (s)
+      (%point= (selection-anchor s) (selection-cursor s))))
+
+  ; ---- movement -----------------------------------------------------------
+  ($define! %clamp-point
+    ($lambda (b p)
+      ($let ((last (- (buffer-line-count b) 1)) (l (point-line p)) (c (point-col p)))
+        ($let* ((l2 ($if (< l 0) 0 ($if (< last l) last l)))
+                (line (buffer-line b l2))
+                (c2 ($if (< c 0) 0 ($if (< (string-length line) c) (string-length line) c))))
+          (list l2 c2)))))
+  ($define! %point->selection
+    ($lambda (b p)
+      ($let ((q (%clamp-point b p)))
+        (make-selection q q))))
+  ($define! buffer-move
+    ($lambda (b s line col)
+      (%point->selection b (list line col))))
+  ($define! %key-point
+    ($lambda (b s key)
+      ($let ((l (point-line (selection-cursor s))) (c (point-col (selection-cursor s))))
+        ($cond
+          ((eq? key ($quote left))
+           ($if (< 0 c) (list l (- c 1))
+             ($if (< 0 l) (list (- l 1) (string-length (buffer-line b (- l 1))))
+               (list l c))))
+          ((eq? key ($quote right))
+           ($if (< c (string-length (buffer-line b l))) (list l (+ c 1))
+             ($if (< l (- (buffer-line-count b) 1)) (list (+ l 1) 0)
+               (list l c))))
+          ((eq? key ($quote up)) (list ($if (< 0 l) (- l 1) l) c))
+          ((eq? key ($quote down))
+           (list ($if (< l (- (buffer-line-count b) 1)) (+ l 1) l) c))
+          ((eq? key ($quote home)) (list l 0))
+          ((eq? key ($quote end)) (list l (string-length (buffer-line b l))))
+          (#t (list l c))))))
+  ($define! buffer-key
+    ($lambda (b s key)
+      (%point->selection b (%key-point b s key))))
+
+  ; ---- edits --------------------------------------------------------------
+  ; Every edit is this one: the text from start to end goes, and ins-lines come.
+  ($define! %splice
+    ($lambda (b start end ins-lines)
+      ($let* ((sl (point-line start)) (sc (point-col start))
+              (el (point-line end)) (ec (point-col end))
+              (last-line (buffer-line b el))
+              (after-text (substring last-line ec (string-length last-line)))
+              ((#ignore before rest count) (%open-at b sl))
+              (before-text (substring (car rest) 0 sc))
+              (tail (%past (+ (- el sl) 1) rest))
+              (first-ins (car ins-lines)) (rest-ins (cdr ins-lines))
+              (new-line (+ sl (length rest-ins)))
+              (new-col ($if (null? rest-ins) (+ sc (string-length first-ins))
+                         (string-length (%last rest-ins))))
+              (lines ($if (null? rest-ins)
+                       (cons (string-append before-text first-ins after-text) tail)
+                       (cons (string-append before-text first-ins)
+                         (%end-with rest-ins after-text tail))))
+              (point (list new-line new-col)))
+        (list (%buf-at sl before lines (+ count (- (length rest-ins) (- el sl))))
+              (make-selection point point)))))
+  ($define! %past ($lambda (n xs) ($if (< n 1) xs (%past (- n 1) (cdr xs)))))
+  ; The lines, with text on the end of the last, and then tail.
+  ($define! %end-with
+    ($lambda (lines text tail)
+      ($if (null? (cdr lines)) (cons (string-append (car lines) text) tail)
+        (cons (car lines) (%end-with (cdr lines) text tail)))))
+
+  ($define! buffer-insert
+    ($lambda (b s text)
+      (%splice b (selection-start s) (selection-end s) (%split-chars (string->list text) () ()))))
+  ($define! %cut ($lambda (b start end) (%splice b start end (list ""))))
+  ($define! buffer-delete-back
+    ($lambda (b s)
+      ($let* ((p (selection-cursor s)) (l (point-line p)) (c (point-col p)))
+        ($cond
+          ((not? (selection-collapsed? s)) (%cut b (selection-start s) (selection-end s)))
+          ((< 0 c) (%cut b (list l (- c 1)) p))
+          ((< 0 l) (%cut b (list (- l 1) (string-length (buffer-line b (- l 1)))) p))
+          (#t (list b s))))))
+  ($define! buffer-delete
+    ($lambda (b s)
+      ($let* ((p (selection-cursor s)) (l (point-line p)) (c (point-col p)))
+        ($cond
+          ((not? (selection-collapsed? s)) (%cut b (selection-start s) (selection-end s)))
+          ((< c (string-length (buffer-line b l))) (%cut b p (list l (+ c 1))))
+          ((< l (- (buffer-line-count b) 1)) (%cut b p (list (+ l 1) 0)))
+          (#t (list b s)))))))

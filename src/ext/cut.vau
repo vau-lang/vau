@@ -1,0 +1,169 @@
+; cut.vau -- one cut in plain vau records: local move, residue, re-enfold lane.
+; No evaluator case, no host primitive, no Garden engine.
+; A cut joins one aeon move to one matroid residue.
+; Re-enfold reads only mechanism edges outside closure.  It fits a tiny exact
+; model on part of the mechanism, then checks held-out loss and spread.
+; A lane without change has before = after, so lane-pass? fails.
+; The same lane with the reverse update must lower held-out loss and keep
+; spread nonzero under the collapse guard.
+
+($provide!
+ (cut? make-cut cut-move cut-residue cut-rank cut-target cut-gap
+  cut-closure cut-mechanism cut-consistent?
+  lane? make-lane lane-before lane-after lane-spread lane-guard lane-pass?
+  collapse-guard re-enfold)
+
+  ($import! lists-module every?)
+
+  ($define! %bad ($lambda () (car 1)))
+
+  ; ---- cut record: (cut move residue)
+  ($define! cut?
+    ($lambda (x)
+      ($if (pair? x) (eq? (car x) ($quote cut)) #f)))
+
+  ($define! make-cut
+    ($lambda (move res)
+      ($if ($and? (move? move) (residue? res))
+        (list ($quote cut) move res)
+        (%bad))))
+
+  ($define! cut-move ($lambda (c) (list-ref c 1)))
+  ($define! cut-residue ($lambda (c) (list-ref c 2)))
+
+  ($define! cut-rank ($lambda (c) (residue-rank (cut-residue c))))
+  ($define! cut-target ($lambda (c) (residue-target (cut-residue c))))
+  ($define! cut-gap ($lambda (c) (residue-gap (cut-residue c))))
+  ($define! cut-closure ($lambda (c) (residue-closure (cut-residue c))))
+  ($define! cut-mechanism ($lambda (c) (residue-mechanism (cut-residue c))))
+
+  ($define! cut-consistent?
+    ($lambda (c)
+      ($if (cut? c)
+        ($let ((r (cut-residue c)))
+          ($and? (move? (cut-move c))
+                 (residue? r)
+                 (= (+ (residue-rank r) (residue-gap r))
+                    (residue-target r))
+                 (= (cut-rank c) (residue-rank r))
+                 (= (cut-gap c) (- (cut-target c) (cut-rank c)))
+                 (= (length (residue-basis r)) (residue-rank r))))
+        #f)))
+
+  ; ---- lane record: (lane before after spread guard)
+  ($define! lane?
+    ($lambda (x)
+      ($if (pair? x) (eq? (car x) ($quote lane)) #f)))
+
+  ($define! make-lane
+    ($lambda (before after spread guard)
+      ($if ($and? (number? before) (number? after) (number? spread)
+                  (guard? guard))
+        (list ($quote lane) before after spread guard)
+        (%bad))))
+
+  ($define! lane-before ($lambda (l) (list-ref l 1)))
+  ($define! lane-after ($lambda (l) (list-ref l 2)))
+  ($define! lane-spread ($lambda (l) (list-ref l 3)))
+  ($define! lane-guard ($lambda (l) (list-ref l 4)))
+
+  ($define! collapse-guard
+    (make-guard ($quote no-collapse)
+      ($lambda (x) ($and? (number? x) (> x 0)))))
+
+  ($define! lane-pass?
+    ($lambda (l)
+      ($if (lane? l)
+        ($and? (< (lane-after l) (lane-before l))
+               (guard-admits? (lane-guard l) (lane-spread l)))
+        #f)))
+
+  ; ---- exact tiny model over mechanism edges
+  ($define! %edge-x
+    ($lambda (e)
+      ($if ($and? (pair? e) (pair? (cdr e)))
+        (+ 1 (remainder (+ (car e) (cadr e)) 3))
+        0)))
+
+  ($define! %edge-target
+    ($lambda (e) (+ (* 2 (%edge-x e)) 1)))
+
+  ($define! %pred
+    ($lambda (w b e) (+ (* w (%edge-x e)) b)))
+
+  ($define! %sq ($lambda (x) (* x x)))
+
+  ($define! %edge-loss
+    ($lambda (w b e) (%sq (- (%pred w b e) (%edge-target e)))))
+
+  ($define! %sum-loss
+    ($lambda (w b edges)
+      ($if (null? edges) 0
+        (+ (%edge-loss w b (car edges))
+           (%sum-loss w b (cdr edges))))))
+
+  ($define! %sum-grad
+    ($lambda (w b edges gw gb)
+      ($if (null? edges) (cons gw gb)
+        ($let* ((e (car edges))
+                (d (- (%pred w b e) (%edge-target e)))
+                (x (%edge-x e)))
+          (%sum-grad w b (cdr edges)
+            (+ gw (* d x))
+            (+ gb d))))))
+
+  ($define! %split-alt-go
+    ($lambda (edges i train held)
+      ($if (null? edges)
+        (list (reverse train) (reverse held))
+        ($if (= (remainder i 2) 0)
+          (%split-alt-go (cdr edges) (+ i 1) (cons (car edges) train) held)
+          (%split-alt-go (cdr edges) (+ i 1) train (cons (car edges) held))))))
+
+  ($define! %pred-min
+    ($lambda (w b edges mn)
+      ($if (null? edges) mn
+        ($let ((v (%pred w b (car edges))))
+          (%pred-min w b (cdr edges) ($if (< v mn) v mn))))))
+
+  ($define! %pred-max
+    ($lambda (w b edges mx)
+      ($if (null? edges) mx
+        ($let ((v (%pred w b (car edges))))
+          (%pred-max w b (cdr edges) ($if (> v mx) v mx))))))
+
+  ($define! %spread
+    ($lambda (w b edges)
+      ($if (null? edges) 0
+        (- (%pred-max w b edges (%pred w b (car edges)))
+           (%pred-min w b edges (%pred w b (car edges)))))))
+
+  ($define! %lane-at
+    ($lambda (w0 b0 w1 b1 held)
+      (make-lane (%sum-loss w0 b0 held)
+                 (%sum-loss w1 b1 held)
+                 (%spread w1 b1 held)
+                 collapse-guard)))
+
+  ($define! re-enfold
+    ($lambda (res)
+      ($if (residue? res)
+        ($let* ((edges (residue-mechanism res))
+                (split (%split-alt-go edges 0 () ()))
+                (train (car split))
+                (held (cadr split))
+                (n (length train))
+                (w0 0)
+                (b0 0)
+                (lr 1/10))
+          ($if (= n 0)
+            (%lane-at w0 b0 w0 b0 held)
+            ($let* ((g (%sum-grad w0 b0 train 0 0))
+                    (gw (* 2 (/ (car g) n)))
+                    (gb (* 2 (/ (cdr g) n)))
+                    (w1 (- w0 (* lr gw)))
+                    (b1 (- b0 (* lr gb))))
+              (%lane-at w0 b0 w1 b1 held))))
+        (%bad)))
+)
+)

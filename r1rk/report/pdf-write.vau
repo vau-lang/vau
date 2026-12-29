@@ -1,0 +1,148 @@
+; pdf-write.vau - serialize residual line/run pages to PDF 1.4.
+; pages = list of pages; each page = list of (line y ((font size x "text") ...)).
+; Text strings are already PDF literal-string bytes (escapes kept).
+
+($define! %rp-num
+  ($lambda (x)
+    (number->string (/ x 1.0))))
+
+($define! %rp-run
+  ($lambda (run y)
+    (string-append "/F" (number->string (car run)) " "
+      (%rp-num (cadr run)) " Tf 1 0 0 1 "
+      (%rp-num (caddr run)) " " (%rp-num y) " Tm ("
+      (cadddr run) ") Tj ")))
+
+($define! %rp-runs
+  ($lambda (runs y acc)
+    ($if (null? runs)
+      acc
+      (%rp-runs (cdr runs) y
+        (string-append acc (%rp-run (car runs) y))))))
+
+($define! %rp-line
+  ($lambda (line)
+    ($if (eq? (car line) ($quote rule))
+      ($let ((y (cadr line)) (x0 (caddr line)) (x1 (cadddr line)))
+        (string-append "0.5 w " (%rp-num x0) " " (%rp-num y)
+          " m " (%rp-num x1) " " (%rp-num y) " l S\n"))
+      (string-append "BT "
+        (%rp-runs (caddr line) (cadr line) "")
+        "ET\n"))))
+
+($define! %rp-lines
+  ($lambda (lines acc)
+    ($if (null? lines)
+      (reverse acc)
+      (%rp-lines (cdr lines) (cons (%rp-line (car lines)) acc)))))
+
+($define! %rp-page-stream
+  ($lambda (lines)
+    (apply string-append (%rp-lines lines ()))))
+
+($define! %rp-kids
+  ($lambda (pages i first-page)
+    ($if (null? pages)
+      ""
+      (string-append " " (number->string (+ first-page (* 2 i))) " 0 R"
+        (%rp-kids (cdr pages) (+ i 1) first-page)))))
+
+($define! %rp-page-obj
+  ($lambda (cobj)
+    (string-append
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842]"
+      " /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R /F5 7 0 R /F6 8 0 R >> >>"
+      " /Contents " (number->string cobj) " 0 R >>")))
+
+($define! %rp-content-obj
+  ($lambda (stream)
+    (string-append
+      "<< /Length " (number->string (string-length stream)) " >>\nstream\n"
+      stream "endstream")))
+
+($define! %rp-object
+  ($lambda (i body)
+    (string-append (number->string i) " 0 obj\n" body "\nendobj\n")))
+
+($define! %rp-font-objects
+  ($lambda (fonts i)
+    ($if (null? fonts)
+      ()
+      (cons (%rp-object i (car fonts))
+        (%rp-font-objects (cdr fonts) (+ i 1))))))
+
+($define! %rp-page-objects
+  ($lambda (pages i first-page)
+    ($if (null? pages)
+      ()
+      ($let* ((pobj (+ first-page (* 2 i)))
+              (cobj (+ pobj 1))
+              (stream (%rp-page-stream (car pages))))
+        (cons (%rp-object pobj (%rp-page-obj cobj))
+          (cons (%rp-object cobj (%rp-content-obj stream))
+            (%rp-page-objects (cdr pages) (+ i 1) first-page)))))))
+
+($define! %rp-font-obj
+  ($lambda (name winansi?)
+    ($if winansi?
+      (string-append "<< /Type /Font /Subtype /Type1 /BaseFont /" name
+        " /Encoding /WinAnsiEncoding >>")
+      (string-append "<< /Type /Font /Subtype /Type1 /BaseFont /" name " >>"))))
+
+($define! %rp-fonts
+  ($lambda ()
+    (list
+      (%rp-font-obj "Times-Roman" #t)
+      (%rp-font-obj "Times-Bold" #t)
+      (%rp-font-obj "Times-Italic" #t)
+      (%rp-font-obj "Courier" #t)
+      (%rp-font-obj "Courier-Oblique" #t)
+      (%rp-font-obj "Symbol" #f))))
+
+($define! %rp-objs-len
+  ($lambda (objs)
+    ($if (null? objs)
+      0
+      (+ (string-length (car objs)) (%rp-objs-len (cdr objs))))))
+
+($define! %rp-xref-lines
+  ($lambda (objs i pos acc)
+    ($if (null? objs)
+      acc
+      ($let ((ns (number->string pos)))
+        (%rp-xref-lines (cdr objs) (+ i 1)
+          (+ pos (string-length (car objs)))
+          (string-append acc
+            (substring "0000000000" 0 (- 10 (string-length ns)))
+            ns " 00000 n \n"))))))
+
+($define! write-pdf
+  ($lambda (pages path)
+    ($let* ((font-objs (%rp-fonts))
+            (first-page (+ 3 (length font-objs)))
+            (font-objects (%rp-font-objects font-objs 3))
+            (page-objects (%rp-page-objects pages 0 first-page))
+            (kids (%rp-kids pages 0 first-page))
+            (n-pages (length pages))
+            (objs (append
+                    (list (%rp-object 1 "<< /Type /Catalog /Pages 2 0 R >>"))
+                    (list (%rp-object 2
+                            (string-append "<< /Type /Pages /Kids [" kids
+                              " ] /Count " (number->string n-pages) " >>")))
+                    font-objects
+                    page-objects))
+            (n (length objs))
+            (body-len (%rp-objs-len objs))
+            (xref-offset (+ 9 body-len))
+            (xref (string-append
+                    "xref\n0 " (number->string (+ n 1))
+                    "\n0000000000 65535 f \n"
+                    (%rp-xref-lines objs 1 9 "")
+                    "trailer\n<< /Size " (number->string (+ n 1))
+                    " /Root 1 0 R >>\nstartxref\n"
+                    (number->string xref-offset) "\n%%EOF\n"))
+            (port (open-output-file path)))
+      ; a port keeps its text whole, so each display costs as much as the file
+      (display (string-append "%PDF-1.4\n" (apply string-append objs) xref) port)
+      (close-output-file port)
+      (list "wrote" path n-pages))))

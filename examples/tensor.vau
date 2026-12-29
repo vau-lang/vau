@@ -1,0 +1,64 @@
+($let ()
+  ($define! all-true?
+    ($lambda (rows)
+      ($if (null? rows) #t
+        ($if (cadr (car rows)) (all-true? (cdr rows)) #f))))
+  ($define! %range
+    ($lambda (n)
+      ($if (= n 0) () (append (%range (- n 1)) (list (- n 1))))))
+  ($define! %coord
+    ($lambda (coords i c) (list-ref (list-ref coords i) c)))
+  ($define! rigidity-row
+    ($lambda (coords i j n)
+      (map
+        ($lambda (k)
+          ($let ((vi (div k 3)) (ci (mod k 3)))
+            ($if (= vi i) (- (%coord coords i ci) (%coord coords j ci))
+              ($if (= vi j) (- (%coord coords j ci) (%coord coords i ci)) 0))))
+        (%range (* 3 n)))))
+  ($define! rigidity-matrix
+    ($lambda (coords edges n)
+      (map ($lambda (e) (rigidity-row coords (car e) (cadr e) n)) edges)))
+  ($define! edges4
+    (list (list 0 1) (list 0 2) (list 0 3) (list 1 2) (list 1 3) (list 2 3)))
+  ($define! edges5
+    (append edges4 (list (list 0 4) (list 1 4) (list 2 4) (list 3 4))))
+  ($define! edges5minus
+    (list (list 0 1) (list 0 2) (list 0 3) (list 1 2) (list 1 3)
+          (list 0 4) (list 1 4) (list 2 4) (list 3 4)))
+  ($define! c4
+    (list (list 1 0 0) (list 0 1 0) (list 0 0 1) (list 1 1 1)))
+  ($define! c5
+    (append c4 (list (list 2 3 5))))
+  ($define! M (list (list 1 2) (list 3 4)))
+  ($define! A3 (list (list 1 2 3) (list 4 5 6) (list 7 8 9)))
+  ($define! v (list 1 2 3))
+  ($define! w (list 4 5 6))
+  (list
+    (list ($quote tensor-shape) (equal? (tensor-shape M) (list 2 2)))
+    (list ($quote tmap) (equal? (tmap ($lambda (x) (+ x 1)) M)
+                               (list (list 2 3) (list 4 5))))
+    (list ($quote dot) (= (dot v w) 32))
+    (list ($quote matmul-identity) (equal? (matmul (identity 3) A3) A3))
+    (list ($quote transpose) (equal? (transpose M) (list (list 1 3) (list 2 4))))
+    (list ($quote rank-identity) (= (rank (identity 3)) 3))
+    (list ($quote rank-rank1) (= (rank (list (list 1 2) (list 2 4))) 1))
+    (list ($quote rank-rational-singular)
+          (= (rank (list (list 1/2 1) (list 1 2))) 1))
+    (list ($quote rank-rational-full)
+          (= (rank (list (list 1/2 1) (list 1 1))) 2))
+    (list ($quote rank-K4) (= (rank (rigidity-matrix c4 edges4 4)) 6))
+    (list ($quote rank-K5) (= (rank (rigidity-matrix c5 edges5 5)) 9))
+    (list ($quote rank-K5-minus-edge)
+          (= (rank (rigidity-matrix c5 edges5minus 5)) 9))
+    (list ($quote loss-admitted) (= (loss (list 5 2) (list 5 2)) 0))
+    (list ($quote loss-miss) (= (loss (list 5 2) (list 5 3)) 1))
+    (list ($quote bound-at-limit)
+          (equal? (bound-guard 5 (list (list 3 0) (list 0 4)))
+                  (list ($quote ok) (list (list 3 0) (list 0 4)))))
+    (list ($quote bound-over)
+          (equal? (bound-guard 1/2 (list (list 1/2 1/2)))
+                  (list ($quote problem) ($quote bound-exceeded) 1/2 1/4)))
+    (list ($quote bound-rational-exact)
+          (equal? (bound-guard 2/3 (list (list 1/3 1/3) (list 1/3 1/3)))
+                  (list ($quote ok) (list (list 1/3 1/3) (list 1/3 1/3)))))))

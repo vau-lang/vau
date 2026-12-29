@@ -1,0 +1,105 @@
+; git-changes.vau -- the changes to a file as git commits.
+; Not in the report.  Load with get-module; see changes.vau for what a change is.
+;
+; changes->git answers text for git fast-import.  Each change is a commit with the
+; commits of its parents, and git makes the hashes.  Nothing in a commit comes from
+; the place or the time where this runs, so whoever has the same changes makes the
+; same commits.  A commit holds the file as it was then, and, as a file named
+; change, the change itself, so the changes can be read back from git.
+;
+; The refs are refs/vau/PATH/actor/NAME for each actor and refs/vau/PATH/main, which
+; is the change that comes after all others, when there is one.  Both only go
+; forward, and fast-import refuses to move them otherwise.
+;
+; An actor is not a person, and its address, at vau.invalid, says so.
+
+($import! (get-module "src/modules/changes.vau")
+  actor-of seq-of parents-of writes-of note-of change-id member-of? heads earlier? sort
+  before changes->text record-text)
+
+; the length of s in UTF-8, which is how fast-import counts
+($define! byte-length
+  ($lambda (s)
+    ($define! n (string-length s))
+    ($define! go
+      ($lambda (i sum)
+        ($if (= i n) sum
+          ($let ((c (char->integer (string-ref s i))))
+            (go (+ i 1) ($if (< c 128) (+ sum 1) (+ sum ($if (< c 2048) 2 ($if (< c 65536) 3 4)))))))))
+    (go 0 0)))
+($define! data
+  ($lambda (s) (string-append "data " (number->string (byte-length s)) "\n" s "\n")))
+($define! written
+  ($lambda (x) ($let ((p (open-output-string))) ($sequence (write x p) (get-output-string p)))))
+; A name goes in a ref and in a line of the stream, so it is small letters, digits, and -.
+($define! plain?
+  ($lambda (name)
+    ($define! ok?
+      ($lambda (c)
+        ($let ((c (char->integer c)))
+          ($or? ($and? (<= 97 c) (<= c 122)) ($and? (<= 48 c) (<= c 57)) (= c 45)))))
+    ($and? (< 0 (string-length name)) (null? (filter ($lambda (c) (not? (ok? c))) (string->list name))))))
+; What was written, for a change that has no message.  The writes to one piece are
+; next to each other.
+($define! names
+  ($lambda (writes seen)
+    ($if (null? writes) ($if (null? seen) "join" (apply string-append (cdr (reverse seen))))
+      ($let ((id (car (car writes))))
+        (names (cdr writes)
+          ($if ($and? (pair? seen) (equal? id (car seen))) seen (cons id (cons ", " seen))))))))
+($define! place-of
+  ($lambda (id changes n)
+    ($if (equal? id (change-id (car changes))) n (place-of id (cdr changes) (+ n 1)))))
+
+; held is ((hash change) ...), what git has already: those are named by their hash and
+; not made again.
+($define! hash-of
+  ($lambda (id held)
+    ($if (null? held) #f
+      ($if (equal? id (change-id (cadr (car held)))) (car (car held)) (hash-of id (cdr held))))))
+($define! changes->git
+  ($lambda (changes path . held)
+    ($define! all (sort earlier? changes))
+    ($define! ref (string-append "refs/vau/" path "/"))
+    ($define! mark
+      ($lambda (id)
+        ($let ((hash (hash-of id held)))
+          ($if (string? hash) hash (string-append ":" (number->string (place-of id all 1)))))))
+    ($define! commit
+      ($lambda (c)
+        ($let* ((who (actor-of c)) (note (note-of c)) (past (before all (change-id c)))
+                (time (number->string ($if (null? note) (seq-of c) (cadr note))))
+                (signed ($lambda (word name)
+                  (string-append word " " name " <" name "@vau.invalid> " time " +0000\n")))
+                (parents (map mark (parents-of c)))
+                (file (changes->text
+                        (filter ($lambda (o) ($or? (eq? o c) (member-of? (change-id o) past))) all))))
+          ($if (not? (plain? who)) (error "an actor's name is small letters, digits, and -:" who)
+            (apply string-append
+              (append
+                (list "commit " ref "actor/" who "\nmark " (mark (change-id c)) "\n"
+                  (signed "author" who) (signed "committer" "vau")
+                  (data (string-append ($if (null? note) (names (writes-of c) ()) (car note)) "\n")))
+                ($if (null? parents) ()
+                  (cons (string-append "from " (car parents) "\n")
+                    (map ($lambda (p) (string-append "merge " p "\n")) (cdr parents))))
+                (list "M 100644 inline " path "\n" (data file)
+                  "M 100644 inline change\n" (data (string-append (written c) "\n")) "\n")))))))
+    ($let ((hs (heads all)))
+      (apply string-append
+        (append (map commit (filter ($lambda (c) (not? (string? (hash-of (change-id c) held)))) all))
+          ($if ($and? (pair? hs) (null? (cdr hs)))
+            (list "reset " ref "main\nfrom " (mark (car hs)) "\n\n") ())
+          (list "done\n"))))))
+
+; An accepted change to a file, as text for git: old and new are the whole file before
+; and after, and who offered it, why, and when.  What happened to the file since the
+; last change that git has is a change of its own, by the actor unkept, so that it is
+; not laid to who.
+($define! answer->git
+  ($lambda (held path old new who why seconds)
+    ($let* ((had (map cadr held))
+            (now ($if (null? had)
+                   (record-text () "unkept" old "as it was" seconds)
+                   (record-text had "unkept" old "changed without being offered" seconds))))
+      (apply changes->git (list* (record-text now who new why seconds) path held)))))
