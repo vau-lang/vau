@@ -29,10 +29,8 @@ repo of its own, `vau-editor`, which carries the vau it stands on.
   learn, guard, conformal, and the surface/scene/flow modules).
 - `src/seed/` — Go host, conformance runner, apps, tests.
 - `src/prelude.vau`, `vau.vau` — prelude and module manifest.
-- `test/` — vau tests.
-- `r1rk/` — R-1RK evidence: `KERNEL-REPORT.vau`, `conformance/` (inventory,
-  probes, baselines, klisp corpus), `kernel-conformance.txt` (generated),
-  `kernel-parse.nu` (report-example parser).
+- `test/` — vau tests, R-1RK conformance records (`inventory.vau`, probes,
+  baselines, `klisp/` corpus), `kernel-conformance.txt` (generated).
 - `examples/` — small runnable programs.
 
 No node, npm, or `package.json`: `make` builds the Go host and everything else

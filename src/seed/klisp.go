@@ -278,7 +278,7 @@ func klispFormReason(file, text, status string) string {
 }
 
 func (g *gates) klisp() {
-	corpus := filepath.Join(g.dir, "corpus", "klisp")
+	corpus := filepath.Join(g.dir, "klisp")
 	base := g.w.child(g.w.ground)
 	for _, f := range forms(filepath.Join(g.dir, "klisp-prelude.vau")) {
 		if o := g.w.try(f, base, 0); o.status != "ok" {
