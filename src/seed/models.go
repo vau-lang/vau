@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -117,7 +118,8 @@ func listModels() (rows []modelRow) {
 		return nil
 	}
 	c := exec.Command(self, "model")
-	c.Env = append(os.Environ(), "VAU_ROOT="+findRoot())
+	c.Env = append(os.Environ(), "VAU_ROOT="+findRoot(),
+		"VAU_MANIFESTS="+filepath.Join(findRoot(), "apps.vau"))
 	out, _ := c.Output()
 	for _, line := range strings.Split(string(out), "\n") {
 		if name, where, ok := strings.Cut(line, "\t"); ok {

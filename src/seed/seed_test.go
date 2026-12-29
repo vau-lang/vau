@@ -30,7 +30,8 @@ func TestMain(m *testing.M) {
 
 func vau(env []string, args ...string) *exec.Cmd {
 	c := exec.Command(os.Args[0], args...)
-	c.Env = append(append(os.Environ(), "VAU_AS_MAIN=1", "VAU_ROOT="+testRoot()), env...)
+	c.Env = append(append(os.Environ(), "VAU_AS_MAIN=1", "VAU_ROOT="+testRoot(),
+		"VAU_MANIFESTS="+filepath.Join(testRoot(), "apps.vau")), env...)
 	c.Stderr = os.Stderr
 	return c
 }
@@ -311,6 +312,8 @@ func TestSessionSurvivesBadFiles(t *testing.T) {
 	}
 	list, _ := os.ReadFile(filepath.Join(testRoot(), "vau.vau"))
 	os.WriteFile(filepath.Join(dir, "vau.vau"), list, 0o644)
+	apps, _ := os.ReadFile(filepath.Join(testRoot(), "apps.vau"))
+	os.WriteFile(filepath.Join(dir, "apps.vau"), apps, 0o644)
 	s := newSession(dir, "")
 	if p := s.boot(); p != nil {
 		t.Fatal(p.msg, p.detail())

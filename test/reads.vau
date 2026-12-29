@@ -1,0 +1,24 @@
+; reads.vau test: a watch names its reads and still? checks them.
+($let ()
+  ($define! env (make-environment))
+  (eval (list $define! ($quote x) 1) env)
+  ($define! v0 (env-version env))
+  ($define! w
+    (make-watch (list (cons env v0))
+      (list (cons env (cons ($quote x) 1)))))
+  ($define! first
+    (and? (equal? (reads w) (list ($quote x)))
+          (still? w)
+          (version-still? env v0)))
+  (eval (list $define! ($quote y) 2) env)
+  ($define! other (still? w))
+  (eval (list $define! ($quote x) 3) env)
+  ($define! changed (still? w))
+  (list
+    (list ($quote reads-names) (equal? (reads w) (list ($quote x))))
+    (list ($quote still-at-first) first)
+    (list ($quote still-after-other-binding) other)
+    (list ($quote not-still-after-read-change) (not? changed))
+    (list ($quote version-changed)
+      (and? (not? (version-still? env v0)) (version-still? env (env-version env))))
+    (list ($quote still-on-empty-watch) (still? ()))))

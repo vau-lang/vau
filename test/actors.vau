@@ -1,0 +1,118 @@
+; actors-kernel.vau -- portable Kernel actor library lane.
+; actors.vau -- portable Kernel actor library, core manifest.
+
+($let ()
+
+  ; ---- CREATE and predicates -------------------------------------------
+
+  ($define! idle-behavior ($behavior () #inert))
+  ($define! actor-one (CREATE idle-behavior))
+  ($define! actor-two (CREATE idle-behavior))
+  ($define! create-predicates-ok
+    ($and? (actor-object? actor-one)
+           (behavior? idle-behavior)
+           (not? (actor-object? idle-behavior))
+           (not? (behavior? actor-one))
+           (not? (eq? actor-one actor-two))
+           (not? (eq? actor-one idle-behavior))))
+
+  ; ---- SEND! is asynchronous -------------------------------------------
+
+  ($define! counter (list 0))
+  ($define! add-behavior
+    ($behavior (n)
+      (set-car! counter (+ (car counter) n))
+      #inert))
+  ($define! counter-actor (CREATE add-behavior))
+  ($define! send-result (SEND! counter-actor 1))
+  ($define! counter-after-send (car counter))
+  ($define! run-result (RUN!))
+  ($define! counter-after-run (car counter))
+  ($define! async-ok
+    ($and? (eq? send-result #inert)
+           (eq? run-result #inert)
+           (eq? counter-after-send 0)
+           (eq? counter-after-run 1)))
+
+  ; ---- FIFO order of two messages --------------------------------------
+
+  ($define! order-box (list ()))
+  ($define! order-behavior
+    ($behavior (item)
+      (set-car! order-box (cons item (car order-box)))
+      #inert))
+  ($define! order-actor (CREATE order-behavior))
+  (SEND! order-actor ($quote first))
+  (SEND! order-actor ($quote second))
+  (RUN!)
+  ($define! order-list (car order-box))
+  ($define! fifo-ok
+    ($and? (pair? order-list)
+           (eq? (car order-list) ($quote second))
+           (pair? (cdr order-list))
+           (eq? (car (cdr order-list)) ($quote first))
+           (null? (cdr (cdr order-list)))))
+
+  ; ---- BECOME! changes behavior for later messages ---------------------
+
+  ($define! old-count (list 0))
+  ($define! new-count (list 0))
+  ($define! new-behavior
+    ($behavior (ignored)
+      (set-car! new-count (+ (car new-count) 1))
+      #inert))
+  ($define! old-behavior
+    ($behavior (msg)
+      ($if (eq? msg ($quote switch))
+        (BECOME! new-behavior)
+        ($sequence
+          (set-car! old-count (+ (car old-count) 1))
+          #inert))))
+  ($define! changing-actor (CREATE old-behavior))
+  (SEND! changing-actor ($quote before))
+  (SEND! changing-actor ($quote switch))
+  (SEND! changing-actor ($quote after))
+  (RUN!)
+  ($define! become-ok
+    ($and? (eq? (car old-count) 1)
+           (eq? (car new-count) 1)))
+
+  ; ---- SELF is the actor -----------------------------------------------
+
+  ($define! self-box (list #f))
+  ($define! self-behavior
+    ($behavior ()
+      (set-car! self-box SELF)
+      #inert))
+  ($define! self-actor (CREATE self-behavior))
+  (SEND! self-actor)
+  (RUN!)
+  ($define! self-ok
+    ($and? (eq? (car self-box) self-actor)
+           (actor-object? (car self-box))))
+
+  ; ---- creator environment stays free of SELF and BECOME! --------------
+
+  ($define! scope-behavior ($behavior () #inert))
+  ($define! scope-actor (CREATE scope-behavior))
+  ($define! clean-after-create
+    ($and? (not? ($binds? (get-current-environment) SELF))
+           (not? ($binds? (get-current-environment) BECOME!))))
+  (SEND! scope-actor)
+  ($define! clean-after-send
+    ($and? (not? ($binds? (get-current-environment) SELF))
+           (not? ($binds? (get-current-environment) BECOME!))))
+  (RUN!)
+  ($define! clean-after-run
+    ($and? (not? ($binds? (get-current-environment) SELF))
+           (not? ($binds? (get-current-environment) BECOME!))))
+
+  (list
+    (list ($quote create-predicates) create-predicates-ok)
+    (list ($quote send-async) async-ok)
+    (list ($quote fifo-order) fifo-ok)
+    (list ($quote become-changes) become-ok)
+    (list ($quote self-is-actor) self-ok)
+    (list ($quote creator-env-after-create) clean-after-create)
+    (list ($quote creator-env-after-send) clean-after-send)
+    (list ($quote creator-env-after-run) clean-after-run)))

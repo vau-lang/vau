@@ -1,5 +1,5 @@
 ; actors-kernel.vau -- portable Kernel actor library lane.
-; run: bin/vau src/ext/actors.vau examples/actors-kernel.vau
+; run: bin/vau examples/actors-kernel.vau
 
 ($let ()
 

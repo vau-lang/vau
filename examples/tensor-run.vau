@@ -1,7 +1,7 @@
 ; Relook: the machine step flow (src/kernel/eval.vau) answers the free-variable
 ; question directly. This lane checks the flow's names, the boundary formula,
 ; the measure, and holonomy on a small run without long rank computations.
-; Run: bin/vau src/ext/tensor.vau examples/tensor-run.vau
+; Run: bin/vau src/lib/tensor.vau examples/tensor-run.vau
 ($let ()
   ($define! all-true?
     ($lambda (rows)

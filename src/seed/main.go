@@ -89,19 +89,7 @@ func findRoot() string {
 	return ""
 }
 
-func manifest(root string) []string {
-	files := []string{filepath.Join(root, "vau.vau")}
-	if extra := strings.TrimSpace(os.Getenv("VAU_MANIFESTS")); extra != "" {
-		for _, item := range filepath.SplitList(extra) {
-			if item = strings.TrimSpace(item); item != "" {
-				abs, err := filepath.Abs(item)
-				if err != nil {
-					exit(1, "vau: "+err.Error())
-				}
-				files = append(files, abs)
-			}
-		}
-	}
+func manifestFiles(files []string) []string {
 	var out []string
 	pattern := regexp.MustCompile(`"([^"]+\.vau)"`)
 	for _, file := range files {
@@ -122,6 +110,32 @@ func manifest(root string) []string {
 		}
 	}
 	return out
+}
+
+func manifest(root string) []string {
+	files := []string{filepath.Join(root, "vau.vau")}
+	if extra := strings.TrimSpace(os.Getenv("VAU_MANIFESTS")); extra != "" {
+		for _, item := range filepath.SplitList(extra) {
+			if item = strings.TrimSpace(item); item != "" {
+				abs, err := filepath.Abs(item)
+				if err != nil {
+					exit(1, "vau: "+err.Error())
+				}
+				files = append(files, abs)
+			}
+		}
+	}
+	return manifestFiles(files)
+}
+
+// appsManifest lists optional surface and application modules staged in this
+// repository.  Plain programs and the core conformance gate do not load it.
+func appsManifest(root string) []string {
+	path := filepath.Join(root, "apps.vau")
+	if _, err := os.Stat(path); err != nil {
+		return nil
+	}
+	return manifestFiles([]string{path})
 }
 
 // world is a loaded evaluator: ev, the public ground, and the private
@@ -178,11 +192,8 @@ func (w *world) publish() {
 	}
 }
 
-// loadAll loads the manifest: the core and its libraries privately, and the
-// extensions into the ground.
-func loadAll(root string) *world {
-	w := newWorld(root)
-	for _, f := range manifest(root) {
+func loadFiles(root string, files []string, w *world) *world {
+	for _, f := range files {
 		rel, _ := filepath.Rel(root, f)
 		if rel == "src/kernel/core-self.vau" || strings.HasPrefix(rel, "src/lib/") {
 			w.load(f, w.private)
@@ -191,6 +202,19 @@ func loadAll(root string) *world {
 		}
 	}
 	return w
+}
+
+// loadCore loads only the language manifest.
+func loadCore(root string) *world {
+	w := newWorld(root)
+	return loadFiles(root, manifest(root), w)
+}
+
+// loadAll loads the language manifest and the optional staged applications.
+func loadAll(root string) *world {
+	w := newWorld(root)
+	loadFiles(root, manifest(root), w)
+	return loadFiles(root, appsManifest(root), w)
 }
 
 type options struct {

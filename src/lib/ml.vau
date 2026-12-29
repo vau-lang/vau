@@ -1,4 +1,4 @@
-; ml-surface.vau -- SmolML/book instruction names mapped to vau surface names.
+; ml.vau -- SmolML/book instruction names mapped to vau surface names.
 ; The names can be called, and instruction-map says which public vau entries
 ; implement each one.
 

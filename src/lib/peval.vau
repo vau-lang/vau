@@ -584,10 +584,10 @@
       (length (car %peval-memo))))
 
   ($define! %memo-match?
-    ($lambda (entry term env ver)
+    ($lambda (entry term env #ignore)
       ($if (equal? (list-ref entry 0) term)
         ($if (eq? (list-ref entry 1) env)
-          (equal? (list-ref entry 2) ver)
+          (version-still? env (list-ref entry 2))
           #f)
         #f)))
 

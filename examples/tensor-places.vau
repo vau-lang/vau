@@ -1,6 +1,6 @@
 ; Use the first-class tensor library to run the local-system closure, lens, and loss
 ; sketches in plain vau. Run:
-;   bin/vau src/ext/tensor.vau examples/tensor-places.vau
+;   bin/vau src/lib/tensor.vau examples/tensor-places.vau
 ($let ()
   ($define! all-true?
     ($lambda (rows)

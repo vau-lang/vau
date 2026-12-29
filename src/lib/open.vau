@@ -22,7 +22,7 @@
 ; ($held formals . body)  an open function that remembers its answers by its
 ;                         arguments, while the guard holds.  An answer that is a list
 ;                         or a string is made immutable, since many may be given it.
-; (specialize f args)     f with some arguments known, unknown standing for the
+; (specialize f args)     f with some arguments known, unknown-arg standing for the
 ;                         others: a function of those, with the known work done.
 ;                         It too asks whether what it read is the same, and if not,
 ;                         calls f.
@@ -36,9 +36,10 @@
 ; end, new sets for ever, so there is a limit, and past it the plain call stays.
 ;
 ; Binding is by fresh names, and everything known is put in as a value, so the only
-; names in the result are its own and none can be captured.  An unknown argument is
-; bound with $let and never copied, so it is evaluated once and in its place.
-($provide! ($open $held open? open-why open-pure! held-size unknown specialize specialize-source specialize-text)
+; names in the result are its own and none can be captured.  An unknown-arg is bound
+; with $let and never copied, so it is evaluated once and in its place.
+; unknown-arg is only this sentinel; a partial value is a guard/unknown in query.vau.
+($provide! ($open $held open? open-why open-pure! held-size unknown-arg specialize specialize-source specialize-text)
 
   ($import! lists-module immutable-pair?)
   ($import! text-module join clip pad repeat fit show)
@@ -105,10 +106,6 @@
                 (bound ($if define? (%names (cadr x) bound) bound))
                 (bad (%bad-in ($if define? (caddr x) x) bound env seen)))
           ($if (null? bad) (%bad-body (cdr body) bound env seen) bad)))))
-  ($define! %nothing (list ($quote nothing)))
-  ($define! %value
-    ($lambda (name env)
-      ($if (eval (list $binds? env name) env) (eval name env) %nothing)))
   ($define! %bad-value
     ($lambda (v name seen)
       ($cond
@@ -203,32 +200,8 @@
              ((pair? (%find (cadddr (car records)) out)) (%versions (cdr records) out))
              (#t ($let ((env (cadddr (car records))))
                    (%versions (cdr records) (cons (cons env (env-version env)) out)))))))
-  ($define! %same-numbers?
-    ($lambda (a b)
-      ($cond ((null? a) (null? b)) ((null? b) #f)
-             ((=? (car a) (car b)) (%same-numbers? (cdr a) (cdr b))) (#t #f))))
-  ($define! %same-versions?
-    ($lambda (versions)
-      ($cond ((null? versions) #t)
-             ((%same-numbers? (cdr (car versions)) (env-version (car (car versions)))) (%same-versions? (cdr versions)))
-             (#t #f))))
-  ; What was read, to ask again: (versions reads).
-  ($define! %watch ($lambda (seen) (list (%versions (car seen) ()) (cadr seen))))
-  ($define! %same-reads?
-    ($lambda (reads)
-      ($cond ((null? reads) #t)
-             (($let (((env name . value) (car reads)))
-                ($let ((now (%value name env))) (eq? now value)))
-               (%same-reads? (cdr reads)))
-             (#t #f))))
-  ($define! %holds?
-    ($lambda (watch)
-      ($cond
-        ((%same-versions? (car watch)) #t)
-        ((%same-reads? (cadr watch))
-          (set-car! watch (map ($lambda ((env . #ignore)) (cons env (env-version env))) (car watch)))
-          #t)
-        (#t #f))))
+  ; What was read, to ask again: (versions reads); still? is in reads.vau.
+  ($define! %watch ($lambda (seen) (make-watch (%versions (car seen) ()) (cadr seen))))
   ; Two still values that are the same one, or equal atoms.
   ($define! %same?
     ($lambda (a b)
@@ -264,7 +237,7 @@
               (set-cdr! (cdr memory) (list (null? bad) (%watch seen))))))
         ($define! f
           ($lambda args
-            ($if ($or? (null? (cadddr memory)) (not? (%holds? (cadddr memory)))) (admit!) #inert)
+            ($if ($or? (null? (cadddr memory)) (not? (still? (cadddr memory)))) (admit!) #inert)
             ($if (not? (caddr memory)) (%fixed (apply plain args))
               ($let ((row (%recall args (car memory))))
                 ($if (pair? row) (cdr row)
@@ -284,7 +257,7 @@
 
   ; ---- specialize -----------------------------------------------------------
   ; A part is (#t . value) when it is known, and (#f . code) when it is not.
-  ($define! unknown (list ($quote unknown)))
+  ($define! unknown-arg (list ($quote unknown-arg)))
   ($define! %known ($lambda (v) (cons #t v)))
   ($define! %code ($lambda (c) (cons #f c)))
   ($define! %code-of
@@ -507,7 +480,7 @@
         ($if (null? r) (list #f (list ($quote not-open) f))
           ($let/cc out
             ($let* ((job (list () 0 5000 () (%nothing-seen)))
-                    (parts (%each ($lambda (a) ($if (eq? a unknown) (%code (%fresh job ($quote x))) (%known a))) args))
+                    (parts (%each ($lambda (a) ($if (eq? a unknown-arg) (%code (%fresh job ($quote x))) (%known a))) args))
                     (bad ($if (%all-still? (%each cdr (filter car parts))) () (list ($quote can-change) ($quote arguments)))))
               (set-car! job (extend-continuation out ($lambda (why) (list #f why))))
               ($if (pair? bad) (list #f bad)
@@ -542,11 +515,11 @@
       ($define! fill
         ($lambda (args more)
           ($cond ((null? args) more)
-                 ((eq? (car args) unknown) (cons (car more) (fill (cdr args) (cdr more))))
+                 ((eq? (car args) unknown-arg) (cons (car more) (fill (cdr args) (cdr more))))
                  (#t (cons (car args) (fill (cdr args) more))))))
       ($define! plain ($lambda more (apply f (fill args more))))
       ($let (((ok? code . watch) (specialize-source f args)))
         ($if (not? ok?) plain
           ($let ((quick (eval code (make-environment))) (watch (car watch)))
-            ($lambda more (apply ($if (%holds? watch) quick plain) more)))))))
+            ($lambda more (apply ($if (still? watch) quick plain) more)))))))
 )

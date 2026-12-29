@@ -1,0 +1,58 @@
+; reads.vau -- read sets and watches: what an answer rests on.
+; A watch is (versions reads):
+;   versions is a list of (environment . env-version)
+;   reads is a list of (environment name . value)
+; (reads watch) names the bindings read; (still? watch) says whether they
+; still hold, refreshing versions when the read values do.
+; (version-still? env version) answers for one environment and a saved version.
+
+($define! %nothing (list ($quote nothing)))
+($define! %value
+  ($lambda (name env)
+    ($if (eval (list $binds? env name) env) (eval name env) %nothing)))
+
+($define! %same-numbers?
+  ($lambda (a b)
+    ($cond ((null? a) (null? b))
+           ((null? b) #f)
+           ((=? (car a) (car b)) (%same-numbers? (cdr a) (cdr b)))
+           (#t #f))))
+
+($define! %same-versions?
+  ($lambda (versions)
+    ($cond ((null? versions) #t)
+           ((%same-numbers? (cdr (car versions)) (env-version (car (car versions))))
+            (%same-versions? (cdr versions)))
+           (#t #f))))
+
+($define! %same-reads?
+  ($lambda (reads)
+    ($cond ((null? reads) #t)
+           (($let (((env name . value) (car reads)))
+              ($let ((now (%value name env))) (eq? now value)))
+            (%same-reads? (cdr reads)))
+           (#t #f))))
+
+($define! make-watch
+  ($lambda (versions reads) (list versions reads)))
+
+($define! reads
+  ($lambda (watch)
+    ($if (pair? watch)
+      (map ($lambda (entry) (car (cdr entry))) (car (cdr watch)))
+      ())))
+
+($define! still?
+  ($lambda (watch)
+    ($cond
+      ((null? watch) #t)
+      ((%same-versions? (car watch)) #t)
+      ((%same-reads? (car (cdr watch)))
+        (set-car! watch
+          (map ($lambda (row) (cons (car row) (env-version (car row)))) (car watch)))
+        #t)
+      (#t #f))))
+
+($define! version-still?
+  ($lambda (env version)
+    (%same-numbers? version (env-version env))))
