@@ -9,6 +9,33 @@ import (
 // Texts made from one are joined by definition; src/modules/changes.vau joins them.  This
 // cuts the texts, which is work for every character, as pieces does there.
 
+// treesHost is the minimal host the merge driver needs: a world and an
+// environment.  The trees application host moved to apacheta.
+const treesSteps = 50_000_000
+
+type treesHost struct {
+	w   *world
+	env *Encap
+}
+
+func (h *treesHost) eval(source string) (Value, string) {
+	o := h.w.try(readAll(source)[0], h.env, treesSteps)
+	return o.value, o.problem()
+}
+
+func (o outcome) problem() string {
+	if o.status == "ok" {
+		return ""
+	}
+	return strings.TrimSpace(o.text)
+}
+
+func oneLine(s string) string {
+	return clipText(strings.Join(strings.Fields(s), " "), 90)
+}
+
+func intOf(v Value) int { return int(float(v)) }
+
 type piece struct{ id, text string }
 
 // cutText is the pieces of a program, or false when it does not read, such as one in

@@ -246,7 +246,6 @@ func (g *gates) matrix() {
 	fmt.Printf("bindings: %d, %d ok\n", len(rows), count("", "ok"))
 }
 
-
 func conformanceMain(args []string) {
 	write := len(args) == 1 && args[0] == "--write"
 	if len(args) > 0 && !write {

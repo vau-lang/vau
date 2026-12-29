@@ -51,7 +51,7 @@ func testMain(names []string) {
 			defer cancel()
 			c := exec.CommandContext(ctx, self, f)
 			c.Dir = root
-			c.Env = append(os.Environ(), "VAU_ROOT="+root, "VAU_MANIFESTS="+filepath.Join(root, "apps.vau"))
+			c.Env = append(os.Environ(), "VAU_ROOT="+root)
 			out, err := c.CombinedOutput()
 			rows := falseRow.FindAllString(string(out), 8)
 			switch {

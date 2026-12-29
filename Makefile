@@ -2,7 +2,6 @@
 
 build:
 	go build -C src/seed -o ../../bin/vau .
-	@ln -sf vau bin/apacheta
 	@git config merge.vau.name "join by definition" 2>/dev/null && git config merge.vau.driver "$$MERGE" || true
 
 # How git joins two versions of a .vau file.  It runs at the top of the work tree.

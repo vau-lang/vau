@@ -128,16 +128,6 @@ func manifest(root string) []string {
 	return manifestFiles(files)
 }
 
-// appsManifest lists optional surface and application modules staged in this
-// repository.  Plain programs and the core conformance gate do not load it.
-func appsManifest(root string) []string {
-	path := filepath.Join(root, "apps.vau")
-	if _, err := os.Stat(path); err != nil {
-		return nil
-	}
-	return manifestFiles([]string{path})
-}
-
 // world is a loaded evaluator: ev, the public ground, and the private
 // environment that the core and its libraries load into.
 type world struct {
@@ -210,11 +200,10 @@ func loadCore(root string) *world {
 	return loadFiles(root, manifest(root), w)
 }
 
-// loadAll loads the language manifest and the optional staged applications.
+// loadAll loads the language manifest.
 func loadAll(root string) *world {
 	w := newWorld(root)
-	loadFiles(root, manifest(root), w)
-	return loadFiles(root, appsManifest(root), w)
+	return loadFiles(root, manifest(root), w)
 }
 
 type options struct {
@@ -358,27 +347,19 @@ func run(o options) (code int) {
 }
 
 func main() {
-	if len(os.Args) == 1 && filepath.Base(os.Args[0]) != "apacheta" {
-		launchMain(nil)
-		return
+	if len(os.Args) == 1 {
+		exit(2, usage)
 	}
 	debug.SetGCPercent(400)
 	debug.SetMaxStack(8 << 30)
 	commands := map[string]func([]string){
-		"root": func([]string) { fmt.Println(findRoot()) },
+		"root":  func([]string) { fmt.Println(findRoot()) },
 		"serve": sessionMain, "eval": evalMain,
 		"entry":  func([]string) { entryMain() },
 		"status": func([]string) { statusMain() },
 		"reset":  func([]string) { resetMain() },
-		"editor": editorMain, "locus": locusMain, "scene": sceneMain, "trees": treesMain, "desk": deskMain,
-		"launch":   launchMain,
-		"apacheta": apachetaMain, "record": recordMain, "merge": mergeMain, "model": modelMain, "propose": proposeMain, "keys": keysMain,
-		"flow": func([]string) { editorMain([]string{"--actors"}) },
-		"test": testMain, "conformance": conformanceMain,
-	}
-	if filepath.Base(os.Args[0]) == "apacheta" { // a link to this program
-		apachetaMain(os.Args[1:])
-		return
+		"merge":  mergeMain,
+		"test":   testMain, "conformance": conformanceMain,
 	}
 	if len(os.Args) > 1 && commands[os.Args[1]] != nil {
 		commands[os.Args[1]](os.Args[2:])

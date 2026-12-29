@@ -7,7 +7,7 @@ first-class continuations, dynamic-extent guards, keyed variables and
 encapsulation) and runs on the Go seed for reading, printing, numbers, I/O and
 garbage collection.
 
-Core also includes partial evaluation and stream fusion (`src/lib/guard.vau`,
+Core includes partial evaluation and stream fusion (`src/lib/guard.vau`,
 `reads.vau`, `open.vau`, `fusion.vau`, `peval.vau` — guards, read sets and
 `still?`, guarded residuals, `$open`/`$held`, online `specialize` with
 `unknown-arg`, and guarded list pipelines), exact tensors and automatic
@@ -15,11 +15,10 @@ differentiation (`src/lib/tensor.vau`, `diff.vau`, `learn.vau`, `ml.vau`), and
 first-class actors (`src/lib/actors.vau` portable behaviors and
 `src/lib/strands.vau` actor records with wait, send and versions).
 
-`vau.vau` is the core manifest. `apps.vau` stages optional surface and
-application modules in `src/ext/` (apacheta desk/shell/agent, editor, trees,
-scene, plot, timeline); they are not loaded by plain `bin/vau FILE` runs.
-Farther-reaching research prototypes live outside this repo, in
-`~/projects/vau/vau-research/prototypes/ext` (aeon, conformal, cut, matroid,
+The applications are out of core: apacheta (desk/shell/agent/garden) lives in
+`../apacheta`, the editor in `../estela`, the surface/span/render layer in
+`../brisa`, and the report typesetter in `../press`. Research prototypes live
+in `~/projects/vau/vau-research/prototypes/ext` (aeon, conformal, cut, matroid,
 rag).
 
 ## Run
@@ -28,10 +27,10 @@ rag).
 make            # build bin/vau
 bin/vau eval '(+ 1 2)'
 bin/vau FILE    # a program, core manifest only
-bin/vau test    # the suites in test/ (apps manifest for staged suites)
+bin/vau test    # the core suites in test/
 make test       # go vet + go test + bin/vau test
 make conformance
-VAU_MANIFESTS=apps.vau bin/vau FILE   # load the staged apps manifest too
+VAU_MANIFESTS=../apacheta/apps.vau bin/vau FILE   # extra modules
 ```
 
 `bin/vau conformance` checks the R-1RK records in `test/conformance/`:
@@ -45,16 +44,12 @@ formally certified conformance suite.
 - `src/kernel/` — self-hosted evaluator, core forms, docs/prose.
 - `src/lib/` — basics, reads, lists, vectors, ports, traces, cost, errors,
   strands, actors, guards/peval/fusion, tensor/autodiff/learning, modules.
-- `src/modules/` — lists, text.
-- `src/ext/` — staged application and surface modules (`apps.vau`).
-- `src/seed/` — Go host, conformance runner, staged apps, tests.
-- `src/prelude.vau`, `vau.vau`, `apps.vau` — prelude, core manifest, staged apps.
+- `src/modules/` — lists, text, changes/git-changes.
+- `src/seed/` — Go host, conformance runner, merge driver, tests.
+- `vau.vau` — core manifest.
 - `test/` — vau suite files; `test/conformance/` — R-1RK inventory, probes,
   baselines and klisp corpus.
 - `examples/` — small runnable programs.
 
 No node, npm, or `package.json`: `make` builds the Go host and everything else
 is vau source.
-
-Siblings: `../press` typesets the report; `../apacheta`, `../estela` and
-`../brisa` are where the desk/agent, editor and surface layers are landing.

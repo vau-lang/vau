@@ -279,9 +279,6 @@ func makeGround() *Env {
 	definePrimitiveNumbers()
 	defineStrings()
 	defineFrames()
-	defineLLM()
-	defineGarden()
-	defineActs()
 
 	// reading, printing, files
 	arity(1, "%seed-object->string", "shape: %seed-object->string", func(a []Value) Value { return constStr(print(a[0])) })
