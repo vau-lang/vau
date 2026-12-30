@@ -106,4 +106,20 @@
     (list ($quote query-branch-false) (eq? (branch-row ($quote (branch g u)) #f) #t))
     (list ($quote query-rebind-stops)
       ($let ((r (branch-row ($quote (rebind g u)) #t)))
-        (and? (pair? r) (eq? (car r) ($quote stopped)))))))
+        (and? (pair? r) (eq? (car r) ($quote stopped)))))
+    (list ($quote query-effects)
+      ($let* ((ew2 (world
+                     ($define! box (list 0))
+                     ($define! bump
+                       ($lambda (x)
+                         ($sequence (set-car! box (+ (car box) x)) (car box))))))
+              (ew3 (world
+                     ($define! box (list 0))
+                     ($define! bump
+                       ($lambda (x)
+                         ($sequence (set-car! box (+ (car box) x)) (car box))))))
+              (r (: (with ew2 (list (list ($quote b) (some ($quote b) ($quote exact)))))
+                    ($quote (bump b))))
+              (ran (run-open r (list (list ($quote b) 3))))
+              (plain (eval ($quote (bump 3)) (code-env ew3))))
+        (and? (open-code? r) (=? ran plain) (=? ran 3))))))

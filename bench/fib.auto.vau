@@ -1,0 +1,11 @@
+; fib 22 through the automatic hot call-shape path, no manual specialize.
+($define! prims (open-pure-primitives!))
+($define! lib (open-library! ($quote cadr)))
+($define! fib
+  ($hot (n)
+    ($if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))))
+($define! warm (list (fib 1) (fib 1) (fib 2)))
+($define! a (steps))
+($define! v (fib 22))
+($define! b (steps))
+(list warm v (- b a) (hot-size fib))

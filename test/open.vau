@@ -72,6 +72,51 @@
                 ($if (null? bad) more (cons bad more)))))))
       (go forms forms 0 0)))
 
+  ; ---- automatic hot call-shape specialization
+  ($define! h-car ($hot (x) (car x)))
+  ($define! imm1 (still (list 1)))
+  ($define! h-car-warm
+    (list (h-car imm1) (h-car imm1) (h-car imm1) (h-car imm1)))
+  ($define! h-mut ($hot (x) (car x)))
+  ($define! p-mut ($open (x) (car x)))
+  ($define! mlist (list 1))
+  ($define! mut-a (list (h-mut mlist) (p-mut mlist)))
+  (set-car! mlist 2)
+  ($define! mut-b (list (h-mut mlist) (p-mut mlist)))
+  ($define! h-var 10)
+  ($define! h-reader ($hot (x) (+ x h-var)))
+  ($define! p-reader ($open (x) (+ x h-var)))
+  ($define! h-read-warm
+    (list (h-reader 1) (h-reader 1) (h-reader 1) (h-reader 1)))
+  ($define! h-var 20)
+  ($define! read-after (list (h-reader 3) (p-reader 3)))
+  ($define! h-err ($hot (x) (car x)))
+  ($define! p-err ($open (x) (car x)))
+  ($define! h-err-warm
+    (list (h-err imm1) (h-err imm1) (h-err imm1) (h-err imm1)))
+  ($define! err-after
+    (list (run h-err (list 5)) (run p-err (list 5))
+          (run h-err (list imm1)) (run p-err (list imm1))))
+  ($define! h-comb ($hot (x) car))
+  ($define! p-comb ($open (x) car))
+  ($define! h-comb-warm (list (h-comb 1) (h-comb 1) (h-comb 1) (h-comb 1)))
+  ($define! comb-after
+    (list (eq? (h-comb 2) car) (eq? (p-comb 2) car) (eq? (h-comb 2) (p-comb 2))))
+  ($define! h-arity ($hot more (length more)))
+  ($define! p-arity ($open more (length more)))
+  ($define! zeros
+    ($lambda (n) ($if (=? n 0) () (cons 0 (zeros (- n 1))))))
+  ($define! arity-ok
+    ($lambda (n)
+      ($let ((args (zeros n)))
+        ($sequence
+          (apply h-arity args) (apply h-arity args)
+          (apply h-arity args) (apply h-arity args)
+          (and? (equal? (apply h-arity args) (apply p-arity args))
+                (equal? (apply h-arity args) n))))))
+  ($define! check-arities
+    ($lambda (n) ($if (> n 20) #t ($and? (arity-ok n) (check-arities (+ n 1))))))
+
   (list
     (list ($quote open-is-plain)
       (and? (=? (power 5 2) 32) (open? power) (not? (open? car)) (not? (open? ($lambda (x) x)))))
@@ -174,6 +219,24 @@
           (=? ((specialize first-of-rest (list 1 unknown-arg)) 2) 2)
           (equal? ((specialize split-rest (list 1 unknown-arg)) 2) (list #t 2))
           (=? ((specialize first-of-rest (list 1 unknown-arg unknown-arg)) 2 3) 2))))
+    (list ($quote hot-warms)
+      (and? (equal? h-car-warm (list 1 1 1 1))
+            (=? (hot-size h-car) 1)
+            (=? (h-car imm1) 1)))
+    (list ($quote hot-mutation)
+      (and? (equal? mut-a (list 1 1)) (equal? mut-b (list 2 2))))
+    (list ($quote hot-rebinding)
+      (and? (=? (car h-read-warm) 11) (equal? read-after (list 23 23))))
+    (list ($quote hot-errors)
+      (and? (eq? (car err-after) ($quote error))
+            (eq? (cadr err-after) ($quote error))
+            (=? (caddr err-after) 1) (=? (cadddr err-after) 1)))
+    (list ($quote hot-non-primary)
+      (and? (car comb-after) (cadr comb-after) (caddr comb-after)))
+    (list ($quote hot-cache-bound)
+      (and? (check-arities 0)
+            (> (hot-size h-arity) 0)
+            (< (hot-size h-arity) 16)))
     (list ($quote peval-sees-into-open)
       ($let ((env (get-current-environment)))
         (and? (equal? (peval ($quote (power 3 2)) env) 8)

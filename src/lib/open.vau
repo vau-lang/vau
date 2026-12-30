@@ -39,8 +39,8 @@
 ; names in the result are its own and none can be captured.  An unknown-arg is bound
 ; with $let and never copied, so it is evaluated once and in its place.
 ; unknown-arg is only this sentinel; a partial value is a guard/unknown in query.vau.
-($provide! ($open $held open? open-why open-pure! held-size unknown-arg specialize specialize-source specialize-text
-    open-primitive! open-pure-primitives! open-library! seed-term run-on-seed seed-audit)
+($provide! ($open $held $hot hot! hot-size open? open-why open-pure! held-size unknown-arg specialize specialize-source specialize-text
+    %open! %opened %record %here %fixed)
 
   ($import! lists-module immutable-pair?)
   ($import! text-module join clip pad repeat fit show)
@@ -624,646 +624,6 @@
              %number-sum-list %number-mul-list %number-cmp-chain)))
   ($define! %here (get-current-environment))
 
-  ; ---- derived primitives and library, from their source ----------------
-  ; A pure primitive is its entry in %prim-list (self.vau); a library name is
-  ; its text in core-self.vau.  Nothing here maps a vau name to a Go name.
-  ($define! %dv-self-cell (list #f))
-  ($define! %dv-core-cell (list #f))
-  ($define! %dv-prim-cell (list #f))
-  ($define! %dv-synth-cell (list #f))
-  ($define! %dv-derived (list ()))
-  ($define! %dv-opened (list ()))
-  ($define! %dv-names-cell (list #f))
-  ($define! %dv-derived-record? ($lambda (r) (%in? r (car %dv-derived))))
-  ($define! %dv-path-derived?
-    ($lambda (path)
-      ($if (null? path) #f
-        ($if (%dv-derived-record? (car (car path))) #t
-          (%dv-path-derived? (cdr path))))))
-
-  ($define! %dv-read-forms
-    ($lambda (s)
-      ($let ((r (%seed-read-one s)))
-        ($if (car r)
-          (cons (cadr r) (%dv-read-forms (caddr r)))
-          ()))))
-  ($define! %dv-source
-    ($lambda (rel)
-      ($let ((text (%seed-file-read (string-append %vau-root rel))))
-        ($if (string? text) (%dv-read-forms text) ()))))
-  ($define! %dv-self-forms
-    ($lambda ()
-      ($let ((cached (car %dv-self-cell)))
-        ($if (not? (eq? cached #f)) cached
-          ($let ((forms (%dv-source "/src/kernel/self.vau")))
-            (set-car! %dv-self-cell forms)
-            forms)))))
-  ($define! %dv-core-forms
-    ($lambda ()
-      ($let ((cached (car %dv-core-cell)))
-        ($if (not? (eq? cached #f)) cached
-          ($let ((forms (%dv-source "/src/kernel/core-self.vau")))
-            (set-car! %dv-core-cell forms)
-            forms)))))
-  ($define! %dv-find-def
-    ($lambda (forms name)
-      ($cond
-        ((null? forms) #f)
-        ((pair? (car forms))
-         ($let ((f (car forms)))
-           ($cond
-             (($and? (eq? (car f) ($quote $define!))
-                     (pair? (cdr f)) (pair? (cddr f))
-                     (eq? (cadr f) name))
-               (car (cddr f)))
-             (#t (%dv-find-def (cdr forms) name)))))
-        (#t (%dv-find-def (cdr forms) name)))))
-  ; Errors leave the guard and run plain, so a marker error is enough here.
-  ($define! %dv-clean
-    ($lambda (x)
-      ($cond
-        ((not? (pair? x)) x)
-        ((not? (symbol? (car x)))
-          (cons (%dv-clean (car x)) (%dv-clean (cdr x))))
-        ((eq? (car x) ($quote $quote)) x)
-        ((eq? (car x) ($quote %raise-type)) (list ($quote car) 1))
-        ((eq? (car x) ($quote %throw-problem)) (list ($quote car) 1))
-        ((eq? (car x) ($quote %fail)) (list ($quote car) 1))
-        (#t (cons (car x) (%dv-clean (cdr x)))))))
-  ($define! %dv-clean-body
-    ($lambda (body)
-      ($if (null? body) ()
-        (cons (%dv-clean (car body)) (%dv-clean-body (cdr body))))))
-  ($define! %dv-lambda
-    ($lambda (x)
-      ($cond
-        ((not? (pair? x)) #f)
-        ((eq? (car x) ($quote $lambda)) x)
-        (($and? (eq? (car x) ($quote %pure)) (pair? (cdr x))) (%dv-lambda (cadr x)))
-        (($and? (eq? (car x) ($quote %cps)) (pair? (cdr x))) (%dv-lambda (cadr x)))
-        (($and? (eq? (car x) ($quote %strict-cps)) (pair? (cdr x))) (%dv-lambda (cadr x)))
-        (#t #f))))
-  ($define! %dv-entry
-    ($lambda (entry)
-      ($if ($and? (pair? entry) (eq? (car entry) ($quote cons))
-                  (pair? (cdr entry)) (pair? (cadr entry))
-                  (eq? (car (cadr entry)) ($quote $quote))
-                  (pair? (cddr entry)))
-        ($let ((name (cadr (cadr entry))) (rhs (car (cddr entry))))
-          ($let ((lam (%dv-lambda rhs)))
-            ($if ($and? (symbol? name) (not? (eq? lam #f))) (cons name lam) #f)))
-        #f)))
-  ($define! %dv-prim-list
-    ($lambda ()
-      ($let ((cached (car %dv-prim-cell)))
-        ($if (not? (eq? cached #f)) cached
-          ($let ((expr (%dv-find-def (%dv-self-forms) ($quote %prim-list))))
-            ($let ((out (%dv-entries ($if (pair? expr) (cdr expr) ()) ())))
-              (set-car! %dv-prim-cell out)
-              out))))))
-  ($define! %dv-entries
-    ($lambda (xs out)
-      ($if (null? xs) out
-        ($let ((e (%dv-entry (car xs))))
-          (%dv-entries (cdr xs) ($if (pair? e) (cons e out) out))))))
-  ($define! %dv-entry-of
-    ($lambda (rows name)
-      ($cond ((null? rows) #f)
-             ((eq? (car (car rows)) name) (car rows))
-             (#t (%dv-entry-of (cdr rows) name)))))
-  ($define! %dv-pure-private
-    ($quote (%number-sum-list %number-mul-list %number-cmp-chain
-      %ptree-symbols %finite-list1? %countable-list1? %copy-onto
-      %seed-string-append %write-to-string %read-from-string
-      %seed-object->string %seed-string->object
-      %num-floor %num-ceiling %num-truncate %num-round
-      %num-rationalize %num-simplest-rational
-      %num-real->inexact %num-real->exact %num-make-inexact
-      %num-get-real-internal-bounds %num-get-real-exact-bounds
-      %num-get-real-internal-primary %num-get-real-exact-primary
-      %num-exp %num-log %num-sin %num-cos %num-tan %num-asin %num-acos %num-atan
-      %num-sqrt %num-expt %num-number->string %num-string->number)))
-  ($define! %dv-pure-tag
-    ($lambda (names)
-      ($if (null? names) #inert
-        ($let ((v (%value (car names) %here)))
-          ($if (eq? v %nothing) #inert
-            ($if (applicative? v) (open-pure! v) #inert))
-          (%dv-pure-tag (cdr names))))))
-  ($define! %dv-self-helpers
-    ($quote (%cadr %cddr %caddr %cadddr %nth %reverse-go %reverse %memq-node?
-      %all?-go %all? %any?-go %any? %assoc %list-length-go %list-length
-      %finite-go %finite-list? %countable-go %reverse-onto %countable-list1?
-      %argc-is? %eq-list-go %eq-list %cmp-chain %prim-eq
-      %sum-list %mul-list %sub-list %copy-es %prim-div)))
-  ($define! %dv-synth
-    ($lambda ()
-      ($let ((cached (car %dv-synth-cell)))
-        ($if (environment? cached) cached
-          ($let ((env (make-environment %here)))
-            (%dv-pure-tag %dv-pure-private)
-            (set-car! %dv-synth-cell env)
-            (%dv-install-helpers %dv-self-helpers (%dv-self-forms) env)
-            env)))))
-  ($define! %dv-install-helpers
-    ($lambda (names forms env)
-      ($if (null? names) #inert
-        ($sequence
-          (%dv-add-open (car names) forms env)
-          (%dv-install-helpers (cdr names) forms env)))))
-  ($define! %dv-add-open
-    ($lambda (name forms env)
-      ($let ((expr (%dv-find-def forms name)))
-        ($let ((lam (%dv-lambda expr)))
-          ($if (not? (eq? lam #f))
-            ($let ((fn (%open! (cadr lam) (%dv-clean-body (cddr lam)) env)))
-              (eval (list ($quote $define!) name fn) env)
-              fn)
-            #f)))))
-  ($define! %dv-add-name
-    ($lambda (name)
-      ($if (%in? name (car %dv-opened)) #inert
-        (set-car! %dv-opened (cons name (car %dv-opened))))))
-  ($define! %dv-symbols
-    ($lambda (x acc)
-      ($cond
-        ((symbol? x) ($if (%in? x acc) acc (cons x acc)))
-        ((not? (pair? x)) acc)
-        ((eq? (car x) ($quote $quote)) acc)
-        (#t (%dv-symbols (cdr x) (%dv-symbols (car x) acc))))))
-  ($define! %dv-resolve-symbols
-    ($lambda (syms env)
-      ($if (null? syms) #inert
-        ($sequence
-          (%dv-maybe-open (car syms) env)
-          (%dv-resolve-symbols (cdr syms) env)))))
-  ($define! %dv-maybe-open
-    ($lambda (name env)
-      ($if (%in? name (car %dv-opened)) #inert
-        ($let ((v (%value name env)))
-          ($cond
-            ((not? (eq? v %nothing))
-             ($if (pair? (%record v)) (%dv-add-name name)
-               ($if (combiner? v)
-                 (%dv-install-def name env)
-                 #inert)))
-            (#t (%dv-install-def name env)))))))
-  ($define! %dv-install-fn
-    ($lambda (name lam env)
-      ($let* ((formals (cadr lam)) (body (%dv-clean-body (cddr lam))))
-        (%dv-add-name name)
-        (%dv-resolve-symbols (%dv-symbols body ()) env)
-        ($let ((target (%value name %here)))
-          ($cond
-            (($and? (not? (eq? target %nothing)) (combiner? target))
-             ($if (pair? (%record target)) #inert
-               (set-car! %opened (cons (list target formals body env) (car %opened))))
-             (eval (list ($quote $define!) name target) env)
-             (%dv-add-name name)
-             #t)
-            (#t
-             ($let ((fn (%open! formals body env)))
-               (eval (list ($quote $define!) name fn) env)
-               (%dv-add-name name)
-               #t)))))))
-  ($define! %dv-install-by-name
-    ($lambda (name env)
-      ($if (%in? name (car %dv-opened)) #t
-        ($let ((expr (%dv-find-def (%dv-core-forms) name)))
-          ($if (not? (eq? expr #f))
-            ($let ((lam (%dv-lambda expr)))
-              ($if (not? (eq? lam #f)) (%dv-install-fn name lam env) #f))
-            ($let ((expr2 (%dv-find-def (%dv-self-forms) name)))
-              ($let ((lam2 (%dv-lambda expr2)))
-                ($if (not? (eq? lam2 #f))
-                  (%dv-install-fn name lam2 env)
-                  #f))))))))
-  ($define! open-library!
-    ($lambda (name)
-      ($let ((env (%dv-synth)))
-        (%dv-install-by-name name env))))
-  ($define! %dv-install-def
-    ($lambda (name env)
-      (%dv-install-by-name name env)))
-  ($define! %dv-primitive!
-    ($lambda (name)
-      ($let ((entry (%dv-entry-of (%dv-prim-list) name)))
-        ($if (eq? entry #f) #f
-          ($let ((target (%value name %here)))
-            ($if (eq? target %nothing) #f
-              ($if (pair? (%record target)) #t
-                ($let* ((env (%dv-synth))
-                        (lam (cdr entry))
-                        (formals (cadr lam))
-                        (body (%dv-clean-body (cddr lam)))
-                        (handler (%open! formals body env)))
-                  ($if (pair? (open-why handler)) #f
-                    ($let* ((argsym ($quote %seed-args))
-                            (row (list target argsym (list (list handler argsym env)) env)))
-                      (set-car! %opened (cons row (car %opened)))
-                      (set-car! %dv-derived (cons row (car %dv-derived)))
-                      #t))))))))))
-
-  ($define! dv-probe-synth
-    ($lambda () (environment? (%dv-synth))))
-  ($define! open-primitive!
-    ($lambda (name) (%dv-primitive! name)))
-  ($define! %dv-pure-cell (list #f))
-  ($define! open-pure-primitives!
-    ($lambda ()
-      ($let ((cached (car %dv-pure-cell)))
-        ($if (not? (eq? cached #f)) cached
-          ($let ((out (%dv-open-all (%dv-prim-list) ())))
-            (set-car! %dv-pure-cell out)
-            out)))))
-  ($define! %dv-open-all
-    ($lambda (rows out)
-      ($if (null? rows) out
-        ($let ((name (car (car rows))))
-          (%dv-open-all (cdr rows)
-            ($if (%dv-primitive! name) (cons name out) out))))))
-  ; Translate target combiners to their source names and lower to the seed's forms.
-  ($define! %dv-name-syms
-    ($quote ($quote $if $vau $define! $lambda %let1 %lambda-op
-      $let $let* $letrec $letrec* $sequence $cond $and? $or?
-      cons car cdr caar cadr cdar cddr caaar caadr cadar caddr cdaar cdadr cddar cdddr
-      caaaar caaadr caadar caaddr cadaar cadadr cdaaar cdaadr cdadar cdaddr
-      null? pair? eq? equal? not? boolean? number? symbol? string? char? exact? inexact? integer?
-      inert? ignore? environment? combiner? operative? applicative? continuation? encapsulation?
-      list list* length append reverse list-ref list-tail
-      + - * / = < <= > >= mod div abs min max quotient remainder
-      string=? string<? string<=? string>? string>=? string-ci=? string-ci<? string-ci<=? string-ci>? string-ci>=?
-      string-append substring string-length string-ref string->symbol symbol->string number->string
-      string->number string-copy make-string
-      string->list list->string char->integer integer->char char=? char<? char<=? char>? char>=?
-      copy-es-immutable string->immutable-string
-      map filter reduce apply for-each join clip pad repeat fit show
-      %argc-is? %cadr %cddr %caddr %cadddr %nth %all? %all?-go %memq-node?
-      %prim-eq %eq-list %eq-list-go %cmp-chain
-      %sum-list %mul-list %sub-list %prim-div
-      %number-sum-list %number-mul-list %number-cmp-chain
-      %ptree-symbols %finite-list1? %countable-list1? %copy-onto
-      %seed-string-append %num-floor %num-ceiling %num-truncate %num-round)))
-  ($define! %dv-name-rows
-    ($lambda (names)
-      ($if (null? names) ()
-        ($let ((v (%value (car names) %here)))
-          ($if ($and? (not? (eq? v %nothing)) (combiner? v))
-            (cons (cons v (car names)) (%dv-name-rows (cdr names)))
-            (%dv-name-rows (cdr names)))))))
-  ($define! %dv-names
-    ($lambda ()
-      ($let ((cached (car %dv-names-cell)))
-        ($if (not? (eq? cached #f)) cached
-          ($let ((rows (%dv-name-rows %dv-name-syms)))
-            (set-car! %dv-names-cell rows)
-            rows)))))
-  ($define! %dv-name-of
-    ($lambda (v rows)
-      ($cond ((null? rows) #f)
-             ((eq? v (car (car rows))) (cdr (car rows)))
-             (#t (%dv-name-of v (cdr rows))))))
-  ($define! %dv-atom?
-    ($lambda (x)
-      ($or? (number? x) (boolean? x) (string? x) (char? x) (symbol? x)
-        (null? x) (inert? x) (ignore? x))))
-  ($define! %dv-serialize
-    ($lambda (x)
-      ($define! go
-        ($lambda (x)
-          ($cond
-            ((pair? x)
-             ($if (eq? (car x) $quote)
-               ($if (pair? (cdr x))
-                 (list #t (list ($quote $quote) (cadr x)))
-                 (list #f))
-               ($let ((a (go (car x))))
-                 ($if (not? (car a)) a
-                   ($let ((d (go (cdr x))))
-                     ($if (not? (car d)) d
-                       (list #t (cons (cadr a) (cadr d)))))))))
-            ((combiner? x)
-             ($let ((n (%dv-name-of x (%dv-names))))
-               ($if (not? (eq? n #f)) (list #t n) (list #f))))
-            ((environment? x) (list #f))
-            ((%dv-atom? x) (list #t x))
-            (#t (list #f)))))
-      (go x)))
-  ($define! %dv-value
-    ($lambda (x)
-      ($cond
-        ((pair? x)
-         ($let ((a (%dv-value (car x))))
-           ($if (not? (car a)) (list #f)
-             ($let ((d (%dv-value (cdr x))))
-               ($if (not? (car d)) (list #f)
-                 (list #t (cons (cadr a) (cadr d))))))))
-        ((combiner? x) (list #f))
-        ((environment? x) (list #f))
-        ((%dv-atom? x) (list #t x))
-        (#t (list #f)))))
-  ($define! %dv-lower-let
-    ($lambda (binds body)
-      ($cond
-        ((null? binds)
-         (%dv-lower-sequence body))
-        (#t
-         ($let ((b (car binds)))
-           (list ($quote %let1) (car b) (%dv-lower (cadr b))
-             (%dv-lower-let (cdr binds) body)))))))
-  ($define! %dv-lower-let*
-    ($lambda (binds body)
-      ($cond
-        ((null? binds) (%dv-lower-sequence body))
-        (#t
-         ($let ((b (car binds)))
-           (list ($quote %let1) (car b) (%dv-lower (cadr b))
-             (%dv-lower-let* (cdr binds) body)))))))
-  ($define! %dv-lower-sequence
-    ($lambda (terms)
-      ($cond
-        ((null? terms) #inert)
-        ((null? (cdr terms)) (%dv-lower (car terms)))
-        (#t (list ($quote %let1) #ignore (%dv-lower (car terms))
-              (%dv-lower-sequence (cdr terms)))))))
-  ($define! %dv-lower-letrec
-    ($lambda (binds body)
-      ($let ((defs (%each ($lambda (b) (list ($quote $define!) (car b) (%dv-lower (cadr b)))) binds))
-             (forms (%each %dv-lower body)))
-        (cons
-          (cons ($quote $lambda) (cons () (append defs forms)))
-          ()))))
-  ($define! %dv-lower-and
-    ($lambda (terms)
-      ($cond
-        ((null? terms) #t)
-        ((null? (cdr terms)) (%dv-lower (car terms)))
-        (#t (list ($quote $if) (%dv-lower (car terms)) (%dv-lower-and (cdr terms)) #f)))))
-  ($define! %dv-lower-or
-    ($lambda (terms)
-      ($cond
-        ((null? terms) #f)
-        ((null? (cdr terms)) (%dv-lower (car terms)))
-        (#t (list ($quote $if) (%dv-lower (car terms)) #t (%dv-lower-or (cdr terms)))))))
-  ($define! %dv-lower-cond
-    ($lambda (clauses)
-      ($cond
-        ((null? clauses) #inert)
-        (#t
-         ($let ((c (car clauses)))
-           ($if ($and? (pair? c) (eq? (car c) ($quote else)))
-             (%dv-lower-sequence (cdr c))
-             (list ($quote $if) (%dv-lower (car c))
-               (%dv-lower-sequence (cdr c))
-               (%dv-lower-cond (cdr clauses)))))))))
-  ($define! %dv-lower
-    ($lambda (x)
-      ($cond
-        ((not? (pair? x)) x)
-        ((eq? (car x) ($quote $quote)) x)
-        ((eq? (car x) ($quote $let)) (%dv-lower-let (cadr x) (cddr x)))
-        ((eq? (car x) ($quote $let*)) (%dv-lower-let* (cadr x) (cddr x)))
-        ((eq? (car x) ($quote $letrec)) (%dv-lower-letrec (cadr x) (cddr x)))
-        ((eq? (car x) ($quote $letrec*)) (%dv-lower-letrec (cadr x) (cddr x)))
-        ((eq? (car x) ($quote $sequence)) (%dv-lower-sequence (cdr x)))
-        ((eq? (car x) ($quote $cond)) (%dv-lower-cond (cdr x)))
-        ((eq? (car x) ($quote $and?)) (%dv-lower-and (cdr x)))
-        ((eq? (car x) ($quote $or?)) (%dv-lower-or (cdr x)))
-        (#t (cons (%dv-lower (car x)) (%dv-lower (cdr x)))))))
-  ; ---- lowering the numeric helpers to their direct seed form ----------------
-  ; (%number-sum-list (cons a (cons b ()))) and its kin allocate a list only to
-  ; sum it.  Where the list is literal and long enough, the seed's variadic
-  ; primitive does the same work without the allocation: (+ a b) or (< a b).
-  ($define! %dv-op-sym
-    ($lambda (op)
-      ($cond ((equal? op "<") ($quote <))
-             ((equal? op "<=") ($quote <=))
-             ((equal? op ">") ($quote >))
-             ((equal? op ">=") ($quote >=))
-             ((equal? op "=") ($quote =))
-             (($or? (eq? op ($quote <)) (eq? op ($quote <=))
-                    (eq? op ($quote >)) (eq? op ($quote >=)) (eq? op ($quote =))) op)
-             (#t #f))))
-  ($define! %dv-chain-tail
-    ($lambda (v acc)
-      ($cond ((null? v) (reverse acc))
-             ((pair? v) (%dv-chain-tail (cdr v) (cons (car v) acc)))
-             (#t #f))))
-  ($define! %dv-opt-chain
-    ($lambda (x acc)
-      ($cond
-        ((null? x) (reverse acc))
-        (($and? (pair? x) (eq? (car x) ($quote $quote)) (pair? (cdr x)) (null? (cddr x)))
-          (%dv-chain-tail (cadr x) acc))
-        (($and? (pair? x) (eq? (car x) ($quote cons))
-                (pair? (cdr x)) (pair? (cddr x)) (null? (cdddr x)))
-          (%dv-opt-chain (caddr x) (cons (cadr x) acc)))
-        (#t #f))))
-  ($define! %dv-opt-list
-    ($lambda (xs acc)
-      ($if (null? xs) (reverse acc)
-        (%dv-opt-list (cdr xs) (cons (%dv-opt (car xs)) acc)))))
-  ($define! %dv-call
-    ($lambda (head args)
-      ($let ((xs (%dv-opt-list args ())))
-        (cons head xs))))
-  ($define! %dv-guard-op
-    ($lambda (x)
-      ($cond
-        ((not? (pair? x)) #f)
-        ((not? (eq? (car x) ($quote $lambda))) #f)
-        ((not? (pair? (cdr x))) #f)
-        ((not? (pair? (cadr x))) #f)
-        ((not? (symbol? (car (cadr x)))) #f)
-        ((not? (null? (cdr (cadr x)))) #f)
-        ((not? (pair? (cddr x))) #f)
-        ((not? (null? (cdddr x))) #f)
-        (#t
-          ($let ((v (car (cadr x))) (body (caddr x)))
-            ($cond
-              ((not? (pair? body)) #f)
-              ((not? (eq? (car body) ($quote $if))) #f)
-              ((not? (pair? (cdr body))) #f)
-              ((not? (pair? (cddr body))) #f)
-              ((not? (pair? (cdddr body))) #f)
-              ((not? (null? (cdr (cdddr body)))) #f)
-              (#t
-                ($let ((test (cadr body)) (then (caddr body)) (els (car (cdddr body))))
-                  ($cond
-                    ((not? (pair? test)) #f)
-                    ((not? (eq? (car test) ($quote pair?))) #f)
-                    ((not? (pair? (cdr test))) #f)
-                    ((not? (eq? (cadr test) v)) #f)
-                    ((not? (null? (cddr test))) #f)
-                    ((not? (pair? then)) #f)
-                    ((not? ($or? (eq? (car then) ($quote car)) (eq? (car then) ($quote cdr)))) #f)
-                    ((not? (pair? (cdr then))) #f)
-                    ((not? (eq? (cadr then) v)) #f)
-                    ((not? (null? (cddr then))) #f)
-                    ((not? (equal? els (list ($quote car) 1))) #f)
-                    (#t (car then)))))))))))
-  ($define! %dv-opt
-    ($lambda (x)
-      ($cond
-        ((not? (pair? x)) x)
-        ((eq? (car x) ($quote $quote)) x)
-        (($and? (eq? (car x) ($quote %number-sum-list)) (pair? (cdr x)) (null? (cddr x)))
-          ($let ((xs (%dv-opt-chain (cadr x) ())))
-            ($if ($and? (pair? xs) (pair? (cdr xs)))
-              (%dv-call ($quote +) xs)
-              (cons ($quote %number-sum-list) (cons (%dv-opt (cadr x)) ())))))
-        (($and? (eq? (car x) ($quote %number-mul-list)) (pair? (cdr x)) (null? (cddr x)))
-          ($let ((xs (%dv-opt-chain (cadr x) ())))
-            ($if ($and? (pair? xs) (pair? (cdr xs)))
-              (%dv-call ($quote *) xs)
-              (cons ($quote %number-mul-list) (cons (%dv-opt (cadr x)) ())))))
-        (($and? (eq? (car x) ($quote $if))
-                (pair? (cdr x)) (pair? (cddr x)) (pair? (cdddr x)) (null? (cdr (cdddr x)))
-                (eq? (caddr x) #t) (eq? (car (cdddr x)) #f))
-          (%dv-opt (cadr x)))
-        (($and? (eq? (car x) ($quote $if))
-                (pair? (cdr x)) (pair? (cddr x)) (pair? (cdddr x)) (null? (cdr (cdddr x)))
-                (eq? (caddr x) #f) (eq? (car (cdddr x)) #t))
-          (list ($quote not?) (%dv-opt (cadr x))))
-        (($and? (eq? (car x) ($quote %number-cmp-chain))
-                (pair? (cdr x)) (pair? (cddr x)) (null? (cdddr x)))
-          ($let ((sym (%dv-op-sym (cadr x))) (xs (%dv-opt-chain (caddr x) ())))
-            ($if ($and? (symbol? sym) (pair? xs) (pair? (cdr xs)))
-              (%dv-call sym xs)
-              (cons ($quote %number-cmp-chain)
-                (cons (%dv-opt (cadr x)) (cons (%dv-opt (caddr x)) ()))))))
-        (($and? (pair? (cdr x)) (null? (cddr x)))
-          ($let ((g (%dv-guard-op (car x))))
-            ($if (symbol? g)
-              (list g (%dv-opt (cadr x)))
-              (cons (%dv-opt (car x)) (%dv-opt (cdr x))))))
-        (#t (cons (%dv-opt (car x)) (%dv-opt (cdr x)))))))
-  ($define! %dv-trans-cell (list ()))
-  ($define! %dv-trans-find
-    ($lambda (term rows)
-      ($cond ((null? rows) ())
-             ((eq? term (car (car rows))) (car rows))
-             ((equal? term (car (car rows))) (car rows))
-             (#t (%dv-trans-find term (cdr rows))))))
-  ($define! %dv-translate
-    ($lambda (term)
-      ; Freeze both sides of the cache so mutating a caller's term cannot
-      ; return an old translation, and callers cannot mutate the cached term.
-      ($let ((term (%fixed term)))
-        ($let ((hit (%dv-trans-find term (car %dv-trans-cell))))
-          ($if (pair? hit) (cdr hit)
-            ($let ((r (%dv-serialize term)))
-              ($let ((out ($if (car r)
-                             (list #t (%fixed (%dv-opt (%dv-lower (cadr r)))))
-                             (list #f))))
-                ($let ((rows (car %dv-trans-cell)))
-                  (set-car! %dv-trans-cell
-                    (cons (cons term out) ($if (<? (length rows) 64) rows ()))))
-                out)))))))
-  ($define! seed-term
-    ($lambda (term)
-      ($let ((r (%dv-translate term)))
-        ($if (car r) (cadr r) #f))))
-  ($define! run-on-seed
-    ($lambda (term args)
-      ($let ((r (%dv-translate term)) (a (%dv-value args)))
-        ($if ($and? (car r) (car a))
-          (%seed-run (cadr r) (cadr a))
-          (list #f)))))
-  ; Names read by derived pure primitive bodies besides the user names: the
-  ; host predicates and the combiner accessors they use, all pure.
-  ($define! %dv-extra-syms
-    ($quote (%encapsulation? %cont1? %app? %oper? %env1? %all?-finite %ptree-check-go
-      %comb-kind %k-prim %k-primop %k-op %comb1? %k-ap %comb-open)))
-  ($define! %dv-admit-names
-    (append %dv-name-syms (append %dv-self-helpers (append %dv-pure-private %dv-extra-syms))))
-  (%seed-admit %dv-admit-names)
-
-  ; ---- allowlist drift ------------------------------------------------------
-  ; Every symbol a translated derived body may read has to be admitted, or the
-  ; seed door silently falls back.  seed-audit translates each derived source
-  ; and reports the unadmitted free symbols; its second part must stay ().
-  ($define! %dv-binders
-    ($lambda (formals acc)
-      ($cond ((symbol? formals) (cons formals acc))
-             ((pair? formals) (%dv-binders (cdr formals) (%dv-binders (car formals) acc)))
-             (#t acc))))
-  ($define! %dv-missing1
-    ($lambda (x bound acc)
-      ($cond ((%in? x bound) acc)
-             ((%in? x %dv-admit-names) acc)
-             (#t (cons x acc)))))
-  ($define! %dv-free
-    ($lambda (x bound acc)
-      ($cond
-        ((symbol? x) (%dv-missing1 x bound acc))
-        ((not? (pair? x)) acc)
-        ((eq? (car x) ($quote $quote)) acc)
-        (($and? ($or? (eq? (car x) ($quote $lambda)) (eq? (car x) ($quote %lambda-op)))
-                (pair? (cdr x)))
-          (%dv-free-seq (cddr x) (%dv-binders (cadr x) bound) acc))
-        (($and? (eq? (car x) ($quote $vau)) (pair? (cdr x)) (pair? (cddr x)))
-          (%dv-free-seq (cddr (cdr x))
-            (%dv-binders (caddr x) (%dv-binders (cadr x) bound)) acc))
-        (($and? (eq? (car x) ($quote %let1)) (pair? (cdr x)) (pair? (cddr x)))
-          ($let ((name (cadr x)) (val (caddr x)) (body (cdddr x)))
-            (%dv-free-seq body (cons name bound) (%dv-free val bound acc))))
-        (($and? (eq? (car x) ($quote $define!)) (pair? (cdr x)) (pair? (cddr x)))
-          ($let ((name (cadr x)) (val (caddr x)))
-            (%dv-missing1 name bound (%dv-free val bound acc))))
-        (#t (%dv-free-list x bound acc)))))
-  ($define! %dv-free-list
-    ($lambda (xs bound acc)
-      ($cond ((null? xs) acc)
-             ((pair? xs) (%dv-free-list (cdr xs) bound (%dv-free (car xs) bound acc)))
-             (#t (%dv-free xs bound acc)))))
-  ($define! %dv-free-seq
-    ($lambda (forms bound acc)
-      ($if (null? forms) acc
-        ($let ((form (car forms)))
-          ($if ($and? (pair? form) (eq? (car form) ($quote $define!))
-                      (pair? (cdr form)) (symbol? (cadr form)))
-            ($let ((name (cadr form))
-                   (val ($if (pair? (cddr form)) (caddr form) #inert)))
-              (%dv-free-seq (cdr forms) (cons name bound) (%dv-free val bound acc)))
-            (%dv-free-seq (cdr forms) bound (%dv-free form bound acc)))))))
-  ($define! %dv-audit-def
-    ($lambda (name expr acc)
-      ($let ((lam (%dv-lambda expr)))
-        ($if (eq? lam #f) acc
-          ($let ((tr (%dv-translate
-                       (list ($quote $lambda) (cadr lam) (%dv-clean-body (cddr lam))))))
-            ($if (car tr)
-              ($let ((miss (%dv-free (cadr tr) () ())))
-                ($if (null? miss) acc (cons (cons name miss) acc)))
-              (cons (cons name ($quote (translate-failed))) acc)))))))
-  ($define! %dv-drift (list ()))
-  ($define! %dv-audit-prims
-    ($lambda (entries acc)
-      ($if (null? entries) acc
-        (%dv-audit-prims (cdr entries)
-          ($if (%in? (car (car entries)) %dv-admit-names)
-            (%dv-audit-def (car (car entries)) (cdr (car entries)) acc)
-            acc)))))
-  ($define! %dv-audit-forms
-    ($lambda (forms acc)
-      ($if (null? forms) acc
-        ($let ((f (car forms)))
-          ($if ($and? (pair? f) (eq? (car f) ($quote $define!))
-                      (pair? (cdr f)) (symbol? (cadr f)) (pair? (cddr f)))
-            ($let ((name (cadr f)))
-              (%dv-audit-forms (cdr forms)
-                ($if ($or? (%in? name %dv-self-helpers)
-                           ($or? (%in? name %dv-pure-private) (%in? name %dv-extra-syms)))
-                  (%dv-audit-def name (caddr f) acc) acc)))
-            (%dv-audit-forms (cdr forms) acc))))))
-  ($define! seed-audit
-    ($lambda ()
-      ($let* ((bad (%dv-audit-prims (%dv-prim-list) ()))
-              (bad (%dv-audit-forms (%dv-self-forms) bad))
-              (bad (%dv-audit-forms (%dv-core-forms) bad))
-              (bad (append (reverse (car %dv-drift)) bad)))
-        (list (length (%dv-prim-list)) (reverse bad)))))
   ($define! specialize-text
     ($lambda (f args)
       ($define! named
@@ -1293,6 +653,14 @@
       ($let ((rows (car %spec-cell)))
         (set-car! %spec-cell
           (cons (list f args w fn) ($if (<? (length rows) 64) rows ()))))))
+  ; A hot wrapper's record carries the plain function it wrapped after its
+  ; state; fallback calls that, not the wrapper, so it cannot recurse.
+  ($define! %hot-plain
+    ($lambda (f)
+      ($let ((r (%record f)))
+        ($if ($and? (pair? r) (pair? (cddddr r)) (pair? (cdr (cddddr r))))
+          (cadr (cddddr r))
+          f))))
   ; f of the arguments that are unknown.  When f cannot be specialized, or what was read
   ; has changed, this is f, given the known ones when it is called, so the answer is the
   ; same either way.
@@ -1303,7 +671,8 @@
           ($cond ((null? args) more)
                  ((eq? (car args) unknown-arg) (cons (car more) (fill (cdr args) (cdr more))))
                  (#t (cons (car args) (fill (cdr args) more))))))
-      ($define! plain ($lambda more (apply f (fill args more))))
+      ($define! base (%hot-plain f))
+      ($define! plain ($lambda more (apply base (fill args more))))
       ($let ((hit (%spec-find f args (car %spec-cell))))
         ($if (pair? hit) (cadddr hit)
           ($let (((ok? code . watch) (specialize-source f args)))
@@ -1328,4 +697,76 @@
                             (apply plain more)))))
                   (%spec-put f args w fn)
                   fn))))))))
+
+  ; ---- automatic hot call-shape specialization ------------------------------
+  ; A hot open function is still ordinary vau; only its wrapper chooses the
+  ; derived fast path after a few calls of one arity.  The key is the argument
+  ; count; the inputs must all be still (immutable through), and the specialized
+  ; function itself checks its watch with still? on every call.  A miss, a
+  ; mutable argument, a changed binding, an error or a non-primary answer calls
+  ; the plain function.  Only explicit $open/$hot pure islands are wrapped, so
+  ; the effectful CPS evaluator is never opened automatically.
+  ($define! %hot-warm 3)
+  ($define! %hot-cap 16)
+  ($define! %hot-unknowns
+    ($lambda (n) ($if (eq? n 0) () (cons unknown-arg (%hot-unknowns (- n 1))))))
+  ($define! %hot-find
+    ($lambda (n rows)
+      ($cond ((null? rows) ())
+             ((eq? n (car (car rows))) (car rows))
+             (#t (%hot-find n (cdr rows))))))
+  ($define! %hot-build
+    ($lambda (f n)
+      ($let ((r (%try ($lambda () (specialize f (%hot-unknowns n))) ())))
+        ($if (pair? r) (car r) f))))
+  ($define! %hot-wrap
+    ($lambda (f)
+      ($let ((r (%record f)))
+        ($if (null? r) f
+          ($let ((state (list (list) 0 0)))
+            ($define! row-of ($lambda (n) (%hot-find n (car state))))
+            ($define! put-row
+              ($lambda (n fn)
+                ($let ((rows (car state)))
+                  (set-car! state
+                    (cons (list n fn)
+                      ($if (<? (length rows) %hot-cap) rows ()))))))
+            ($define! check!
+              ($lambda ()
+                ($let ((v (caddr state)))
+                  ($cond ((eq? v 2) #f)
+                         ((eq? v 1) #t)
+                         ((pair? (open-why h)) (set-car! (cddr state) 2) #f)
+                         (#t (set-car! (cddr state) 1) #t)))))
+            ($define! h
+              ($lambda args
+                ($if (not? (check!)) (apply f args)
+                  ($let ((n (length args)))
+                    ($if (not? (%all-still? args)) (apply f args)
+                      ($let ((row (row-of n)))
+                        ($cond
+                          ((pair? row) (apply (cadr row) args))
+                          ((<? (cadr state) %hot-warm)
+                            (set-car! (cdr state) (+ (cadr state) 1))
+                            (apply f args))
+                          (#t
+                            ($let ((fn (%hot-build h n)))
+                              ($if (eq? fn f) (apply f args)
+                                ($sequence
+                                  (put-row n fn)
+                                  (apply fn args))))))))))))
+            (set-car! r h)
+            (set-cdr! (cdddr r) (list state f))
+            h)))))
+  ($define! $hot
+    ($vau (formals . body) env (%hot-wrap (%open! formals body env))))
+  ($define! hot! ($lambda (f) (%hot-wrap f)))
+  ; How many call-shape rows a hot function holds.
+  ($define! hot-size
+    ($lambda (f)
+      ($let ((r (%record f)))
+        ($if (pair? r)
+          ($let ((more (cddddr r)))
+            ($if (pair? more) (length (car (car more))) 0))
+          0))))
 )

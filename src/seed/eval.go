@@ -2,6 +2,11 @@ package main
 
 import "strconv"
 
+// This file is the bootstrap evaluator and the --seed measurement/test oracle.
+// It is not a second language path: src/kernel/self.vau is the semantic
+// authority, and core conformance runs through self.vau.  The seed exists to
+// load self.vau and to provide the deterministic floor for measurements.
+
 // Env is a seed environment.  parent is nil only for an environment made with
 // no parents; the ground keeps its bindings in the symbols themselves.
 type Env struct {
@@ -11,6 +16,7 @@ type Env struct {
 	others []*Env // further parents, searched after parent
 	ground bool
 	allow  map[*Sym]bool
+	door   *doorState // the world's door, found through the environment chain
 }
 
 func (e *Env) find(s *Sym) (Value, bool) {
@@ -98,6 +104,8 @@ type Comb struct {
 	kind    kind
 	inner   *Comb
 	fn      func([]Value) Value
+	withEnv bool
+	fnEnv   func([]Value, *Env) Value
 	formals Value
 	eformal Value
 	body    Value
@@ -277,7 +285,12 @@ func eval(term Value, env *Env) Value {
 			args := stack[base:]
 			switch c.kind {
 			case kPrim:
-				v := c.fn(args)
+				var v Value
+				if c.withEnv {
+					v = c.fnEnv(args, env)
+				} else {
+					v = c.fn(args)
+				}
 				drop(base)
 				return v
 			case kEval:
@@ -408,6 +421,9 @@ func apply(c *Comb, ops Value, env *Env) Value {
 	}
 	switch c.kind {
 	case kPrim:
+		if c.withEnv {
+			return c.fnEnv(args, env)
+		}
 		return c.fn(args)
 	case kEval:
 		return eval(evalArgs(args))

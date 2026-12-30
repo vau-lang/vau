@@ -1,0 +1,22 @@
+; editor key proxy: 200 keyed edits over 47 immutable rows.
+; The editor application lives in ../estela; this core proxy exercises the same
+; key-lookup dispatch shape through ordinary open functions.
+($define! prims (open-pure-primitives!))
+($define! lib (open-library! ($quote cadr)))
+($define! build
+  ($lambda (i)
+    ($if (= i 47) ()
+      (cons (cons (string->immutable-string (string-append "k" (number->string i)))
+                  (string->immutable-string (string-append "v" (number->string i))))
+        (build (+ i 1))))))
+($define! rows (copy-es-immutable (build 0)))
+($define! edit
+  ($open (key rows)
+    ($cond ((null? rows) 0)
+           ((string=? key (car (car rows))) 1)
+           (#t (edit key (cdr rows))))))
+($define! repeat
+  ($open (n key rows)
+    ($if (= n 0) 0
+      (+ (edit key rows) (repeat (- n 1) key rows)))))
+(repeat 200 "k42" rows)

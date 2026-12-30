@@ -14,6 +14,7 @@
  "src/lib/modules.vau"
  "src/lib/guard.vau"
  "src/lib/open.vau"
+ "src/lib/derive.vau"
  "src/lib/fusion.vau"
  "src/lib/peval.vau"
  "src/lib/tensor.vau"

@@ -14,11 +14,21 @@ import (
 	"unicode/utf8"
 )
 
+// This file is the primitive algebra/platform floor and the sealed fast door.
+// It is not a second evaluator or language: core semantics live in self.vau,
+// and the door only runs derived pure terms behind its allowlist and result
+// boundary.
 func primitive(k kind, fn func([]Value) Value) *Comb {
 	return &Comb{kind: kAp, inner: &Comb{kind: k, fn: fn}}
 }
 func define(name string, fn func([]Value) Value) {
 	intern(name).ground = primitive(kPrim, fn)
+}
+
+// defineEnv defines a primitive that needs the calling environment, such as
+// the sealed door, whose state belongs to the world reached through env.
+func defineEnv(name string, fn func([]Value, *Env) Value) {
+	intern(name).ground = &Comb{kind: kPrim, withEnv: true, fnEnv: fn}
 }
 
 // arity defines a primitive that takes exactly n arguments.
@@ -164,9 +174,40 @@ func readText(path string) (string, error) {
 	return strings.ToValidUTF8(string(b), "\ufffd"), nil
 }
 
-// seedDoorEnv is the seed environment where self.vau was loaded.  The door in
-// %seed-run evaluates a derived pure term there; no seed name reaches a program.
-var seedDoorEnv *Env
+// doorState is one world's sealed door: the seed environment where self.vau
+// was loaded, the allowlist, and the compiled-term cache.  Each world owns its
+// state, so two worlds in one process cannot overwrite each other's allowlist
+// or share cached terms.
+type doorState struct {
+	mu    sync.Mutex
+	env   *Env
+	allow map[*Sym]bool
+	byPtr map[*Pair]*seedTermEntry
+	byKey map[string]*seedTermEntry
+}
+
+// seedEvalMu serializes the seed evaluator's global stack and step counter
+// while a door call runs; door state itself is still per world.
+var seedEvalMu sync.Mutex
+
+func newDoor(env *Env) *doorState {
+	return &doorState{
+		env:   env,
+		allow: env.allow,
+		byPtr: map[*Pair]*seedTermEntry{},
+		byKey: map[string]*seedTermEntry{},
+	}
+}
+
+// doorOf finds the world's door through the environment chain of a primitive call.
+func doorOf(env *Env) *doorState {
+	for e := env; e != nil; e = e.parent {
+		if e.door != nil {
+			return e.door
+		}
+	}
+	return nil
+}
 
 // seedResultOK says a value can cross the door: only data, never a seed
 // combiner, environment, encapsulation or continuation, alone or inside pairs.
@@ -226,7 +267,21 @@ func seedTermStatic(v Value) bool {
 	return ok(v)
 }
 
-func seedRunCall(term, args Value) (res Value) {
+func (d *doorState) run(term, args Value) (res Value) {
+	if d == nil {
+		return list(false)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.env == nil {
+		return list(false)
+	}
+	seedEvalMu.Lock()
+	defer seedEvalMu.Unlock()
+	return d.runLocked(term, args)
+}
+
+func (d *doorState) runLocked(term, args Value) (res Value) {
 	base := len(stack)
 	defer func() {
 		if r := recover(); r != nil {
@@ -241,28 +296,23 @@ func seedRunCall(term, args Value) (res Value) {
 	if !seedResultOK(args) {
 		return list(false)
 	}
-	c, ok := seedCompiled(term)
+	c, ok := d.compiledLocked(term)
 	if !ok {
 		return list(false)
 	}
-	v := apply(c, args, &Env{})
+	v := apply(c, args, &Env{parent: d.env.parent, door: d})
 	if v == Value(NoPrimary) || v == Value(Undefined) || !seedResultOK(v) {
 		return list(false)
 	}
 	return list(true, v)
 }
 
-// seedCompiled caches the combiner a derived term evaluates to in the door.
-// The term is looked up by pair identity first, then by structural key, so a
-// template built once is compiled once and an equal fresh template still hits.
-// %seed-admit clears the cache because it replaces the door allowlist.
+// compiledLocked caches the combiner a derived term evaluates to in the door.
+// The term is looked up by pair identity first only when it is frozen immutable,
+// then by structural key, so a template built once is compiled once and an
+// equal fresh template still hits.  %seed-admit clears the cache because it
+// replaces the door allowlist.
 type seedTermEntry struct{ comb *Comb }
-
-var (
-	seedCacheMu    sync.Mutex
-	seedCacheByPtr = map[*Pair]*seedTermEntry{}
-	seedCacheByKey = map[string]*seedTermEntry{}
-)
 
 const seedCacheMax = 512
 
@@ -353,67 +403,71 @@ func seedTermKey(v Value) (string, bool) {
 	return b.String(), true
 }
 
-func seedCompiled(term Value) (*Comb, bool) {
-	seedCacheMu.Lock()
-	defer seedCacheMu.Unlock()
-	if seedDoorEnv == nil {
+func (d *doorState) compiledLocked(term Value) (*Comb, bool) {
+	if d.env == nil {
 		return nil, false
 	}
 	static := seedTermStatic(term)
 	if p, ok := term.(*Pair); ok && static {
-		if e, ok := seedCacheByPtr[p]; ok {
+		if e, ok := d.byPtr[p]; ok {
 			return e.comb, true
 		}
 	}
 	key, keyOK := "", false
-	if len(seedCacheByKey) > 0 {
+	if len(d.byKey) > 0 {
 		key, keyOK = seedTermKey(term)
 		if keyOK {
-			if e, ok := seedCacheByKey[key]; ok {
+			if e, ok := d.byKey[key]; ok {
 				return e.comb, true
 			}
 		}
 	}
-	door := &Env{parent: seedDoorEnv.parent, allow: seedDoorEnv.allow}
+	door := &Env{parent: d.env.parent, allow: d.allow, door: d}
 	c, ok := eval(term, door).(*Comb)
 	if !ok {
 		return nil, false
 	}
-	if len(seedCacheByPtr) >= seedCacheMax || len(seedCacheByKey) >= seedCacheMax {
-		seedCacheByPtr = map[*Pair]*seedTermEntry{}
-		seedCacheByKey = map[string]*seedTermEntry{}
+	if len(d.byPtr) >= seedCacheMax || len(d.byKey) >= seedCacheMax {
+		d.byPtr = map[*Pair]*seedTermEntry{}
+		d.byKey = map[string]*seedTermEntry{}
 	}
 	e := &seedTermEntry{comb: c}
 	if p, ok := term.(*Pair); ok && static {
-		seedCacheByPtr[p] = e
+		d.byPtr[p] = e
 	}
 	if !keyOK {
 		key, keyOK = seedTermKey(term)
 	}
 	if keyOK {
-		seedCacheByKey[key] = e
+		d.byKey[key] = e
 	}
 	return c, true
 }
 
-func seedSetAllow(allow map[*Sym]bool) bool {
-	seedCacheMu.Lock()
-	defer seedCacheMu.Unlock()
-	if seedDoorEnv == nil {
+func (d *doorState) setAllow(allow map[*Sym]bool) bool {
+	if d == nil {
 		return false
 	}
-	seedDoorEnv.allow = allow
-	seedCacheByPtr = map[*Pair]*seedTermEntry{}
-	seedCacheByKey = map[string]*seedTermEntry{}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.env == nil {
+		return false
+	}
+	d.allow = allow
+	d.env.allow = allow
+	d.byPtr = map[*Pair]*seedTermEntry{}
+	d.byKey = map[string]*seedTermEntry{}
 	return true
 }
 
-func seedResetDoor(env *Env) {
-	seedCacheMu.Lock()
-	seedDoorEnv = env
-	seedCacheByPtr = map[*Pair]*seedTermEntry{}
-	seedCacheByKey = map[string]*seedTermEntry{}
-	seedCacheMu.Unlock()
+// cacheSize reports the number of pointer and structural cache rows.
+func (d *doorState) cacheSize() (int, int) {
+	if d == nil {
+		return 0, 0
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.byPtr), len(d.byKey)
 }
 
 func makeGround() *Env {
@@ -511,7 +565,7 @@ func makeGround() *Env {
 		}
 		return fail("shape: unwrap")
 	})
-	define("make-encapsulation-type", func([]Value) Value {
+	encapType := func([]Value) Value {
 		b := &brand{}
 		mine := func(v Value) bool { e, ok := v.(*Encap); return ok && e.brand == b }
 		return list(
@@ -528,7 +582,11 @@ func makeGround() *Env {
 				}
 				return a[0].(*Encap).value
 			}))
-	})
+	}
+	define("make-encapsulation-type", encapType)
+	// Raw host tools for the inner evaluator's own %make-target-enctype; a
+	// depth-2 evaluator must wrap these once in its own combiner brand.
+	define("%seed-make-encapsulation-type", encapType)
 
 	definePrimitiveNumbers()
 	defineStrings()
@@ -567,9 +625,18 @@ func makeGround() *Env {
 		}
 		return true
 	})
-	arity(2, "%seed-run", "shape: %seed-run", func(a []Value) Value { return seedRunCall(a[0], a[1]) })
-	arity(1, "%seed-admit", "shape: %seed-admit", func(a []Value) Value {
-		if seedDoorEnv == nil {
+	defineEnv("%seed-run", func(a []Value, env *Env) Value {
+		if len(a) != 2 {
+			fail("shape: %seed-run")
+		}
+		return doorOf(env).run(a[0], a[1])
+	})
+	defineEnv("%seed-admit", func(a []Value, env *Env) Value {
+		if len(a) != 1 {
+			fail("shape: %seed-admit")
+		}
+		d := doorOf(env)
+		if d == nil {
 			return false
 		}
 		allow := map[*Sym]bool{}
@@ -585,7 +652,7 @@ func makeGround() *Env {
 			allow[s] = true
 			x = p.cdr
 		}
-		return seedSetAllow(allow)
+		return d.setAllow(allow)
 	})
 	arity(1, "%seed-file-delete", "shape: %seed-file-delete", func(a []Value) Value {
 		path := text("shape: %seed-file-delete", a[0]).text

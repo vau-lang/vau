@@ -1,0 +1,9 @@
+; fib 22 on the derived fast path.  Derivation is setup; the last form is timed.
+($define! sr-cell (list #f))
+($define! prims (open-pure-primitives!))
+($define! lib (open-library! ($quote cadr)))
+($define! fib
+  ($open (n)
+    ($if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))))
+(set-car! sr-cell (specialize fib (list unknown-arg)))
+((car sr-cell) 22)

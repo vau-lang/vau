@@ -36,6 +36,18 @@
 ($define! make-watch
   ($lambda (versions reads) (list versions reads)))
 
+; Shared row check for watches and query open-code: a read is still when the
+; name resolves to the same value (eq?, by identity; pair contents are taken as
+; given).  %nothing is the unbound sentinel; callers supply their own stale mark.
+($define! %rows-still?
+  ($lambda (env rows stale)
+    ($cond ((null? rows) #t)
+           (($let (((name . value) (car rows)))
+              ($let ((now (%value name env)))
+                ($if (eq? now %nothing) (eq? value stale) (eq? value now))))
+            (%rows-still? env (cdr rows) stale))
+           (#t #f))))
+
 ($define! reads
   ($lambda (watch)
     ($if (pair? watch)

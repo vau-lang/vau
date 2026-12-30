@@ -1,0 +1,22 @@
+; lookup 200 times in 47 rows on the derived fast path.  Last form is timed.
+($define! sr-cell (list #f))
+($define! prims (open-pure-primitives!))
+($define! lib (open-library! ($quote cadr)))
+($define! build
+  ($lambda (i)
+    ($if (= i 47) ()
+      (cons (list (string->immutable-string (string-append "k" (number->string i)))
+                  (string->immutable-string (string-append "v" (number->string i))))
+        (build (+ i 1))))))
+($define! rows (copy-es-immutable (build 0)))
+($define! look
+  ($open (key rows)
+    ($cond ((null? rows) #f)
+           ((string=? key (car (car rows))) (cadr (car rows)))
+           (#t (look key (cdr rows))))))
+($define! repeat
+  ($open (n key rows)
+    ($if (= n 0) #f
+      ($sequence (look key rows) (repeat (- n 1) key rows)))))
+(set-car! sr-cell (specialize repeat (list unknown-arg unknown-arg rows)))
+((car sr-cell) 200 "k42")

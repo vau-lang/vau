@@ -1,0 +1,8 @@
+; fib 22 plain self.vau ($open without specialization).
+; Setup is in earlier forms; the last form is the timed workload.
+($define! prims (open-pure-primitives!))
+($define! lib (open-library! ($quote cadr)))
+($define! fib
+  ($open (n)
+    ($if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))))
+(fib 22)

@@ -1,0 +1,18 @@
+; editor key proxy on the Go seed alone (run: bin/vau --seed --count ...).
+($define! build
+  (%lambda-op (i)
+    ($if (= i 47) ()
+      (cons (cons (string-append "k" (%num-number->string i))
+                  (string-append "v" (%num-number->string i)))
+        (build (+ i 1))))))
+($define! rows (build 0))
+($define! edit
+  (%lambda-op (key rows)
+    ($if (null? rows) 0
+      ($if (string=? key (car (car rows))) 1
+        (edit key (cdr rows))))))
+($define! repeat
+  (%lambda-op (n key rows)
+    ($if (= n 0) 0
+      (+ (edit key rows) (repeat (- n 1) key rows)))))
+(repeat 200 "k42" rows)

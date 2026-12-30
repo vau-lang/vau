@@ -27,16 +27,13 @@
 ; names there too.  To say that one does less, say so: (some g pure), (some g no-env).
 ;
 ; Taken as given, and written down by query-reads: what the world's names are bound to,
-; and what its own lists hold, stays the same.  query-still? asks whether the names do.
-; The core watch API (reads.vau) is separate: reads/still? work on a watch, while
-; query-reads/query-still? read the world and residual of the last query.
+; and what its own lists hold, stays the same.  query-still? asks whether the names do,
+; using the shared read-row check from reads.vau (the core watch API is separate:
+; reads/still? work on a watch, while query-reads/query-still? read the world and
+; open-code of the last query).
 ;
-; The residual here is the sealed open-code (code reason real reads), independent
-; of peval.vau's residual (term env guard awaits): peval is offline guarded
-; specialization for residual-eval, query is online partial evaluation for
-; run-open.  A RAG grammar is an optional extension: (: grammar start) calls
-; rag-parse only when rag.vau is loaded through an ext manifest; core does not
-; load rag.
+; A RAG grammar is an optional extension: (: grammar start) calls rag-parse only
+; when rag.vau is loaded through an ext manifest; core does not load rag.
 ;
 ($provide! (: world world-from add-to! known-combiner run-combiner give-up query-let1 unsealed part ours? try throw! some with in-grammar open-code? kind-of code-env code-of code-text run-open
             which query-reads query-still? evaluations primitive set-fuel! peel! private! watch!)
@@ -83,12 +80,12 @@
   ($define! peel (cell #f))      ; a call before any unknown test is not kept as a place to loop to
   ($define! done-with (cell ())) ; the way out when something is not covered
   ($define! noise (cell 0))      ; how many times code was left that may change anything
-  ($define! pins (cell ()))      ; frames whose names a residual function has already used
+  ($define! pins (cell ()))      ; frames whose names an open function has already used
   ($define! seen (cell ()))      ; (name . value) read from the world
   ($define! loud (cell ()))      ; names of loops that may change things
   ($define! block (cell ()))     ; (name code kind), newest first; kind #t cannot fail, read, #f stays put
   ($define! known (cell ()))     ; (id . value) learned about unknowns
-  ($define! names (cell ()))     ; (object code id) what the residual already holds
+  ($define! names (cell ()))     ; (object code id) what the open-code already holds
   ($define! calls (cell ()))     ; open calls: (closure pattern branch again name)
   ($define! made (cell ()))      ; loops made: (closure pattern name params code)
   ($define! branch (cell 0))     ; how many unknown tests stand over this
@@ -933,7 +930,7 @@
   ($define! query-still?
     ($lambda (r)
       ($let (((#ignore #ignore real rows) (%open-r r)))
-        (and-all ($lambda ((s . v)) ($if (eval (list $binds? real s) real) (eq? v (eval s real)) (eq? v stale))) rows))))
+        (%rows-still? real rows stale))))
   ; Fill the unknowns, by name, and run.
   ($define! run-open
     ($lambda (r rows)

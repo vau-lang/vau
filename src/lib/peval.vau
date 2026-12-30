@@ -6,11 +6,6 @@
 ; is ordinary sealed data: (term, env, guard, awaits); residual-eval runs the
 ; existing evaluator on it, so outside the guard nothing changes.  awaits is
 ; the ordered set of free names in the term that are unbound in env.
-;
-; Boundary with query.vau: a peval residual is offline guarded data for
-; residual-eval; query.vau's sealed open-code (code reason real reads) is an
-; online partial answer carrying the world names it read, for run-open.  They
-; are separate vocabularies and neither wraps the other.
 
 ($provide!
  (peval residual residual? residual-term residual-env residual-guard residual-awaits
@@ -192,10 +187,14 @@
   ($define! %residual1? (cadr %residual-tools))
   ($define! %residual-open (caddr %residual-tools))
 
+  ; Terms in residuals and memo keys are frozen, so mutating a caller's term
+  ; cannot change a stored residual or make a stale memo entry match.
+  ($define! %frozen-term ($lambda (x) (copy-es-immutable x)))
   ($define! residual
     ($lambda (term env guard)
       ($if (guard? guard)
-        (%residual-seal (list term env guard (%awaits-of term env)))
+        ($let ((frozen (%frozen-term term)))
+          (%residual-seal (list frozen env guard (%awaits-of frozen env))))
         (%bad))))
 
   ($define! residual?
@@ -606,13 +605,13 @@
 
   ($define! peval-reference
     ($lambda (term env)
-      ($let ((ver (env-version env)))
-        ($let ((hit (%memo-find (car %peval-memo) term env ver)))
+      ($let* ((key (%frozen-term term)) (ver (env-version env)))
+        ($let ((hit (%memo-find (car %peval-memo) key env ver)))
           ($if (pair? hit)
             (cdr hit)
             ($let ((r (%pe term env)))
               (set-car! %peval-memo
-                (cons (list term env ver r) (car %peval-memo)))
+                (cons (list key env ver r) (car %peval-memo)))
               r))))))
 
   ; ---- guarded fast path inside the peval scheme ------------------------

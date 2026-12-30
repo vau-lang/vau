@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const usage = `vau
@@ -31,6 +32,7 @@ options:
   --out FILE    write the last result string raw to FILE
   --raw         write the last result string raw to stdout
   --count       write the step count to stderr
+  --time        write wall seconds to stderr (WALL, WORK, WORKSTEPS)
   -h, --help    show this help
 
 $VAU_ROOT names vau's own folder; without it, the folders above this program
@@ -115,6 +117,7 @@ type world struct {
 	ev      *Comb
 	ground  *Encap
 	private *Encap
+	door    *doorState
 }
 
 func (w *world) eval(form Value, env *Encap) Value { return apply(w.ev, list(form, env), w.env) }
@@ -129,13 +132,14 @@ func forms(path string) []Value {
 
 func newWorld(root string) *world {
 	w := &world{env: makeGround()}
+	w.door = newDoor(&Env{parent: w.env, allow: map[*Sym]bool{}})
+	w.env.door = w.door
 	for _, f := range forms(filepath.Join(root, "src/kernel/self.vau")) {
 		eval(f, w.env)
 	}
 	w.ev = intern("ev").ground.(*Comb)
 	w.ground = intern("%ground").ground.(*Encap)
 	w.private = intern("%load-env").ground.(*Encap)
-	seedResetDoor(&Env{parent: w.env, allow: map[*Sym]bool{}})
 	// src/lib/modules.vau finds its files from here, whatever the working directory.
 	w.eval(list(intern("$define!"), intern("%vau-root"), constStr(root)), w.private)
 	return w
@@ -188,9 +192,9 @@ func loadAll(root string) *world {
 }
 
 type options struct {
-	self, seed, noCore, raw, count bool
-	out                            string
-	load, public, files            []string
+	self, seed, noCore, raw, count, wall bool
+	out                                  string
+	load, public, files                  []string
 }
 
 func parseArgs(args []string) options {
@@ -223,6 +227,8 @@ func parseArgs(args []string) options {
 			o.raw = true
 		case "--count":
 			o.count = true
+		case "--time":
+			o.wall = true
 		case "--steps":
 			stepsGiven = true
 			n, err := strconv.ParseFloat(val, 64)
@@ -250,6 +256,9 @@ func parseArgs(args []string) options {
 }
 
 func run(o options) (code int) {
+	started := time.Now()
+	var work time.Duration
+	var workSteps int64
 	defer func() {
 		if r := recover(); r != nil {
 			p, ok := r.(*Problem)
@@ -268,14 +277,26 @@ func run(o options) (code int) {
 		if o.count {
 			fmt.Fprintln(os.Stderr, "STEPS", steps)
 		}
+		if o.wall {
+			fmt.Fprintf(os.Stderr, "WALL %.6f\n", time.Since(started).Seconds())
+			fmt.Fprintf(os.Stderr, "WORK %.6f\n", work.Seconds())
+			fmt.Fprintln(os.Stderr, "WORKSTEPS", workSteps)
+		}
 	}()
 	if o.seed {
 		env := makeGround()
+		var program []Value
 		for _, path := range o.files {
-			for _, f := range forms(path) {
-				if v := eval(f, env); v != Value(Inert) {
-					fmt.Println(print(v))
-				}
+			program = append(program, forms(path)...)
+		}
+		for i, f := range program {
+			if i == len(program)-1 {
+				before := steps
+				t0 := time.Now()
+				defer func() { work = time.Since(t0); workSteps = steps - before }()
+			}
+			if v := eval(f, env); v != Value(Inert) {
+				fmt.Println(print(v))
 			}
 		}
 		return 0
@@ -296,13 +317,20 @@ func run(o options) (code int) {
 	top := w.eval(readAll("(make-environment (($vau () e e)))")[0], w.ground).(*Encap)
 	quiet := o.raw || o.out != ""
 	var last Value
+	var program []Value
 	for _, path := range o.files {
-		for _, f := range forms(path) {
-			if v := w.eval(f, top); v != Value(Inert) {
-				last = v
-				if !quiet {
-					fmt.Println(print(v))
-				}
+		program = append(program, forms(path)...)
+	}
+	for i, f := range program {
+		if i == len(program)-1 {
+			before := steps
+			t0 := time.Now()
+			defer func() { work = time.Since(t0); workSteps = steps - before }()
+		}
+		if v := w.eval(f, top); v != Value(Inert) {
+			last = v
+			if !quiet {
+				fmt.Println(print(v))
 			}
 		}
 	}
@@ -340,7 +368,7 @@ func main() {
 		"status": func([]string) { statusMain() },
 		"reset":  func([]string) { resetMain() },
 		"merge":  mergeMain,
-		"test":   testMain, "conformance": conformanceMain,
+		"test":   testMain, "conformance": conformanceMain, "bench-wall": benchWallMain,
 	}
 	if len(os.Args) > 1 && commands[os.Args[1]] != nil {
 		commands[os.Args[1]](os.Args[2:])

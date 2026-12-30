@@ -8,6 +8,9 @@
   ; workspace the tower passes 5/5 rows. 7 names suffice to load level 2 and
   ; pass row lit; the next failure is %seed-table-ref.
   ; 5 names remain flagged drawable as plain vau; 42 need the host.
+  ; Current depth-2 gate carries 54 explicit legs (towerLegs in
+  ; src/seed/tower_test.go): these 47 plus the 7 internal door/line/
+  ; encapsulation legs recorded there.
 
   ($define! all-true?
     ($lambda (rows)

@@ -15,6 +15,14 @@
       ($measure (sf 22))))
   ($define! fib-fast (cost-steps (measure-cost fib-fast-m)))
   ($define! fib-fast-value (measure-value fib-fast-m))
+  ($define! fib-auto
+    ($hot (n)
+      ($if (< n 2) n (+ (fib-auto (- n 1)) (fib-auto (- n 2))))))
+  ($define! fib-auto-warm
+    (list (fib-auto 1) (fib-auto 1) (fib-auto 2)))
+  ($define! fib-auto-m ($measure (fib-auto 22)))
+  ($define! fib-auto-steps (cost-steps (measure-cost fib-auto-m)))
+  ($define! fib-auto-value (measure-value fib-auto-m))
 
   ($define! build
     ($lambda (i)
@@ -50,4 +58,8 @@
       (and? (< lookup-fast 42000) (< (* lookup-fast 10) lookup-plain)))
     (list ($quote lookup-results)
       (and? (equal? (measure-value lookup-plain-m) #f)
-            (equal? (measure-value lookup-fast-m) #f)))))
+            (equal? (measure-value lookup-fast-m) #f)))
+    (list ($quote fib-auto-values)
+      (and? (equal? fib-auto-value 17711) (equal? fib-auto-warm (list 1 1 1))))
+    (list ($quote fib-auto-budget)
+      (and? (< fib-auto-steps 210000) (< (* fib-auto-steps 10) fib-plain)))))

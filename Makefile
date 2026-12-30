@@ -14,16 +14,22 @@ test: build
 conformance: build
 	bin/vau conformance
 
+REPS ?= 5
+
 bench: build
 	bin/vau test bench
 	@echo "bench/fib.fast.vau (plain fast):"
 	@bin/vau bench/fib.fast.vau
+	@echo "bench/fib.auto.vau (automatic hot path):"
+	@bin/vau bench/fib.auto.vau
 	@echo "bench/fib.seed.vau (seed steps):"
 	@bin/vau --seed --count bench/fib.seed.vau
 	@echo "bench/lookup.fast.vau (plain fast):"
 	@bin/vau bench/lookup.fast.vau
 	@echo "bench/lookup.seed.vau (seed steps):"
 	@bin/vau --seed --count bench/lookup.seed.vau
+	@echo "wall clock (min/median seconds, REPS=$(REPS)):"
+	@bin/vau bench-wall $(REPS)
 
 PREFIX ?= $(HOME)/.local
 
@@ -45,4 +51,10 @@ changes: build
 	git fast-import --quiet --done < build/changes/stream
 	@git for-each-ref --format='%(objectname:short) %(refname)' refs/vau/$(FILE)
 
-.PHONY: build test conformance bench install changes
+bench-wall: build
+	bin/vau bench-wall $(REPS)
+
+self-query: build
+	bin/vau --steps=40000000000 examples/self-query.vau
+
+.PHONY: build test conformance bench bench-wall self-query install changes
