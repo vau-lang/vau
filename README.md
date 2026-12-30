@@ -1,54 +1,65 @@
 # vau
 
-vau is a small Kernel (R-1RK) language: a tiny evaluator written in itself,
-with a derived fast path. One Go host (`bin/vau`) runs the evaluator and the
-source it loads. It follows Kernel/Vau and Kraken.
+vau is a self-hosted kernel (r-1rk) language. the evaluator is written in the
+same kernel it evaluates. the go host boots it.
 
-## What it is
+boot works like this: the go host reads forms and runs the evaluator on a small
+seed evaluator, just enough to load the kernel. after that, the core library,
+the other libraries and programs run on the vau evaluator. the go host supplies
+primitives, io, the reader/printer, gc and the sealed fast door; it does not run
+the evaluator in normal use.
 
-- **Small core.** Operatives and applicatives, lexical and dynamic
-  environments, continuations and dynamic extents, keyed variables,
-  encapsulation, guards, `$let`/`$letrec`, and cycle-safe lists. The core is
-  written in Kernel, and R-1RK conformance is a checked gate.
-- **Derived fast path.** Pure functions are specialized from source and run
-  through a sealed Go door. Unknown reads, changed bindings, effects, mutable
-  arguments, non-primary values and errors fall back to plain evaluation.
-- **Partial evaluation.** Guards can be left unknown, with read sets, shared
-  stillness checks and open-code answers. Language layers and type systems are
-  ordinary vau fexprs over the core.
-- **One semantic authority.** The Go host supplies the primitive floor, I/O
-  and the fast door. The Go evaluator is only a bootstrap and measurement
-  oracle.
+`--seed` runs the go evaluator alone as the bootstrap check and measurement
+oracle. core conformance runs through the vau evaluator.
 
-## Run
+the core has operatives, applicatives, lexical and dynamic environments,
+continuations, dynamic extents, keyed variables, encapsulation, guards,
+`$let`/`$letrec`, and cycle-safe lists. r-1rk conformance is part of the test
+gate.
+
+pure functions specialize from source and run through a sealed go door.
+unknown reads, changed bindings, effects, mutable arguments, non-primary values
+and errors fall back to plain eval.
+
+partial evaluation leaves unknown guards open, tracks read sets, shares
+stillness checks, and returns open code. types and language layers are ordinary
+vau fexprs over the core.
+
+## run
 
 ```
-make                 # build bin/vau
+make
 bin/vau eval '(+ 1 2)'
-bin/vau FILE         # a program with the core manifest
-bin/vau test         # core suites in test/
-make test            # go vet + go test + bin/vau test
-make conformance     # R-1RK records
-make bench           # deterministic steps + wall-clock report
-make self-query      # heavy query example, outside the default suite
+bin/vau FILE
+bin/vau test
+make test
+make conformance
+make bench
+make self-query
 ```
 
-The core suites, Go tests, conformance records and benchmark gates pass.
-Benchmark steps are deterministic; wall times are local and not gates. Heavy
-research checks stay outside the default suite, and the conformance suite is
-not formally certified.
+core suites, go tests, conformance records and bench gates pass. bench steps
+are deterministic; wall times are local. heavy research checks stay outside
+the default suite. conformance is not formally certified.
 
-## Next steps
+## next steps
 
-- [ ] Type systems and DSLs as ordinary open vau fexprs over the core: types
-      are set-valued guards, not a separate checker. Subtyping is guard
-      containment (`guard-within?`); a layer attaches, propagates and refines
-      its guards, and partial evaluation erases settled checks while leaving
-      open ones as runtime guards.
-- [ ] Consolidate tensor, autodiff and ML layers: shared operations, shape
-      checks, host-backed storage, compiled training steps, and benchmarks.
-- [ ] Lazy/on-demand pure primitive opening plus a one-time definition index:
-      `open-pure-primitives!` eagerly guard-checks every primitive; lazy
-      opening should cut typical startup, with purity-proof caching as the
-      next lever.
-- [ ] Sweep stray and unloaded bits, unused helpers and old stage code.
+- [ ] type systems and dsls as open fexprs. types are set-valued guards;
+      subtyping is `guard-within?`. a layer attaches, propagates and refines
+      guards; partial evaluation erases settled checks and leaves open ones as
+      runtime guards.
+- [ ] consolidate tensor, autodiff and ml: shared ops, shape checks,
+      host-backed storage, compiled training steps, benchmarks.
+- [ ] lazy/on-demand pure primitive opening plus a one-time definition index.
+      `open-pure-primitives!` opens every primitive up front; lazy opening
+      should cut typical startup, then purity-proof caching.
+- [ ] sweep stray and unloaded bits, unused helpers and old stage code.
+
+## open notes
+
+- guards have the sets and `guard-within?`; query has primitive types, narrowing
+  and open-code answers. no small typed layer yet.
+- the tensor layer has shared ops. diff and learn still duplicate some. host
+  storage, compiled training steps and benchmarks are open.
+- the fib fast benchmark is about 15s locally, mostly eager opening.
+- the apps moved to their own repos.
