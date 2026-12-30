@@ -2,7 +2,6 @@ package main
 
 import (
 	"os"
-	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
@@ -201,44 +200,6 @@ func keyName(seq string, last byte) string {
 	return name
 }
 
-// screen is a full-window program's terminal.
-type screen struct {
-	keys    <-chan string
-	resized chan os.Signal
-	stop    chan os.Signal
-	restore func()
-	shown   string // what was painted last
-	undo    string // turns off the modes asked for
-}
-
-func openScreen() *screen {
-	s := &screen{resized: make(chan os.Signal, 1), stop: make(chan os.Signal, 1)}
-	signal.Notify(s.resized, syscall.SIGWINCH)
-	signal.Notify(s.stop, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	s.restore = rawMode()
-	os.Stdout.WriteString("\x1b[?1049h\x1b[?25l")
-	s.keys = readKeys()
-	return s
-}
-
-// paint draws the whole screen at once, so that it does not flicker.
-func (s *screen) paint(text string) {
-	if text != s.shown {
-		os.Stdout.WriteString("\x1b[?2026h\x1b[?25l\x1b[H\x1b[2J" + text + "\x1b[?2026l")
-	}
-	s.shown = text
-}
-
-// ask turns on terminal modes, and undoes them when the screen closes.
-func (s *screen) ask(on, off string) {
-	os.Stdout.WriteString(on)
-	s.undo = off
-}
-func (s *screen) close() {
-	os.Stdout.WriteString(s.undo + "\x1b[?25h\x1b[?1049l")
-	s.restore()
-}
-
 func clipText(s string, cols int) string {
 	if cols <= 0 {
 		return ""
@@ -247,18 +208,4 @@ func clipText(s string, cols int) string {
 		return string(r[:cols])
 	}
 	return s
-}
-func fitText(s string, cols int) string {
-	s = clipText(s, cols)
-	return s + strings.Repeat(" ", max(0, cols-utf8.RuneCountInString(s)))
-}
-func ruleText(cols int) string { return strings.Repeat("─", max(0, cols)) }
-
-// paneLines fits each line of text to cols.
-func paneLines(text string, cols int) []string {
-	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
-	for i := range lines {
-		lines[i] = fitText(lines[i], cols)
-	}
-	return lines
 }

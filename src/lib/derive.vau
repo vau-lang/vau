@@ -12,7 +12,7 @@
 
   ; ---- derived primitives and library, from their source ----------------
   ; A pure primitive is its entry in %prim-list (self.vau); a library name is
-  ; its text in core-self.vau.  Nothing here maps a vau name to a Go name.
+  ; its text in core-self.vau.
   ($define! %dv-self-cell (list #f))
   ($define! %dv-core-cell (list #f))
   ($define! %dv-prim-cell (list #f))

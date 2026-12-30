@@ -15,11 +15,13 @@ import (
 const usage = `vau
 
 usage: vau [options] FILE...    run programs
+       vau root                 print the folder that holds vau.vau
        vau test [NAME...]       run the suites in test/, or the named ones
        vau conformance          check the R-1RK gates (--write renews the records)
        vau merge BASE OURS THEIRS [NAME]
                                 join two versions of a .vau file by definition, into OURS;
                                 git merges with it, once make has run
+       vau bench-wall [REPS]    run the wall-clock benchmark
 
 the shared session, started when needed:
        vau eval SOURCE          evaluate in it
@@ -28,7 +30,7 @@ the shared session, started when needed:
 
 options:
   --no-core     run without the vau.vau manifest
-  --steps=N     set the evaluator step budget (default 500000000; Infinity for none)
+  --steps N     set the evaluator step budget (default 500000000; Infinity for none)
   --out FILE    write the last result string raw to FILE
   --raw         write the last result string raw to stdout
   --count       write the step count to stderr
@@ -179,12 +181,6 @@ func loadFiles(root string, files []string, w *world) *world {
 	return w
 }
 
-// loadCore loads only the language manifest.
-func loadCore(root string) *world {
-	w := newWorld(root)
-	return loadFiles(root, manifest(root), w)
-}
-
 // loadAll loads the language manifest.
 func loadAll(root string) *world {
 	w := newWorld(root)
@@ -202,14 +198,14 @@ func parseArgs(args []string) options {
 	stepsGiven := false
 	for i := 0; i < len(args); i++ {
 		name, val, inline := strings.Cut(args[i], "=")
-		value := func() string {
+		value := func(what string) string {
 			if !inline {
 				if i++; i < len(args) {
 					val = args[i]
 				}
 			}
 			if val == "" {
-				exit(2, "vau: "+name+" needs FILE")
+				exit(2, "vau: "+name+" needs "+what)
 			}
 			return val
 		}
@@ -231,22 +227,28 @@ func parseArgs(args []string) options {
 			o.wall = true
 		case "--steps":
 			stepsGiven = true
-			n, err := strconv.ParseFloat(val, 64)
-			if err != nil {
-				exit(2, "vau: --steps needs a number")
+			n, err := strconv.ParseFloat(value("a number"), 64)
+			if err != nil || math.IsNaN(n) || n < 0 {
+				exit(2, "vau: --steps needs a non-negative number")
 			}
 			if n < math.MaxInt64 {
 				stepLimit = int64(n)
 			}
 		case "--out":
-			o.out = value()
+			o.out = value("FILE")
 		case "--load":
-			o.load = append(o.load, value())
+			o.load = append(o.load, value("FILE"))
 		case "--public":
-			o.public = append(o.public, value())
+			o.public = append(o.public, value("FILE"))
 		default:
+			if strings.HasPrefix(args[i], "-") && args[i] != "-" {
+				exit(2, "vau: unknown option "+args[i])
+			}
 			o.files = append(o.files, args[i])
 		}
+	}
+	if o.seed && (len(o.load) > 0 || len(o.public) > 0) {
+		exit(2, "vau: --seed cannot be combined with --load or --public")
 	}
 	// The largest suite takes about 110M steps.  Without a limit, a loop spins forever.
 	if !o.self && !stepsGiven {

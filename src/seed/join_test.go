@@ -32,6 +32,9 @@ func TestCutIsPieces(t *testing.T) {
 	if _, ok := cutText("($define! a (foo\n($define! b 2)\n"); ok {
 		t.Error("cut a form that is not closed")
 	}
+	if _, ok := cutText("($define!"); ok {
+		t.Error("cut an unfinished $define!")
+	}
 }
 
 // Forms of one name keep apart when the count of them moves.

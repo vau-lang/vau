@@ -108,7 +108,7 @@ func TestDoorMutableTerm(t *testing.T) {
 		t.Fatalf("first: %s", got)
 	}
 	root := term.(*Pair)
-	body := root.cdr.(*Pair)         // (() (list 1))
+	body := root.cdr.(*Pair) // (() (list 1))
 	body.cdr.(*Pair).car.(*Pair).cdr.(*Pair).car = Int(2)
 	if got := print(d.run(term, Nil)); got != "(#t (2))" {
 		t.Fatalf("mutated term: %s", got)

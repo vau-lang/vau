@@ -1279,7 +1279,8 @@
       ($if (%valid-file-name? name) #inert (%fail))
       ($let ((text (%file-get name)))
         ($if (eq? text #f) (%fail)
-          (%make-port ($quote in) name text #t #f))))))
+          (%make-port ($quote in) name
+            (string->immutable-string text) #t #f))))))
 ($define! %current-in-tools (make-keyed-dynamic-variable))
 ($define! %current-in-bind (car %current-in-tools))
 ; Close the port, then let control go on to where it was going (7.2.5).
@@ -1370,13 +1371,14 @@
       (%fail))))
 ($define! %file-set!
   ($lambda (name text)
-    (($lambda (hit)
-       ($if (eq? hit #f)
-         (set-car! %files (cons (cons name text) (car %files)))
-         (set-cdr! hit text)))
-     (%file-find name (car %files)))
-    (%seed-file-write name text)
-    #inert))
+    ($let ((text (string->immutable-string text)))
+      (($lambda (hit)
+         ($if (eq? hit #f)
+           (set-car! %files (cons (cons name text) (car %files)))
+           (set-cdr! hit text)))
+       (%file-find name (car %files)))
+      (%seed-file-write name text)
+      #inert)))
 ($define! %port-text-cell
   ($lambda (p) (caddr (%port-open p))))
 ($define! %port-text

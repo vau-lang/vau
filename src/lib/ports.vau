@@ -73,7 +73,7 @@
           ($let ((bytes (car (%port-text-cell p))))
             ($let ((n (length bytes)))
               ($let ((bv (make-bytevector n 0)))
-                (%list-to-bv bytes bv 0))))
+                (%list-to-bv (reverse bytes) bv 0))))
           (%fail))
         (%fail))
       (%fail))))
@@ -133,12 +133,12 @@
 ($define! eof-object? ($lambda xs (%all? %eof1? xs)))
 ($define! eof-object ($lambda () %eof))
 ($define! %bv-to-list-go
-  ($lambda (bv i acc)
-    ($if (< i 0) acc
-      (%bv-to-list-go bv (- i 1) (cons (bytevector-u8-ref bv i) acc)))))
+  ($lambda (bv i stop acc)
+    ($if (< i stop) acc
+      (%bv-to-list-go bv (- i 1) stop (cons (bytevector-u8-ref bv i) acc)))))
 ($define! %bv-to-list
   ($lambda (bv i n acc)
-    (%bv-to-list-go bv (- n 1) acc)))
+    (%bv-to-list-go bv (- n 1) i acc)))
 ($define! %list-to-bv
   ($lambda (xs bv i)
     ($if (null? xs) bv
@@ -190,10 +190,13 @@
         ($let ((entry (%file-entry old)))
           ($if (eq? entry #f)
             (%raise-system-rename old new)
-            ($sequence
-              (set-car! %files (%file-remove old (car %files)))
-              (%file-set! new (cdr entry))
-              #inert)))
+            ($if (equal? old new)
+              #inert
+              ($sequence
+                (set-car! %files (%file-remove old (car %files)))
+                (%file-set! new (cdr entry))
+                (%seed-file-delete old)
+                #inert))))
         (%fail))
       (%fail))))
 ($define! file-write

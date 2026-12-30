@@ -31,11 +31,14 @@
 
   ($define! make-parameter
     ($lambda args
-      ($let* ((one (null? (cdr args)))
-              (name ($if one (%fresh-param-name) (car args)))
-              (value ($if one (car args) (cadr args))))
-        (list ($quote parameter) name
-              (cons value ()) (cons 0 ())))))
+      ($let ((k (length args)))
+        ($if (< k 1) (%bad)
+          ($if (> k 2) (%bad)
+            ($let* ((one (null? (cdr args)))
+                    (name ($if one (%fresh-param-name) (car args)))
+                    (value ($if one (car args) (cadr args))))
+              (list ($quote parameter) name
+                    (cons value ()) (cons 0 ()))))))))
 
   ($define! parameter-name
     ($lambda (p)
@@ -121,21 +124,32 @@
 
   ($define! dense
     ($lambda args
-      ($if (number? (car args))
-        ($let* ((in (car args))
-                (out ($if (null? (cdr args)) 1 (cadr args)))
-                (act ($if (null? (cddr args))
-                       ($quote identity)
-                       (caddr args)))
-                (w (parameter-or-new (%start-matrix out in)))
-                (b (parameter-or-new (%zeros-list out))))
-          (list ($quote dense) w b act))
-        ($let* ((w (parameter-or-new (car args)))
-                (b (parameter-or-new (cadr args)))
-                (act ($if (null? (cddr args))
-                       ($quote identity)
-                       (caddr args))))
-          (list ($quote dense) w b act)))))
+      ($let ((k (length args)))
+        ($if (< k 1) (%bad)
+          ($if (> k 3) (%bad)
+            ($if (number? (car args))
+              ($let ((in (car args))
+                     (out ($if (null? (cdr args)) 1 (cadr args))))
+                ($if (exact-integer? in)
+                  ($if (>= in 0)
+                    ($if (exact-integer? out)
+                      ($if (>= out 0)
+                        ($let* ((act ($if (null? (cddr args))
+                                     ($quote identity)
+                                     (caddr args)))
+                                (w (parameter-or-new (%start-matrix out in)))
+                                (b (parameter-or-new (%zeros-list out))))
+                          (list ($quote dense) w b act))
+                        (%bad))
+                      (%bad))
+                    (%bad))
+                  (%bad)))
+              ($let* ((w (parameter-or-new (car args)))
+                      (b (parameter-or-new (cadr args)))
+                      (act ($if (null? (cddr args))
+                             ($quote identity)
+                             (caddr args))))
+                (list ($quote dense) w b act))))))))
 
   ($define! sequential
     ($lambda (layers)
@@ -259,24 +273,28 @@
 
   ($define! network-grad!
     ($lambda args
-      ($let* ((net (car args))
-              (x (cadr args))
-              (target (caddr args))
-              (loss-op (%resolve-loss
-                         ($if (null? (cdddr args))
-                           ($quote mse)
-                           (cadddr args))))
-              (params (network-params net))
-              (x-sym ($quote %ml-x))
-              (y-sym ($quote %ml-y))
-              (forward-form (layer-form net x-sym))
-              (loss-form (list loss-op forward-form y-sym))
-              (bindings (%make-bindings params x target))
-              (r (reverse-run loss-form bindings))
-              (grads (reverse-grads r)))
-        ($sequence
-          (%assign-grads params grads)
-          r))))
+      ($if (< (length args) 3)
+        (%bad)
+        ($if (> (length args) 4)
+          (%bad)
+          ($let* ((net (car args))
+                  (x (cadr args))
+                  (target (caddr args))
+                  (loss-op (%resolve-loss
+                             ($if (null? (cdddr args))
+                               ($quote mse)
+                               (cadddr args))))
+                  (params (network-params net))
+                  (x-sym ($quote %ml-x))
+                  (y-sym ($quote %ml-y))
+                  (forward-form (layer-form net x-sym))
+                  (loss-form (list loss-op forward-form y-sym))
+                  (bindings (%make-bindings params x target))
+                  (r (reverse-run loss-form bindings))
+                  (grads (reverse-grads r)))
+            ($sequence
+              (%assign-grads params grads)
+              r))))))
 
   ; ---- optimizer ----
 
@@ -307,19 +325,21 @@
 
   ($define! train-step!
     ($lambda args
-      ($let* ((net (list-ref args 0))
-              (x (list-ref args 1))
-              (target (list-ref args 2))
-              (lr (list-ref args 3))
-              (loss-op ($if (> (length args) 4)
-                         (list-ref args 4)
-                         ($quote mse)))
-              (ps (network-params net)))
-        ($sequence
-          (zero-grad! ps)
-          (network-grad! net x target loss-op)
-          (sgd-step! ps lr)
-          #inert))))
+      ($if (< (length args) 4)
+        (%bad)
+        ($let* ((net (list-ref args 0))
+                (x (list-ref args 1))
+                (target (list-ref args 2))
+                (lr (list-ref args 3))
+                (loss-op ($if (> (length args) 4)
+                           (list-ref args 4)
+                           ($quote mse)))
+                (ps (network-params net)))
+          ($sequence
+            (zero-grad! ps)
+            (network-grad! net x target loss-op)
+            (sgd-step! ps lr)
+            #inert)))))
 
   ($define! %train-over
     ($lambda (net xs ys lr loss-op)
@@ -341,7 +361,13 @@
               (loss-op ($if (> (length args) 5)
                          (list-ref args 5)
                          ($quote mse))))
-        ($if (= epochs 0) net
-          ($sequence
-            (%train-over net xs ys lr loss-op)
-            (train net xs ys (- epochs 1) lr loss-op)))))))
+        ($if (exact-integer? epochs)
+          ($if (>= epochs 0)
+            ($if (number? lr)
+              ($if (= epochs 0) net
+                ($sequence
+                  (%train-over net xs ys lr loss-op)
+                  (train net xs ys (- epochs 1) lr loss-op)))
+              (%bad))
+            (%bad))
+          (%bad))))))

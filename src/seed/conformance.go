@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 )
 
@@ -236,7 +235,7 @@ func (g *gates) matrix() {
 	for _, r := range rows {
 		out = append(out, fmt.Sprintf("| %s | %s | %s | `%s` | %s |", r.module, cell(r.name), yes(r.required), r.status, cell(r.result)))
 		records = append(records, row("result", r.name, r.module, r.required, intern(r.status), r.result))
-		if i := slices.IndexFunc(modules, func(m module) bool { return m.id == r.module }); modules[i].required && r.status != "ok" {
+		if r.required && r.status != "ok" {
 			g.complain("required binding %s (%s): %s %s", r.name, r.module, r.status, r.result)
 		}
 	}
@@ -254,7 +253,7 @@ func conformanceMain(args []string) {
 	root := findRoot()
 	g := &gates{dir: filepath.Join(root, "test", "conformance"), write: write}
 	if p := attempt(func() {
-		g.w = loadCore(root)
+		g.w = loadAll(root)
 		g.matrix()
 		g.klisp()
 	}); p != nil {

@@ -78,8 +78,8 @@ func newSession(root, socket string) *session {
 	return &session{root: root, socket: socket, started: time.Now()}
 }
 
-// boot loads the manifest and the prelude.  If a file fails, the session keeps
-// what it had.
+// boot loads the manifest and an optional prelude.  If a file fails, the
+// session keeps what it had.
 func (s *session) boot() *Problem {
 	old := map[*Sym]Value{}
 	for _, sym := range symtab {

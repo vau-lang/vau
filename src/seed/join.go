@@ -119,7 +119,11 @@ func cutText(s string) (out []piece, ok bool) {
 			if s[at] == '(' {
 				to := wordEnd(at + 1)
 				if name = s[at+1 : to]; name == "$define!" {
-					if from := gapEnd(to); s[from] == '(' {
+					from := gapEnd(to)
+					if from == n {
+						fail("unfinished $define!")
+					}
+					if s[from] == '(' {
 						name = s[from:formEnd(from)]
 					} else {
 						name = s[from:wordEnd(from)]

@@ -196,5 +196,3 @@ func TestTowerDepth2(t *testing.T) {
 	t.Logf("depth-2 probes: sealed-ground %d rows, bindings %d/%d, smoke %d/%d",
 		len(rowList), bound, total, limit, len(probes))
 }
-
-

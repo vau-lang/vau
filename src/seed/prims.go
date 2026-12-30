@@ -804,7 +804,10 @@ func definePrimitiveNumbers() {
 		if !isNumber(v) {
 			fail("real->inexact")
 		}
-		return v
+		if isInexact(v) {
+			return v
+		}
+		return inexact(float(v))
 	})
 	arity(3, "%num-make-inexact", "shape: make-inexact", func(a []Value) Value {
 		if !all(a, func(v Value) bool { return isNumber(v) && v != Value(Undefined) }) {
