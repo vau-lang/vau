@@ -40,7 +40,11 @@ not formally certified.
 
 ## Next steps
 
-- [ ] Type systems and DSLs as ordinary open vau fexprs over the core.
+- [ ] Type systems and DSLs as ordinary open vau fexprs over the core: types
+      are set-valued guards, not a separate checker. Subtyping is guard
+      containment (`guard-within?`); a layer attaches, propagates and refines
+      its guards, and partial evaluation erases settled checks while leaving
+      open ones as runtime guards.
 - [ ] Consolidate tensor, autodiff and ML layers: shared operations, shape
       checks, host-backed storage, compiled training steps, and benchmarks.
 - [ ] Lazy/on-demand pure primitive opening plus a one-time definition index:
