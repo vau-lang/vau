@@ -9,7 +9,8 @@
 ($define! %nothing (list ($quote nothing)))
 ($define! %value
   ($lambda (name env)
-    ($if (eval (list $binds? env name) env) (eval name env) %nothing)))
+    ($let ((cell (%seed-env-find env name)))
+      ($if (null? cell) %nothing (cdr cell)))))
 
 ($define! %same-numbers?
   ($lambda (a b)

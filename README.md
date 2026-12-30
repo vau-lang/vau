@@ -94,9 +94,7 @@ remain part of `make test` and `make conformance`.
 parts unknown (~650M steps; `make self-query` or
 `bin/vau --steps=40000000000 examples/self-query.vau`, kept out of the default
 suite). Core `test/query.vau` covers reads, `still?`, loops, branches and
-effects; query-still? shares the read-row check from `reads.vau`. Vocabulary is
-frozen: query answers with a value or sealed **open-code**, peval with a
-**residual**; neither wraps the other.
+effects; query-still? shares the read-row check from `reads.vau`.
 
 Heavy research checks remain outside core scope with their step budgets:
 `effects.vau` ~40B (`--steps=40000000000`), `check.vau` ~90B
@@ -111,8 +109,8 @@ memo keys and residual terms are frozen against caller mutation.
 - [x] Automatic bounded `$hot` call-shape specialization; wall-clock table;
       per-world door state/cache hardening; full core manifest at tower depth 2
       with sealed-ground, 210/210 bindings and budgeted conformance subset.
-- [x] Query/peval vocabulary frozen (open-code vs residual); shared stillness
-      rows; mutable term cache hardening; heavy checks budgeted out of core.
+- [x] Shared stillness rows between `query` and `reads.vau`; mutable term
+      cache hardening; heavy checks budgeted out of core.
 - [ ] Type systems and DSLs as ordinary open vau fexprs over this core.
 
 ## Layout
