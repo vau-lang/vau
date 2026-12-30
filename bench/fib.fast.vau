@@ -1,0 +1,15 @@
+; fib 22, plain $open against the derived fast path (steps, result).
+($let ()
+  (open-pure-primitives!)
+  (open-library! ($quote cadr))
+  ($define! fib
+    ($open (n)
+      ($if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))))
+  ($define! a (steps))
+  ($define! p (fib 22))
+  ($define! b (steps))
+  ($define! sf (specialize fib (list unknown-arg)))
+  ($define! c (steps))
+  ($define! q (sf 22))
+  ($define! d (steps))
+  (list p q (- b a) (- d c)))

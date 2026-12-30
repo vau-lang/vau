@@ -1,0 +1,5 @@
+; fib 22 on the Go seed alone (run: bin/vau --seed --count bench/fib.seed.vau).
+($define! fib
+  (%lambda-op (n)
+    ($if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))))
+(fib 22)

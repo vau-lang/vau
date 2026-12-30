@@ -1,0 +1,109 @@
+; query.vau test: core Shutt query over a world, its read set and loops.
+($let ()
+  ($define! all-true?
+    ($lambda (xs) ($if (null? xs) #t ($if (eq? (car xs) #t) (all-true? (cdr xs)) #f))))
+
+  ; ---- what an answer rests on ---------------------------------------------
+  ($define! w
+    (world
+      ($define! seed 2)
+      ($define! f ($lambda (x) (+ x seed)))
+      ($define! g ($vau #ignore e (eval ($quote noise) e)))
+      ($define! noise 5)))
+  ($define! ask
+    ($lambda (x)
+      ($let* ((r (: (with w ($quote (b))) x))
+              (names (query-reads)))
+        (list x (code-text r) names r))))
+  ($define! f-row (ask ($quote (f b))))
+  ($define! g-row (ask ($quote (cons b (g)))))
+  ($define! stills
+    ($lambda () (map ($lambda (row) (query-still? (cadddr row))) (list f-row g-row))))
+  ($define! child-check
+    ($let ((child (make-environment (code-env w))))
+      ($let ((a (eval ($quote (g)) child)))
+        (eval ($quote ($define! noise 99)) child)
+        (list a (eval ($quote (g)) child)))))
+  ($define! first (stills))
+  ($define! after-other
+    ($sequence (eval ($quote ($define! other 1)) (code-env w)) (stills)))
+  ($define! after-noise
+    ($sequence (eval ($quote ($define! noise 6)) (code-env w)) (stills)))
+  ($define! after-seed
+    ($sequence (eval ($quote ($define! seed 3)) (code-env w)) (stills)))
+
+  ; ---- loops met more than once --------------------------------------------
+  ($define! lw
+    (world
+      ($define! times ($lambda (k xs) ($if (null? xs) () (cons (* k (car xs)) (times k (cdr xs))))))
+      ($define! twice ($lambda (xs) (cons (times 2 xs) (times 3 xs))))
+      ($define! again ($lambda (xs) (cons (times 2 xs) (times 2 (cdr xs)))))
+      ($define! up ($lambda (n x) ($if (=? x 0) n (up (+ n 1) (- x 1)))))
+      ($define! ups ($lambda (x) (list (up 0 x) (up 5 x) (up x x))))
+      ($define! each ($lambda (f xs) ($if (null? xs) () (cons (f (car xs)) (each f (cdr xs))))))
+      ($define! adds ($lambda (n xs) (each ($lambda (x) (+ x n)) xs)))
+      ($define! two-adds ($lambda (n xs) (cons (adds n xs) (adds 1 xs))))
+      ($define! same ($lambda (x p) ($if (=? x 0) p (same (- x 1) p))))
+      ($define! back ($lambda (n) ($let ((p (list 1 2))) (list (eq? p (same n p)) p (same n p)))))
+      ($define! macro ($lambda (xs) (($vau (a b) e ($let ((t (eval a e))) ($if t t (eval b e)))) (null? xs) (pair? (cdr xs)))))))
+  ($define! real (code-env lw))
+  ($define! run
+    ($lambda (thunk)
+      (guard-dynamic-extent ()
+        ($lambda () (list ($quote ok) (thunk)))
+        (list (list error-continuation ($lambda (#ignore out) (apply out ($quote (error)))))))))
+  ($define! check
+    ($lambda (call . rows)
+      ($let ((r (: (with lw (map car (car rows))) call)))
+        (map ($lambda (row)
+               (equal? (run ($lambda () (run-open r row)))
+                       (run ($lambda () (eval (list $let (map ($lambda ((n v)) (list n (list $quote v))) row) call) real)))))
+          rows))))
+  ($define! xs ($quote (((xs ())) ((xs (1))) ((xs (1 2 3))) ((xs 5)))))
+  ($define! loop-rows
+    (list
+      (apply check (cons ($quote (twice xs)) xs))
+      (apply check (cons ($quote (again xs)) xs))
+      (apply check (cons ($quote (macro xs)) xs))
+      (check ($quote (ups n)) ($quote ((n 0))) ($quote ((n 3))))
+      (check ($quote (back n)) ($quote ((n 0))) ($quote ((n 3))))
+      (check ($quote (two-adds n xs)) ($quote ((n 4) (xs (1 2)))) ($quote ((n 4) (xs ()))))))
+
+  ; ---- a change in one branch ----------------------------------------------
+  ($define! aw
+    (world
+      ($define! branch ($lambda (g u) ($let ((p (list 1 2))) (g p) ($let ((a (car p))) ($if u (g 0) 0) (list a (car p))))))
+      ($define! rebind ($lambda (g u) ($let ((b 1)) ($let ((f ($lambda () b))) (g f)) ($define! b 2) (g 0))))))
+  ($define! make
+    ($lambda ()
+      ($let ((kept (list ())))
+        ($lambda (x)
+          ($let ((k (car kept)))
+            (set-car! kept x)
+            ($cond ((pair? k) (set-car! k 70)) ((applicative? k) (k)) (#t 0)))))))
+  ($define! branch-row
+    ($lambda (call u)
+      ($let ((r (: (with aw (list (list ($quote g) (some ($quote g) ($quote no-env))) ($quote u))) call)))
+        ($if (eq? (kind-of r) ($quote stopped)) (list ($quote stopped) (code-of r))
+          (equal? (run-open r (list (list ($quote g) (make)) (list ($quote u) u)))
+                  (eval (list $let (list (list ($quote g) (make)) (list ($quote u) u)) call) (code-env aw)))))))
+
+  (list
+    (list ($quote query-value)
+      (equal? (: (world ($define! seed 2) ($define! f ($lambda (x) (+ x seed)))) ($quote (f 3))) 5))
+    (list ($quote query-names)
+      (and? (member? ($quote seed) (caddr f-row))
+            (member? ($quote noise) (caddr g-row))
+            (equal? (caddr f-row) ($quote (seed + f)))
+            (equal? (cadr f-row) ($quote (+ b 2)))))
+    (list ($quote query-g-child) (equal? child-check ($quote (5 99))))
+    (list ($quote query-still-first) (equal? first ($quote (#t #t))))
+    (list ($quote query-still-other) (equal? after-other ($quote (#t #t))))
+    (list ($quote query-still-noise) (equal? after-noise ($quote (#t #f))))
+    (list ($quote query-still-seed) (equal? after-seed ($quote (#f #f))))
+    (list ($quote query-loops) (all-true? (apply append loop-rows)))
+    (list ($quote query-branch-true) (eq? (branch-row ($quote (branch g u)) #t) #t))
+    (list ($quote query-branch-false) (eq? (branch-row ($quote (branch g u)) #f) #t))
+    (list ($quote query-rebind-stops)
+      ($let ((r (branch-row ($quote (rebind g u)) #t)))
+        (and? (pair? r) (eq? (car r) ($quote stopped)))))))

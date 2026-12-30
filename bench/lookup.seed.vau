@@ -1,0 +1,19 @@
+; lookup 200 times in 47 rows on the Go seed alone
+; (run: bin/vau --seed --count bench/lookup.seed.vau).
+($define! build
+  (%lambda-op (i)
+    ($if (= i 47) ()
+      (cons (cons (string-append "k" (%num-number->string i))
+                  (cons (string-append "v" (%num-number->string i)) ()))
+        (build (+ i 1))))))
+($define! rows (build 0))
+($define! look
+  (%lambda-op (key rows)
+    ($if (null? rows) #f
+      ($if (string=? key (car (car rows))) (car (cdr (car rows)))
+        (look key (cdr rows))))))
+($define! repeat
+  (%lambda-op (n key rows)
+    ($if (= n 0) #f
+      (%let1 v (look key rows) (repeat (- n 1) key rows)))))
+(repeat 200 "k42" rows)

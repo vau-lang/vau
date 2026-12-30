@@ -1,0 +1,53 @@
+; bench.vau: the derived fast path stays inside its step budgets on fib 22
+; and lookup, and matches plain results.  bench/ has the same programs plus
+; their --seed baselines.
+($let ()
+  (open-pure-primitives!)
+  (open-library! ($quote cadr))
+  ($define! fib
+    ($open (n)
+      ($if (< n 2) n (+ (fib (- n 1)) (fib (- n 2))))))
+  ($define! fib-plain-m ($measure (fib 22)))
+  ($define! fib-plain (cost-steps (measure-cost fib-plain-m)))
+  ($define! fib-value (measure-value fib-plain-m))
+  ($define! fib-fast-m
+    ($let ((sf (specialize fib (list unknown-arg))))
+      ($measure (sf 22))))
+  ($define! fib-fast (cost-steps (measure-cost fib-fast-m)))
+  ($define! fib-fast-value (measure-value fib-fast-m))
+
+  ($define! build
+    ($lambda (i)
+      ($if (= i 47) ()
+        (cons (list (string->immutable-string (string-append "k" (number->string i)))
+                    (string->immutable-string (string-append "v" (number->string i))))
+          (build (+ i 1))))))
+  ($define! rows (copy-es-immutable (build 0)))
+  ($define! look
+    ($open (key rows)
+      ($cond ((null? rows) #f)
+             ((string=? key (car (car rows))) (cadr (car rows)))
+             (#t (look key (cdr rows))))))
+  ($define! repeat
+    ($open (n key rows)
+      ($if (= n 0) #f
+        ($sequence (look key rows) (repeat (- n 1) key rows)))))
+  ($define! look-value (look "k42" rows))
+  ($define! lookup-plain-m ($measure (repeat 200 "k42" rows)))
+  ($define! lookup-plain (cost-steps (measure-cost lookup-plain-m)))
+  ($define! lookup-fast-m
+    ($let ((sr (specialize repeat (list unknown-arg unknown-arg rows))))
+      ($measure (sr 200 "k42"))))
+  ($define! lookup-fast (cost-steps (measure-cost lookup-fast-m)))
+
+  (list
+    (list ($quote fib-values)
+      (and? (equal? fib-value 17711) (equal? fib-fast-value 17711)))
+    (list ($quote fib-budget)
+      (and? (< fib-fast 210000) (< (* fib-fast 10) fib-plain)))
+    (list ($quote lookup-value) (equal? look-value "v42"))
+    (list ($quote lookup-budget)
+      (and? (< lookup-fast 42000) (< (* lookup-fast 10) lookup-plain)))
+    (list ($quote lookup-results)
+      (and? (equal? (measure-value lookup-plain-m) #f)
+            (equal? (measure-value lookup-fast-m) #f)))))

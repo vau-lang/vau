@@ -13,37 +13,17 @@ import (
 
 const usage = `vau
 
-usage: vau                    launch the whole desk in Rex (editor, desk, shell)
-       vau [options] FILE...    run programs
+usage: vau [options] FILE...    run programs
        vau test [NAME...]       run the suites in test/, or the named ones
        vau conformance          check the R-1RK gates (--write renews the records)
+       vau merge BASE OURS THEIRS [NAME]
+                                join two versions of a .vau file by definition, into OURS;
+                                git merges with it, once make has run
 
 the shared session, started when needed:
        vau eval SOURCE          evaluate in it
        vau entry                a prompt on it
        vau status | reset | serve [--socket PATH | --stdio]
-
-on their own:
-       vau scene [--print]      play the demo timeline
-       vau trees [--print] [--fold] [--values] FILE
-                                draw a program beside its run, move by move
-       vau trees --calls FILE   list the run's calls, each with its number
-       vau trees --card N FILE  one call: arguments, definition, answer, calls made
-       vau trees --ask "" FILE  find a wrong call; it prints the line to run next
-       vau propose FILE OLD NEW [WHY]
-                                offer the person one change; FILE alone
-                                tells how it was answered, --drop FILE takes it back
-       vau keys [PLACE...]      what each key does, from src/ext/keys.vau
-       vau apacheta [LINE]      the desk and the shell on one line: ( runs vau, words look for
-                                panes, tasks, and changes; vau desk is its screen
-       vau merge BASE OURS THEIRS [NAME]
-                                join two versions of a .vau file by definition, into OURS;
-                                git merges with it, once make has run
-       vau model [NAME/ID]      the models that answer, on this machine or by an API; or
-                                choose the one that the actor asks
-       vau record               keep accepted changes under refs/vau; it runs by itself
-       vau flow                 flow actors, what they did, shots, and the clipboard
-       vau locus | editor       run vau-editor, the editor, which has its own repo
 
 options:
   --no-core     run without the vau.vau manifest
@@ -155,6 +135,7 @@ func newWorld(root string) *world {
 	w.ev = intern("ev").ground.(*Comb)
 	w.ground = intern("%ground").ground.(*Encap)
 	w.private = intern("%load-env").ground.(*Encap)
+	seedResetDoor(&Env{parent: w.env, allow: map[*Sym]bool{}})
 	// src/lib/modules.vau finds its files from here, whatever the working directory.
 	w.eval(list(intern("$define!"), intern("%vau-root"), constStr(root)), w.private)
 	return w

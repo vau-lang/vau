@@ -10,10 +10,14 @@ type Env struct {
 	parent *Env
 	others []*Env // further parents, searched after parent
 	ground bool
+	allow  map[*Sym]bool
 }
 
 func (e *Env) find(s *Sym) (Value, bool) {
 	for ; e != nil; e = e.parent {
+		if e.allow != nil && !e.allow[s] {
+			return nil, false
+		}
 		if e.ground {
 			if s.ground != nil {
 				return s.ground, true

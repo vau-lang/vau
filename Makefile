@@ -14,6 +14,17 @@ test: build
 conformance: build
 	bin/vau conformance
 
+bench: build
+	bin/vau test bench
+	@echo "bench/fib.fast.vau (plain fast):"
+	@bin/vau bench/fib.fast.vau
+	@echo "bench/fib.seed.vau (seed steps):"
+	@bin/vau --seed --count bench/fib.seed.vau
+	@echo "bench/lookup.fast.vau (plain fast):"
+	@bin/vau bench/lookup.fast.vau
+	@echo "bench/lookup.seed.vau (seed steps):"
+	@bin/vau --seed --count bench/lookup.seed.vau
+
 PREFIX ?= $(HOME)/.local
 
 install: build
@@ -34,4 +45,4 @@ changes: build
 	git fast-import --quiet --done < build/changes/stream
 	@git for-each-ref --format='%(objectname:short) %(refname)' refs/vau/$(FILE)
 
-.PHONY: build test conformance install changes
+.PHONY: build test conformance bench install changes

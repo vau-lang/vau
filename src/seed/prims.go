@@ -7,7 +7,9 @@ import (
 	"math/big"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unicode/utf8"
 )
@@ -162,6 +164,258 @@ func readText(path string) (string, error) {
 	return strings.ToValidUTF8(string(b), "\ufffd"), nil
 }
 
+// seedDoorEnv is the seed environment where self.vau was loaded.  The door in
+// %seed-run evaluates a derived pure term there; no seed name reaches a program.
+var seedDoorEnv *Env
+
+// seedResultOK says a value can cross the door: only data, never a seed
+// combiner, environment, encapsulation or continuation, alone or inside pairs.
+// Unknown host value types are refused by default.
+func seedResultOK(v Value) bool {
+	seen := map[*Pair]bool{}
+	n := 0
+	var ok func(Value) bool
+	ok = func(v Value) bool {
+		n++
+		if n > 100000 {
+			return false
+		}
+		switch x := v.(type) {
+		case *Pair:
+			if seen[x] {
+				return true
+			}
+			seen[x] = true
+			return ok(x.car) && ok(x.cdr)
+		case bool, Int, Flo, Char, *Sym, *Str, *big.Int, *big.Rat:
+			return true
+		case *Special:
+			return x == Nil || x == Inert || x == Ignore || x == ExactPosInf || x == ExactNegInf
+		default:
+			return false
+		}
+	}
+	return ok(v)
+}
+
+// seedTermStatic reports whether a term cannot change under mutation, so the
+// pointer-keyed compile cache is safe for it.  Mutable terms are keyed by
+// their current structure on every call instead.
+func seedTermStatic(v Value) bool {
+	seen := map[*Pair]bool{}
+	n := 0
+	var ok func(Value) bool
+	ok = func(v Value) bool {
+		n++
+		if n > 100000 {
+			return false
+		}
+		switch x := v.(type) {
+		case *Pair:
+			if !x.immutable || seen[x] {
+				return false
+			}
+			seen[x] = true
+			return ok(x.car) && ok(x.cdr)
+		case *Str:
+			return !x.mutable
+		default:
+			return true
+		}
+	}
+	return ok(v)
+}
+
+func seedRunCall(term, args Value) (res Value) {
+	base := len(stack)
+	defer func() {
+		if r := recover(); r != nil {
+			_, ok := r.(*Problem)
+			if !ok {
+				panic(r)
+			}
+			drop(base)
+			res = list(false)
+		}
+	}()
+	if !seedResultOK(args) {
+		return list(false)
+	}
+	c, ok := seedCompiled(term)
+	if !ok {
+		return list(false)
+	}
+	v := apply(c, args, &Env{})
+	if v == Value(NoPrimary) || v == Value(Undefined) || !seedResultOK(v) {
+		return list(false)
+	}
+	return list(true, v)
+}
+
+// seedCompiled caches the combiner a derived term evaluates to in the door.
+// The term is looked up by pair identity first, then by structural key, so a
+// template built once is compiled once and an equal fresh template still hits.
+// %seed-admit clears the cache because it replaces the door allowlist.
+type seedTermEntry struct{ comb *Comb }
+
+var (
+	seedCacheMu    sync.Mutex
+	seedCacheByPtr = map[*Pair]*seedTermEntry{}
+	seedCacheByKey = map[string]*seedTermEntry{}
+)
+
+const seedCacheMax = 512
+
+func seedTermKey(v Value) (string, bool) {
+	var b strings.Builder
+	seen := map[*Pair]bool{}
+	n := 0
+	var walk func(Value) bool
+	walk = func(x Value) bool {
+		n++
+		if n > 4096 {
+			return false
+		}
+		switch y := x.(type) {
+		case *Sym:
+			b.WriteString("s")
+			b.WriteString(y.name)
+			b.WriteByte(';')
+		case bool:
+			if y {
+				b.WriteString("b1;")
+			} else {
+				b.WriteString("b0;")
+			}
+		case Int:
+			b.WriteString("i")
+			b.WriteString(strconv.FormatInt(int64(y), 10))
+			b.WriteByte(';')
+		case Flo:
+			b.WriteString("f")
+			b.WriteString(strconv.FormatFloat(float64(y), 'g', -1, 64))
+			b.WriteByte(';')
+		case Char:
+			b.WriteString("c")
+			b.WriteString(strconv.FormatInt(int64(y), 10))
+			b.WriteByte(';')
+		case *big.Int:
+			b.WriteString("i")
+			b.WriteString(y.String())
+			b.WriteByte(';')
+		case *big.Rat:
+			b.WriteString("r")
+			b.WriteString(y.String())
+			b.WriteByte(';')
+		case *Str:
+			b.WriteString("q")
+			b.WriteString(strconv.Itoa(len(y.text)))
+			b.WriteByte(':')
+			b.WriteString(y.text)
+			b.WriteByte(';')
+		case *Pair:
+			if seen[y] {
+				return false
+			}
+			seen[y] = true
+			b.WriteString("(")
+			if !walk(y.car) {
+				return false
+			}
+			b.WriteByte('.')
+			if !walk(y.cdr) {
+				return false
+			}
+			b.WriteString(")")
+		case *Special:
+			switch y {
+			case Nil:
+				b.WriteString("n;")
+			case Inert:
+				b.WriteString("t;")
+			case Ignore:
+				b.WriteString("g;")
+			case ExactPosInf:
+				b.WriteString("i+inf;")
+			case ExactNegInf:
+				b.WriteString("i-inf;")
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+		return true
+	}
+	if !walk(v) {
+		return "", false
+	}
+	return b.String(), true
+}
+
+func seedCompiled(term Value) (*Comb, bool) {
+	seedCacheMu.Lock()
+	defer seedCacheMu.Unlock()
+	if seedDoorEnv == nil {
+		return nil, false
+	}
+	static := seedTermStatic(term)
+	if p, ok := term.(*Pair); ok && static {
+		if e, ok := seedCacheByPtr[p]; ok {
+			return e.comb, true
+		}
+	}
+	key, keyOK := "", false
+	if len(seedCacheByKey) > 0 {
+		key, keyOK = seedTermKey(term)
+		if keyOK {
+			if e, ok := seedCacheByKey[key]; ok {
+				return e.comb, true
+			}
+		}
+	}
+	door := &Env{parent: seedDoorEnv.parent, allow: seedDoorEnv.allow}
+	c, ok := eval(term, door).(*Comb)
+	if !ok {
+		return nil, false
+	}
+	if len(seedCacheByPtr) >= seedCacheMax || len(seedCacheByKey) >= seedCacheMax {
+		seedCacheByPtr = map[*Pair]*seedTermEntry{}
+		seedCacheByKey = map[string]*seedTermEntry{}
+	}
+	e := &seedTermEntry{comb: c}
+	if p, ok := term.(*Pair); ok && static {
+		seedCacheByPtr[p] = e
+	}
+	if !keyOK {
+		key, keyOK = seedTermKey(term)
+	}
+	if keyOK {
+		seedCacheByKey[key] = e
+	}
+	return c, true
+}
+
+func seedSetAllow(allow map[*Sym]bool) bool {
+	seedCacheMu.Lock()
+	defer seedCacheMu.Unlock()
+	if seedDoorEnv == nil {
+		return false
+	}
+	seedDoorEnv.allow = allow
+	seedCacheByPtr = map[*Pair]*seedTermEntry{}
+	seedCacheByKey = map[string]*seedTermEntry{}
+	return true
+}
+
+func seedResetDoor(env *Env) {
+	seedCacheMu.Lock()
+	seedDoorEnv = env
+	seedCacheByPtr = map[*Pair]*seedTermEntry{}
+	seedCacheByKey = map[string]*seedTermEntry{}
+	seedCacheMu.Unlock()
+}
+
 func makeGround() *Env {
 	for name, k := range map[string]kind{"$if": kIf, "$vau": kVau, "$define!": kDefine, "%lambda-op": kLambda, "%let1": kLet1} {
 		intern(name).ground = &Comb{kind: k}
@@ -312,6 +566,26 @@ func makeGround() *Env {
 			fail("file: " + fileError(err, path))
 		}
 		return true
+	})
+	arity(2, "%seed-run", "shape: %seed-run", func(a []Value) Value { return seedRunCall(a[0], a[1]) })
+	arity(1, "%seed-admit", "shape: %seed-admit", func(a []Value) Value {
+		if seedDoorEnv == nil {
+			return false
+		}
+		allow := map[*Sym]bool{}
+		for x := a[0]; x != Value(Nil); {
+			p, ok := x.(*Pair)
+			if !ok {
+				fail("shape: %seed-admit")
+			}
+			s, ok := p.car.(*Sym)
+			if !ok {
+				fail("shape: %seed-admit")
+			}
+			allow[s] = true
+			x = p.cdr
+		}
+		return seedSetAllow(allow)
 	})
 	arity(1, "%seed-file-delete", "shape: %seed-file-delete", func(a []Value) Value {
 		path := text("shape: %seed-file-delete", a[0]).text

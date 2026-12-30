@@ -1,0 +1,80 @@
+; The evaluator run on vau's own evaluator: src/kernel/self.vau, read from the
+; file (under the repo root) and not changed.  Nothing here says what $if, $vau,
+; a call, or a primitive of the program means; the file does.  What the Go seed
+; gives that file is in the table below.
+;
+;   (self-query rows forms term)  forms are run first, then %ev on term, in a
+;   child of that evaluator's ground where each (name value) of rows is bound.
+;
+; Heavy: loading self.vau this way takes a large step budget, e.g.
+;   bin/vau --steps=40000000000 examples/self-query.vau
+($let ()
+  ($define! forms
+    (call-with-input-file "src/kernel/self.vau"
+      ($lambda (p) ($letrec ((go ($lambda (acc) ($let ((x (read p))) ($if (eof-object? x) (reverse acc) (go (cons x acc))))))) (go ())))))
+  ($define! k known-combiner)
+  ($define! call ($lambda (f . args) (primitive f args ())))
+  ; An environment there is a sealed ((key . value) ... . parents).  The seed finds a name by an
+  ; index; here by looking, which gives the same cell.
+  ($define! find
+    ($lambda (rows key)
+      ($if (null? rows) ()
+        ($let ((row (part car rows))) ($if (eq? (part car row) key) row (find (part cdr rows) key))))))
+  ; The same for the file's own environments, which are all known.
+  ($define! find-known ($lambda (rows key) ($if (null? rows) () ($if (eq? (car (car rows)) key) (car rows) (find-known (cdr rows) key)))))
+  ($define! find-in
+    ($lambda (env key)
+      ($let* ((record (unsealed env)) (hit ($if (ours? env) (find (call car record) key) (find-known (car record) key))))
+        ($if (null? hit) (find-above (call cdr record) key) hit))))
+  ($define! find-above
+    ($lambda (envs key) ($if (null? envs) () ($let ((hit (find-in (call car envs) key))) ($if (null? hit) (find-above (call cdr envs) key) hit)))))
+  ($define! fold
+    ($lambda (f zero xs)
+      ($letrec ((go ($lambda (a xs) ($if (null? xs) a ($let ((x (call car xs))) (go (call f a x) (call cdr xs)))))))
+        ($cond ((null? xs) zero) (#t (go (call car xs) (call cdr xs)))))))
+  ($define! order (list (cons "=" =?) (cons "<" <?) (cons "<=" <=?) (cons ">" >?) (cons ">=" >=?)))
+  ($define! chain
+    ($lambda ((name xs) #ignore)
+      ($let ((a (call car xs)) (more (call cdr xs)))
+        ($if (null? (call cdr more)) (call (cdr (assoc name order)) a (call car more)) (give-up "a comparison of more than two")))))
+  ($define! table
+    (list
+      (cons ($quote %lambda-op) $lambda)
+      (cons ($quote %let1) query-let1)
+      (cons ($quote %seed-head) car)
+      (cons ($quote %seed-env-register!) (k ($lambda ((env) #ignore) env)))
+      (cons ($quote %seed-env-find) (k ($lambda ((env key) #ignore) (find-in env key))))
+      (cons ($quote %seed-env-bind!)
+        (k ($lambda ((env key value) #ignore)
+          ($let* ((record (unsealed env)) (hit (find (call car record) key)))
+            ($if (null? hit) (call set-car! record (call cons (call cons key value) (call car record))) (call set-cdr! hit value))))))
+      (cons ($quote %seed-throw) (k ($lambda ((p) #ignore) (throw! p))))
+      (cons ($quote %seed-try) (k ($lambda ((thunk) e) (try thunk e))))
+      (cons ($quote %number-sum-list) (k ($lambda ((xs) #ignore) (fold + 0 xs))))
+      (cons ($quote %number-mul-list) (k ($lambda ((xs) #ignore) (fold * 1 xs))))
+      (cons ($quote %number-cmp-chain) (k chain))
+      (cons ($quote <) <?)))
+  ; The names that core-self.vau gives the evaluator's own operatives.
+  ($define! named
+    (map ($lambda ((name op)) (list ($quote %env-bind!) ($quote %ground) (list $quote name) (list ($quote %make-primop) (list $quote op))))
+      ($quote (($lambda %lambda-op) ($sequence %sequence-op) ($cond %cond-op) ($let %let-op) ($let* %let*-op) ($letrec %letrec-op) ($and? %and?-op) ($or? %or?-op)))))
+  ($define! self-world (world-from (append forms named ($quote (($define! %user (%env-new (list %ground)))))) table))
+  (watch! self-world ($quote %apply-op))
+  ; Definitions of the program, there to stay.
+  ($define! self-define! ($lambda forms (add-to! self-world (map ($lambda (x) (list ($quote ev) (list $quote x) ($quote %user))) forms))))
+  ($define! self-query
+    ($lambda (rows forms term)
+      (peel! #t) (private! #t)
+      (: (with self-world (map ($lambda (r) (list (string->symbol (string-append "row " (symbol->string (car r)))) (cadr r))) rows))
+         (list ($quote %let1) ($quote env) ($quote (%env-new (list %user)))
+           (cons ($quote $sequence)
+             (append
+               (map ($lambda (r) (list ($quote %env-bind!) ($quote env) (list $quote (car r)) (string->symbol (string-append "row " (symbol->string (car r)))))) rows)
+               (map ($lambda (x) (list ($quote ev) (list $quote x) ($quote env))) (append forms (list term)))))))))
+  ($define! n (some ($quote n) ($quote exact)))
+  ($define! r (self-query (list (list ($quote n) n)) () ($quote (+ n 1))))
+  (list
+    (list ($quote self-query-open) (open-code? r))
+    (list ($quote self-query-code) (code-text r))
+    (list ($quote self-query-runs)
+      (equal? (run-open r (list (list ($quote n) 4))) 5))))

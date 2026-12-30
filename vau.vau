@@ -20,4 +20,5 @@
  "src/lib/diff.vau"
  "src/lib/learn.vau"
  "src/lib/ml.vau"
+ "src/lib/query.vau"
  "src/kernel/docs.vau")

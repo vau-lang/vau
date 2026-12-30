@@ -1,55 +1,85 @@
 # vau
 
-A bootstrapped implementation of the R-1RK Kernel programming language: one Go
-seed host (`bin/vau`) plus the vau source it loads. The evaluator itself is
-written in Kernel (`src/kernel/self.vau`, CPS, with operatives, applicatives,
-first-class continuations, dynamic-extent guards, keyed variables and
-encapsulation) and runs on the Go seed for reading, printing, numbers, I/O and
-garbage collection.
+A small Kernel (R-1RK) core with a derived fast path, in the lineage of
+Kernel/Vau and Kraken. One Go host (`bin/vau`) runs the vau evaluator
+(`src/kernel/self.vau`) and the source it loads.
 
-Core includes partial evaluation and stream fusion (`src/lib/guard.vau`,
-`reads.vau`, `open.vau`, `fusion.vau`, `peval.vau` — guards, read sets and
-`still?`, guarded residuals, `$open`/`$held`, online `specialize` with
-`unknown-arg`, and guarded list pipelines), exact tensors and automatic
-differentiation (`src/lib/tensor.vau`, `diff.vau`, `learn.vau`, `ml.vau`), and
-first-class actors (`src/lib/actors.vau` portable behaviors and
-`src/lib/strands.vau` actor records with wait, send and versions).
+## Concept
 
-The applications are out of core: apacheta (desk/shell/agent/garden) lives in
-`../apacheta`, the editor in `../estela`, the surface/span/render layer in
-`../brisa`, and the report typesetter in `../press`. Research prototypes live
-in `~/projects/vau/vau-research/prototypes/ext` (aeon, conformal, cut, matroid,
-rag).
+- **Tiny core.** Kernel/Vau calculi: operatives and applicatives, lexical and
+  dynamic environments, first-class continuations and dynamic extents, keyed
+  variables, encapsulation, guards, `$let`/`$letrec`, cycle-safe lists.
+  Written in Kernel itself; R-1RK conformance is a checked gate.
+- **Partial evaluation into a derived fast path.** `guard`, `reads`, `open`,
+  `fusion` and `peval` read `self.vau` / `core-self.vau` source; `specialize`
+  and `$held` specialize open pure functions and call shapes; the derived pure
+  terms are lowered to seed ops and run on the Go seed through a sealed door.
+  Any unknown read, changed binding, effect, non-primary or error falls back to
+  plain `self.vau` evaluation.
+- **One evaluator with parts unknown.** `src/lib/query.vau` is the Shutt
+  query: `(: world term)` with guards as unknowns, read sets and `still?`,
+  residuals and loop joining. `peval`'s residual `(term env guard awaits)` and
+  query's open-code are separate vocabularies with a documented boundary.
+- **Layers stay ordinary vau.** Language layers and type systems are open
+  fexprs over the core; partial evaluation erases or residualizes them. The
+  typed-layer direction is open work.
+
+The Go host supplies the reader/printer, numbers, strings, ports, GC, I/O and
+the fast door. `src/kernel/self.vau` is the semantic authority; `--seed` is
+kept as the bootstrap and measurement floor, not a second language.
 
 ## Run
 
 ```
-make            # build bin/vau
+make                 # build bin/vau
 bin/vau eval '(+ 1 2)'
-bin/vau FILE    # a program, core manifest only
-bin/vau test    # the core suites in test/
-make test       # go vet + go test + bin/vau test
-make conformance
-VAU_MANIFESTS=../apacheta/apps.vau bin/vau FILE   # extra modules
+bin/vau FILE         # a program with the core manifest
+bin/vau test         # core suites in test/
+make test            # go vet + go test + bin/vau test
+make conformance     # R-1RK records in test/conformance/
+make bench           # derived-fast vs plain vs --seed
 ```
 
-`bin/vau conformance` checks the R-1RK records in `test/conformance/`:
-the 210-binding behavioural smoke matrix (210/210 ok) and the klisp corpus
-baseline (2065/2441 checks pass; the rest are classified as klisp or optional
-extensions outside R-1RK). This is a checked smoke matrix and baseline, not a
-formally certified conformance suite.
+Current gates: **20/20** vau suites, Go tests, `make conformance` 210/210
+bindings and klisp 2065/2441 checks (failures classified as klisp or optional
+extensions outside R-1RK). Not a formally certified conformance suite.
+
+Bench steps are deterministic: `fib 22` plain 14,328,322 / derived-fast 184,701
+/ seed 114,626; lookup plain 4,314,601 / derived-fast 35,154 / seed 17,898.
+The fast path is derived from source, checked by `test/derive.vau` and
+`test/bench.vau`, with a sealed door (`test/sealed-ground.vau`).
+
+## Query notes
+
+`examples/self-query.vau` runs `self.vau` unchanged through a query world with
+parts unknown (~650M steps; use `--steps=40000000000`, kept out of the default
+suite). Core `test/query.vau` covers reads, `still?`, loops and branches.
+Heavier research checks (`effects.vau`, `check.vau`, RAG `show.vau`) remain
+outside core. RAG is optional behind an ext manifest.
+
+## Next steps
+
+- [x] Known-length lists in `specialize`; pure primitives and core helpers
+      derived from source; sealed Go door; deterministic benchmark gates.
+- [ ] Open pure islands of `self.vau` / `core-self.vau` at tower depth 2,
+      with effectful CPS regions on fallback.
+- [ ] Port the heavy query checks and settle cache/stillness edge cases for
+      mutable terms and arguments.
+- [ ] Type systems and DSLs as ordinary open vau fexprs over this core.
 
 ## Layout
 
-- `src/kernel/` — self-hosted evaluator, core forms, docs/prose.
+- `src/kernel/` — evaluator, core forms, docs/prose.
 - `src/lib/` — basics, reads, lists, vectors, ports, traces, cost, errors,
-  strands, actors, guards/peval/fusion, tensor/autodiff/learning, modules.
+  strands, actors, guards/peval/fusion, query, tensor/autodiff/learning,
+  modules.
 - `src/modules/` — lists, text, changes/git-changes.
 - `src/seed/` — Go host, conformance runner, merge driver, tests.
 - `vau.vau` — core manifest.
-- `test/` — vau suite files; `test/conformance/` — R-1RK inventory, probes,
-  baselines and klisp corpus.
-- `examples/` — small runnable programs.
+- `test/` — suites; `test/conformance/` — R-1RK records and klisp corpus.
+- `bench/`, `examples/` — runnable programs.
 
-No node, npm, or `package.json`: `make` builds the Go host and everything else
-is vau source.
+Apps live in sibling repos: `../apacheta` (desk/shell/agent/garden),
+`../estela` (editor), `../brisa` (surface/span/render), `../press` (report).
+Research prototypes live in `~/projects/vau/vau-research/prototypes/ext`.
+No node, npm, or `package.json`.

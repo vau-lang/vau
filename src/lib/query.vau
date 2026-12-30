@@ -1,0 +1,959 @@
+; query.vau -- one evaluator, run with parts unknown (Shutt's query).
+;
+;   (: a b)   Shutt's query (thesis 4.2.3): the meaning that a gives to b.
+;             a a RAG and a start  -> rag-parse, every answer (when rag.vau is loaded)
+;             a a world            -> the Kernel evaluator (R-1RK 3.3), below
+;
+; Known all through, a term has one answer, the one eval gives.  With parts unknown the
+; answer is code for what is left.  There is no other mode: specializing is this evaluator
+; with values unknown, and supercompiling is that, learning from each test and closing loops.
+;
+; An unknown is what it could be: a finite guard (src/lib/guard.vau) over the primitive
+; types, which partition all objects (3.5).  A partly known value is a plain pair with
+; unknowns in it.  This unknown is a sealed partial value, not open.vau's unknown-arg
+; (the sentinel argument of specialize).
+;
+; Laws kept, and where:
+;   an operand is data until its operator is known         3.3, Appendix C   %combination
+;   a cons is a new pair each time it is reached           4.6.3             %code of a pair
+;   an error stays an error, in its place                  1.3.3             %strict, %tidy
+;   a name means what its environment says                 3.2               %lookup
+;   a combiner not known may do anything it can reach      3.3, 4.9.1        %hand-over
+;
+; What can change.  A pair or an environment made here is ours until code outside can hold it.
+; While ours, a change is made at once, with an undo log.  Once it is out, changes are left in
+; the code, and after a call to something unknown what we knew of it is forgotten.  A
+; combiner is given the environment of its call even when wrapped, so it can rebind the
+; names there too.  To say that one does less, say so: (some g pure), (some g no-env).
+;
+; Taken as given, and written down by query-reads: what the world's names are bound to,
+; and what its own lists hold, stays the same.  query-still? asks whether the names do.
+; The core watch API (reads.vau) is separate: reads/still? work on a watch, while
+; query-reads/query-still? read the world and residual of the last query.
+;
+; The residual here is the sealed open-code (code reason real reads), independent
+; of peval.vau's residual (term env guard awaits): peval is offline guarded
+; specialization for residual-eval, query is online partial evaluation for
+; run-open.  A RAG grammar is an optional extension: (: grammar start) calls
+; rag-parse only when rag.vau is loaded through an ext manifest; core does not
+; load rag.
+;
+($provide! (: world world-from add-to! known-combiner run-combiner give-up query-let1 unsealed part ours? try throw! some with in-grammar open-code? kind-of code-env code-of code-text run-open
+            which query-reads query-still? evaluations primitive set-fuel! peel! private! watch!)
+
+  ($import! lists-module immutable-pair?)
+
+  ; ---- objects: sealed, so no program value can be mistaken for one -----------
+  ($define! (%seal-u unknown? %open-u) (make-encapsulation-type)) ; (id code types nots about)
+  ($define! (%seal-c closure? %open-c) (make-encapsulation-type)) ; (applicative? formals eformal body env real)
+  ($define! (%seal-n env? %open-n) (make-encapsulation-type))     ; (frame parent real)
+  ($define! (%seal-r open-code? %open-r) (make-encapsulation-type)) ; (code reason real reads)
+  ($define! (%seal-p prim? %open-p) (make-encapsulation-type))    ; (function), of the arguments and the environment
+  ($define! (%seal-e box? %open-e) (make-encapsulation-type))     ; (tag content home), a program's sealed object
+  ($define! stale ((car (make-encapsulation-type)) 0)) ; stands for a part that has to be read again
+
+  ($define! types ($quote (pair null symbol boolean exact real string applicative no-env pure operative other)))
+  ($define! anything (apply guard-cases types))
+  ; exact is a finite exact number, real any other number.  pure and no-env are applicatives
+  ; said to do less: only give an answer, or not use the names of the caller.
+  ($define! only ($lambda names (apply guard-cases (apply append (map ($lambda (n) ($cond ((eq? n ($quote number)) ($quote (exact real))) ((eq? n ($quote applicative)) ($quote (applicative no-env pure))) (#t (list n)))) names)))))
+  ($define! t-pair (only ($quote pair))) ($define! t-null (only ($quote null))) ($define! t-symbol (only ($quote symbol)))
+  ($define! t-exact (only ($quote exact))) ($define! t-real (only ($quote real))) ($define! t-string (only ($quote string)))
+  ($define! t-app (only ($quote applicative))) ($define! t-op (only ($quote operative))) ($define! t-other (only ($quote other)))
+  ($define! number-type (only ($quote number)))
+  ($define! truth-type (only ($quote boolean)))
+  ($define! type-of
+    ($lambda (v)
+      ($cond ((unknown? v) (caddr (%open-u v))) ((pair? v) t-pair) ((null? v) t-null)
+             ((symbol? v) t-symbol) ((boolean? v) truth-type)
+             ((number? v) ($if ($and? (exact? v) (finite? v)) t-exact t-real)) ((string? v) t-string)
+             ((closure? v) ($if (car (%open-c v)) t-app t-op)) ((prim? v) t-app)
+             ((applicative? v) t-app) ((operative? v) t-op)
+             (#t t-other))))
+
+  ; ---- state: one job, cells saved and put back around a branch ---------------
+  ($define! cell ($lambda (x) (list x)))
+  ($define! get car)
+  ($define! put! set-car!)
+  ($define! count (cell 0))      ; for names
+  ($define! fuel (cell 0))
+  ($define! full (cell 20000))
+  ($define! watch (cell ()))
+  ($define! private (cell #f))   ; the world's own cells are ours to change, for one query
+  ($define! peel (cell #f))      ; a call before any unknown test is not kept as a place to loop to
+  ($define! done-with (cell ())) ; the way out when something is not covered
+  ($define! noise (cell 0))      ; how many times code was left that may change anything
+  ($define! pins (cell ()))      ; frames whose names a residual function has already used
+  ($define! seen (cell ()))      ; (name . value) read from the world
+  ($define! loud (cell ()))      ; names of loops that may change things
+  ($define! block (cell ()))     ; (name code kind), newest first; kind #t cannot fail, read, #f stays put
+  ($define! known (cell ()))     ; (id . value) learned about unknowns
+  ($define! names (cell ()))     ; (object code id) what the residual already holds
+  ($define! calls (cell ()))     ; open calls: (closure pattern branch again name)
+  ($define! made (cell ()))      ; loops made: (closure pattern name params code)
+  ($define! branch (cell 0))     ; how many unknown tests stand over this
+  ($define! lent (cell ()))      ; (pair node again) pairs a loop was given in pieces
+  ($define! opened (cell ()))    ; pairs that an unknown turned out to be
+  ($define! regions (cell ()))   ; (made-here kind redo), innermost first; kind base, join, later
+  ($define! trail (cell ()))     ; (pair car cdr) as they were
+  ($define! later (cell 0))      ; how many of the regions run later than now
+  ($define! trying (cell 0))
+  ($define! catch (cell ()))
+  ($define! ret (cell ()))       ; where the code of this block goes
+  ($define! cells (list block known names calls made branch lent regions later trying catch ret opened))
+  ($define! save ($lambda () (cons (get trail) (map get cells))))
+  ($define! undo-to!
+    ($lambda (t) ($if (eq? (get trail) t) #inert
+      ($let (((p a d) (car (get trail)))) (set-car! p a) (set-cdr! p d) (put! trail (cdr (get trail))) (undo-to! t)))))
+  ($define! restore! ($lambda ((t . s)) (undo-to! t) (for-each put! cells s)))
+  ($define! note! ($lambda (p) (put! trail (cons (list p (car p) (cdr p)) (get trail)))))
+  ($define! set-field! ($lambda (c v) (note! c) (set-car! c v)))
+  ($define! stop ($lambda why (apply-continuation (get done-with) why)))
+  ($define! burn! ($lambda () (put! fuel (- (get fuel) 1)) ($if (<? (get fuel) 0) (stop "too long") #inert)))
+  ($define! next ($lambda () (put! count (+ 1 (get count))) (get count)))
+  ($define! fresh ($lambda (stem) (string->symbol (string-append stem "_" (number->string (next))))))
+
+  ($define! find-eq ($lambda (x rows) ($cond ((null? rows) ()) ((eq? x (car (car rows))) (car rows)) (#t (find-eq x (cdr rows))))))
+  ($define! find-id ($lambda (n rows) ($cond ((null? rows) ()) ((=? n (car (car rows))) (car rows)) (#t (find-id n (cdr rows))))))
+  ($define! in? ($lambda (x xs) ($cond ((null? xs) #f) ((eq? x (car xs)) #t) (#t (in? x (cdr xs))))))
+  ($define! each ($lambda (f xs) ($if (null? xs) () ($let ((y (f (car xs)))) (cons y (each f (cdr xs)))))))
+
+  ; ---- what is ours, and since where ------------------------------------------
+  ($define! here ($lambda () (car (car (get regions)))))
+  ($define! making (cell #f))    ; while a world is made, all is ours
+  ($define! own! ($lambda (x) ($if (get making) x ($let ((here (car (car (get regions))))) (set-car! here (cons x (car here))) x))))
+  ($define! own-list ($lambda (xs) ($if (null? xs) () (own! (cons (car xs) (own-list (cdr xs)))))))
+  ; The outermost region of these kinds that x was not made in: () when there is none,
+  ; #f when x is not ours at all.
+  ($define! outside
+    ($lambda (x kinds)
+      ($letrec ((stamp ($cond ((box? x) (caddr (%open-e x))) ((closure? x) (list-ref (%open-c x) 6)) (#t #f)))
+                (walk ($lambda (rs last)
+                  ($cond ((null? rs) #f) (($if (eq? stamp #f) (in? x (car (car (car rs)))) (eq? stamp (car (car rs)))) last)
+                         (#t (walk (cdr rs) ($if (in? (cadr (car rs)) kinds) (car rs) last)))))))
+        ($if (get making) () (walk (get regions) ())))))
+  ; The same for a frame, by its stamp.
+  ($define! frame-outside
+    ($lambda (f kinds)
+      ($letrec ((stamp (car (cadddr f)))
+                (walk ($lambda (rs last) ($cond ((null? rs) #f) ((eq? stamp (car (car rs))) last) (#t (walk (cdr rs) ($if (in? (cadr (car rs)) kinds) (car rs) last)))))))
+        (walk (get regions) ()))))
+  ; x has to be known outside as well as here.  A join does the whole test again with what
+  ; follows it in each branch; a body that runs later has thunk done before it.
+  ($define! touch!
+    ($lambda (x thunk) ($let ((r (outside x ($quote (join later))))) ($if (pair? r) ((caddr r) thunk) #inert))))
+  ($define! touch-frame! ($lambda (f thunk) ($let ((r (frame-outside f ($quote (join later))))) ($if (pair? r) ((caddr r) thunk) #inert))))
+  ($define! outermost ($lambda (kind rs last) ($cond ((null? rs) last) ((eq? kind (cadr (car rs))) (outermost kind (cdr rs) (car rs))) (#t (outermost kind (cdr rs) last)))))
+
+  ; ---- unknowns ---------------------------------------------------------------
+  ($define! make-u ($lambda (code types about) (%seal-u (list (next) code types () about))))
+  ($define! look
+    ($lambda (v)
+      ($if (unknown? v) ($let ((row (find-id (car (%open-u v)) (get known)))) ($if (null? row) v (cdr row))) v)))
+  ($define! learn! ($lambda (u v) (put! known (cons (cons (car (%open-u u)) v) (get known)))))
+  ($define! emit
+    ($lambda (code types kind)
+      ($if ($and? (eq? kind #f) (>? (get trying) 0)) (stop "may fail where a failure is caught") #inert)
+      ($let ((name (fresh "x"))) (put! block (cons (list name code kind) (get block))) (make-u name types ()))))
+  ; u is a pair: from here on it is one, with parts to be read when asked for.
+  ($define! open-pair!
+    ($lambda (u) ($let ((p (cons stale stale)) (row (%open-u u))) (learn! u p) (put! opened (cons p (get opened))) (put! names (cons (list p (cadr row) (car row)) (get names))) p)))
+  ($define! narrow!
+    ($lambda (u types)
+      ($let (((id code #ignore nots about) (%open-u u)))
+        ($cond ((equal? (guard-members types) ($quote (null))) (learn! u ()))
+               ((equal? (guard-members types) ($quote (pair))) (open-pair! u))
+               (#t (learn! u (%seal-u (list id code types nots about))))))))
+  ; What a test says, once it has gone one way.
+  ($define! assume!
+    ($lambda (test truth)
+      (learn! test truth)
+      ($let (((#ignore #ignore #ignore #ignore about) (%open-u test)))
+        ($if (null? about) #inert
+          ($let* (((kind target . more) about) (target (look target)))
+            ($cond
+              ((eq? kind ($quote not)) ($if (unknown? target) (assume! target (not? truth)) #inert))
+              ((not? (unknown? target)) #inert)
+              ((eq? kind ($quote type))
+                (narrow! target (($if truth guard-meet guard-difference) (type-of target) (car more))))
+              (truth (learn! target (car more)))
+              (#t ($let (((id code types nots about) (%open-u target)))
+                    (learn! target (%seal-u (list id code types (cons (car more) nots) about)))))))))))
+
+  ; ---- code for a value -------------------------------------------------------
+  ($define! has-unknown?
+    ($lambda (v) ($cond ((pair? v) (burn!) ($or? (has-unknown? (car v)) (has-unknown? (cdr v))))
+                        (#t ($or? (unknown? v) (closure? v) (env? v) (box? v) (prim? v) (eq? v stale))))))
+  ($define! keep! ($lambda (v c) (put! names (cons (list v c (next)) (get names))) c))
+  ($define! code
+    ($lambda (v)
+      ($let ((v (look v)))
+        (burn!)
+        ($cond
+          ((unknown? v) (cadr (%open-u v)))
+          ((symbol? v) (list $quote v))
+          ((pair? v)
+            ($if ($and? (immutable-pair? v) (not? (has-unknown? v))) (list $quote v)
+              ($let ((row (find-eq v (get names))) (loan (find-eq v (get lent))))
+                ($cond
+                  ((pair? row) (cadr row))
+                  ; Making it again would be another pair, so the loop must be given it whole.
+                  ((pair? loan) ((caddr loan) (cadr loan)))
+                  ; The world's own pair: that one, and not a copy.
+                  (($and? (not? (immutable-pair? v)) (eq? #f (outside v ()))) (keep! v (list (keeper v))))
+                  (#t (touch! v ($lambda () (code v)))
+                      ($let* ((a (code (part car v))) (d (code (part cdr v))))
+                        (keep! v (code (emit (list cons a d) t-pair #t)))))))))
+          ((closure? v)
+            ($let ((row (find-eq v (get names))))
+              ($cond ((pair? row) (cadr row))
+                     ((not? (eq? (list-ref (%open-c v) 5) #f)) (list-ref (%open-c v) 5))
+                     (#t (touch! v ($lambda () (code v))) (keep! v (code (emit (closure-code v) (type-of v) #t)))))))
+          ((env? v) (expose! v))
+          ((box? v) (stop "a sealed object would have to be made at run time"))
+          ((prim? v) (stop "a combiner of the evaluator's own would be needed at run time"))
+          (#t v)))))
+  ($define! keeper ($lambda (p) ($lambda () p)))
+
+  ; An environment as code, one object with a name.  held: we still know what is in it, and
+  ; tell it of our changes.  out: something not known has it, so every name is asked for.
+  ($define! frame-rows caar)
+  ($define! frame-state cadr)
+  ($define! new-frame ($lambda (rows state) (list (list rows) (list state) (list ()) (list (here)))))
+  ($define! state-of ($lambda (f) (car (cadr f))))
+  ($define! env-code
+    ($lambda (e)
+      ($let (((f parent real) (%open-n e)))
+        ($cond
+          ((not? (eq? real #f)) real)
+          ((not? (null? (car (caddr f)))) (car (caddr f)))
+          ((eq? (state-of f) ($quote copy)) (stop "a loop would hand out an environment it was given"))
+          (#t
+            (touch-frame! f ($lambda () (env-code e)))
+            ($let* ((above (env-code parent))
+                    (rows (each ($lambda (row) ($let ((c (code (cdr row)))) (list (car row) c))) (frame-rows f)))
+                    (n (code (emit (list $let-redirect above rows (list get-current-environment)) t-other #t))))
+              (set-field! (caddr f) n) (set-field! (cadr f) ($quote held)) n))))))
+  ($define! expose!
+    ($lambda (e)
+      ($let (((f #ignore real) (%open-n e)))
+        ($if (not? (eq? real #f)) (stop "the world itself would be handed out") #inert)
+        ($if (in? f (get pins)) (stop "an environment handed out after a function had used it") #inert)
+        ($let ((c (env-code e))) (set-field! (cadr f) ($quote out)) c))))
+  ($define! closure-code
+    ($lambda (f)
+      ($let (((app? formals eformal body env . #ignore) (%open-c f)))
+        ($cond
+          (($and? app? (eq? eformal #ignore))
+            ($let* ((rows (cell ()))
+                    (tree ($letrec ((go ($lambda (t)
+                             ($cond ((symbol? t) ($let ((n (fresh (symbol->string t)))) (put! rows (cons (cons t (make-u n anything ())) (get rows))) n))
+                                    ((pair? t) ($let ((a (go (car t)))) (cons a (go (cdr t))))) (#t t)))))
+                       (go formals))))
+              (list $lambda tree (later-code ($lambda () (sequence body (extend env (get rows))))))))
+          (#t ($let ((c (list eval (list $quote (list* $vau formals eformal body)) (env-code env)))) ($if app? (list wrap c) c)))))))
+
+  ; ---- change -----------------------------------------------------------------
+  ; Everything that is out may have been changed: read it again when it is asked for.
+  ($define! forget!
+    ($lambda ()
+      (for-each
+        ($lambda ((p . #ignore)) ($if ($and? (pair? p) (not? (immutable-pair? p))) ($sequence (note! p) (set-car! p stale) (set-cdr! p stale)) #inert))
+        (get names))))
+  ($define! noise! ($lambda () (put! noise (+ 1 (get noise))) (forget!)))
+  ($define! write!
+    ($lambda (setter which v x)
+      ($let ((v (look v)))
+        ($define! set-it! ($lambda (p) (note! p) (setter p x)))
+        ($define! leave-it ($lambda () ($let* ((c (code v)) (d (code x))) (emit (list setter c d) t-other #f) (noise!))))
+        ($cond
+          (($and? (pair? v) (not? (immutable-pair? v)))
+            ($cond
+              ((pair? (find-eq v (get names))) (leave-it) (set-it! v))
+              ((pair? (find-eq v (get lent))) (code v))
+              ; Cells of an evaluator that only we run: nothing outside can see them.
+              (($and? (get private) (eq? #f (outside v ())))
+                ($let ((r (outermost ($quote join) (get regions) ()))) ($if (pair? r) ((caddr r) ()) (set-it! v))))
+              ((eq? #f (outside v ()))
+                ($if (>? (get later) 0) (stop "changes the world's own data later") #inert)
+                ($let ((r (outermost ($quote join) (get regions) ()))) ($if (pair? r) ((caddr r) ()) #inert))
+                (leave-it) (set-it! v))
+              (#t (touch! v ($lambda () (code v))) (set-it! v))))
+          (($and? (unknown? v) (in? ($quote pair) (guard-members (type-of v)))) (leave-it) (set-it! (open-pair! v)))
+          (#t (leave-it)))
+        #inert)))
+  ; $quote as data in the code would look like a quoted form to %uses.
+  ($define! quoted ($lambda (x) (list $quote x)))
+  ($define! bind!
+    ($lambda (e s x)
+      ($let* (((f #ignore real) (%open-n e)) (state (state-of f)))
+        ($cond
+          ((eq? state ($quote build)) (eval (list $define! s (list $quote x)) (car (cddddr f))))
+          ((not? (eq? real #f)) (stop "defines a name in the world" s))
+          (($or? (eq? state ($quote copy)) (in? f (get pins))) (stop "defines a name after it was used" s))
+          (#t (touch-frame! f ($lambda () (stop "defines a name later" s)))
+              ($if (eq? state ($quote open)) #inert
+                (emit (list eval (list list $define! (list $quote s) (list quoted (code x))) (car (caddr f))) t-other #f))))
+        ($if (eq? state ($quote build)) #inert (set-field! (car f)
+          ($letrec ((go ($lambda (rows) ($cond ((null? rows) (list (cons s x))) ((eq? s (car (car rows))) (cons (cons s x) (cdr rows))) (#t (cons (car rows) (go (cdr rows))))))))
+            ($if (pair? (find-eq s (frame-rows f))) (go (frame-rows f)) (cons (cons s x) (frame-rows f)))))))))
+  ; x is run by something not known, in e.
+  ($define! hand-over
+    ($lambda (x e) ($let* ((n (expose! e)) (c (code x)) (y (emit (list eval c n) anything #f))) (noise!) y)))
+
+  ; ---- tidying a block --------------------------------------------------------
+  ($define! uses ($lambda (n c) ($cond ((eq? n c) 1) ((pair? c) ($if (eq? (car c) $quote) 0 (+ (uses n (car c)) (uses n (cdr c))))) (#t 0))))
+  ($define! put-in ($lambda (n e c) ($cond ((eq? n c) e) ((pair? c) ($if (eq? (car c) $quote) c (cons (put-in n e (car c)) (put-in n e (cdr c))))) (#t c))))
+  ($define! under-lambda?
+    ($lambda (n c) ($cond ((not? (pair? c)) #f) ((eq? (car c) $lambda) (>? (uses n c) 0)) (#t ($or? (under-lambda? n (car c)) (under-lambda? n (cdr c)))))))
+  ($define! plain? ($lambda (c) ($or? (not? (pair? c)) (eq? (car c) $quote))))
+  ; n is used at once in c, and nothing beside it can fail, so nothing is reordered.
+  ($define! at-once?
+    ($lambda (n c)
+      ($cond ((not? (pair? c)) #f)
+             ((eq? (car c) $if) ($or? (eq? (cadr c) n) (at-once? n (cadr c))))
+             ((eq? (car c) $let) (at-once? n (cadr (car (cadr c)))))
+             ((operative? (car c)) #f)
+             (#t ($and? (in? n (cdr c)) (all-plain? (cdr c)))))))
+  ($define! all-plain? ($lambda (cs) ($cond ((null? cs) #t) ((plain? (car cs)) (all-plain? (cdr cs))) (#t #f))))
+  ; Nothing in c can change anything, so a read may go past it.
+  ($define! quiet?
+    ($lambda (c)
+      ($cond ((not? (pair? c)) #t) ((eq? (car c) $quote) #t) ((eq? (car c) $lambda) #t)
+             ((symbol? (car c)) ($and? (not? (in? (car c) (get loud))) (all-quiet? (cdr c))))
+             ((eq? (car c) $let) ($and? (quiet? (cadr (car (cadr c)))) (quiet? (caddr c))))
+             ((in? (car c) quiet-ones) (all-quiet? (cdr c)))
+             (#t #f))))
+  ($define! all-quiet? ($lambda (cs) ($cond ((not? (pair? cs)) #t) ((quiet? (car cs)) (all-quiet? (cdr cs))) (#t #f))))
+  ($define! tidy
+    ($lambda (rows c)
+      ($if (null? rows) c
+        ($let* (((n e kind) (car rows)) (k (uses n c)))
+          (tidy (cdr rows)
+            ($cond ((eq? c n) e)
+                   (($and? (=? k 0) (not? (eq? kind #f))) c)
+                   (($and? (=? k 1)
+                      ($or? (at-once? n c)
+                        ($and? (not? (eq? kind #f)) (not? (under-lambda? n c)) ($or? (eq? kind #t) (quiet? c)))))
+                     (put-in n e c))
+                   (#t (list $let (list (list n e)) c))))))))
+  ; Run thunk in a block of its own.  What it learns is forgotten after.  Its code may come
+  ; back more than once, when a test inside had the rest of the block done in each branch.
+  ($define! block-code
+    ($lambda (thunk)
+      ($let/cc done
+        (put! ret done) (put! block ())
+        (finish! (thunk)))))
+  ($define! finish! ($lambda (v) ($let* ((c (code v)) (c (tidy (get block) c))) (apply-continuation (get ret) c))))
+  ($define! region-code
+    ($lambda (kind redo prepare thunk)
+      ($let* ((s (save)) (#ignore (put! branch (+ 1 (get branch)))) (#ignore (put! regions (cons (list (cell ()) kind redo) (get regions)))) 
+              (#ignore (prepare)) (c (block-code thunk)) (kept (get made)))
+        (restore! s) (put! made kept) c)))
+  ; Code that runs later than now, or never, or many times: what is out may have changed, and
+  ; what is ours and can change has to be out.
+  ($define! later-code
+    ($lambda (thunk)
+      ($let* ((s (save))
+              (r ($let/cc out
+                   (list ($quote ok)
+                     (region-code ($quote later) ($lambda (first) (apply-continuation out (list ($quote first) first)))
+                       ($lambda () (put! later (+ 1 (get later))) (put! trying 0) (put! catch ()) (forget!)) thunk)))))
+        ($if (eq? (car r) ($quote ok)) (cadr r)
+          ($sequence (restore! s) ((cadr r)) (later-code thunk))))))
+
+  ; ---- the evaluator, 3.3 -----------------------------------------------------
+  ($define! extend ($lambda (e rows) (%seal-n (list (new-frame rows ($quote open)) e #f))))
+  ($define! saw! ($lambda (s v) ($if (null? (find-eq s (get seen))) (put! seen (cons (cons s v) (get seen))) #inert)))
+  ; A world made from a file has many names, so its frame has them in an environment.
+  ($define! cddddr ($lambda (x) (cdr (cdddr x))))
+  ($define! find-row
+    ($lambda (s f)
+      ($if (null? (cddddr f)) (find-eq s (frame-rows f))
+        ($let ((index (car (cddddr f)))) ($if (eval (list $binds? index s) index) (cons s (eval s index)) ())))))
+  ($define! lookup
+    ($lambda (s e)
+      ($letrec
+        ((go ($lambda (at)
+           ($let* (((f parent real) (%open-n at)))
+             ($if (eq? (state-of f) ($quote out)) (emit (list eval (list $quote s) (car (caddr f))) anything #f)
+               ($let ((row (find-row s f)))
+                 ($cond
+                   ((pair? row)
+                     ($if (>? (get later) 0) (pin! f) #inert)
+                     ($if ($and? (not? (eq? real #f)) (eval (list $binds? real s) real)) (saw! s (eval s real)) #inert)
+                     (look (cdr row)))
+                   ((env? parent) (go parent))
+                   ((eval (list $binds? real s) real) ($let ((v (eval s real))) (saw! s v) v))
+                   (#t (saw! s stale) (emit (list eval (list $quote s) real) anything #f)))))))))
+        (go e))))
+  ($define! pin!
+    ($lambda (f) ($if ($and? (pair? (frame-outside f ($quote (later)))) (not? (in? f (get pins)))) (put! pins (cons f (get pins))) #inert)))
+  ($define! ev
+    ($lambda (x e)
+      (burn!)
+      ($let ((x (look x)))
+        ($cond ((unknown? x) (hand-over x e)) ((symbol? x) (lookup x e))
+               ((pair? x) (combination (look (ev (part car x) e)) x e)) (#t x)))))
+  ; The items of a list, or #f when it is not known to be one.
+  ($define! spine
+    ($lambda (d) ($let ((d (look d))) ($cond ((null? d) ()) ((pair? d) ($let* ((a (part car d)) (r (spine (part cdr d)))) ($if (eq? r #f) #f (cons a r)))) (#t #f)))))
+  ($define! t-pure (only ($quote pure))) ($define! t-quiet (only ($quote pure) ($quote no-env)))
+  ($define! promise ($lambda (f) ($let ((t (type-of f))) ($cond ((eq? #t (guard-within? t t-pure)) ($quote pure)) ((eq? #t (guard-within? t t-quiet)) ($quote no-env)) (#t #f)))))
+  ($define! combination
+    ($lambda (f x e)
+      ($let* ((d (part cdr x)) (ds (spine d)))
+        ($define! args ($lambda () (each ($lambda (y) (ev y e)) ds)))
+        ($cond
+          (($and? (unknown? f) (pair? ds) (symbol? (promise f))) (call-out f (args)))
+          (($and? (unknown? f) (not? (eq? ds #f)) (eq? (guard-within? (type-of f) t-app) #t))
+            ; Its operands are done here, and it still gets the environment.
+            ($let* ((vs (args)) (n (expose! e)) (c (code f)) (as (each code vs)) (y (emit (list eval (list cons (list unwrap c) (cons list as)) n) anything #f)))
+              (noise!) y))
+          ; An operator not known: its operands may be data, so they are not touched.
+          ((unknown? f) (hand-over (own! (cons f d)) e))
+          ((eq? ds #f) (hand-over (own! (cons f d)) e))
+          ((closure? f) ($if (car (%open-c f)) (call f (args)) (enter f d e)))
+          ((operative? f) (operate f ds e))
+          ((prim? f) ((car (%open-p f)) (args) e))
+          ((applicative? f) (primitive f (args) e))
+          (#t (emit (cons (code f) ()) anything #f))))))
+  ; One said to do less: pure, or no-env, which may change things but is not told of our names.
+  ($define! call-out
+    ($lambda (f args)
+      ($let* ((c (code f)) (as (each code args)) (y (emit (cons c as) anything #f)))
+        ; Its name is then no more quiet than its call, for %quiet?.
+        ($if (eq? (promise f) ($quote pure)) #inert ($sequence (put! loud (cons c (get loud))) (noise!))) y)))
+  ($define! run-combiner ($lambda (f args e) ($cond ((closure? f) (call f args)) ((prim? f) ((car (%open-p f)) args e)) (#t (primitive f args e)))))
+  ($define! sequence
+    ($lambda (body e)
+      ($let ((body (look body)))
+        ($cond ((null? body) #inert) ((null? (part cdr body)) (ev (part car body) e)) (#t (ev (part car body) e) (sequence (part cdr body) e))))))
+  ; Rows for a parameter tree, or #f when it does not fit (4.9.1).
+  ($define! match
+    ($lambda (t v rows)
+      ($let ((v (look v)))
+        ($cond
+          ((symbol? t) (cons (cons t v) rows))
+          ((eq? t #ignore) rows)
+          ((null? t) ($cond ((null? v) rows) ((unknown? v) (emit (list (list $lambda (list ()) #inert) (code v)) t-other #f) (learn! v ()) rows) (#t #f)))
+          ((unknown? v) (part car v) ($let ((w (look v))) ($if (pair? w) (match t w rows) #f)))
+          ((pair? v) ($let ((rows (match (car t) (part car v) rows))) ($if (eq? rows #f) #f (match (cdr t) (part cdr v) rows))))
+          (#t #f)))))
+  ($define! enter
+    ($lambda (f operands e)
+      ($let* (((#ignore formals eformal body env . #ignore) (%open-c f)) (rows (match formals operands ())))
+        ($if (eq? rows #f) (emit (list car (list $quote ($quote does-not-fit))) anything #f)
+          (sequence body (extend env (match eformal e rows)))))))
+
+  ($define! choose
+    ($lambda (test yes no)
+      ($let ((t (look test)))
+        ($cond
+          ((eq? t #t) (yes))
+          ((eq? t #f) (no))
+          ((unknown? t)
+            ($if (>? (get trying) 0) (each-way t yes no)
+              ($let* ((s (save)) (before (get noise)) (c (code t))
+                      (r ($let/cc out
+                           ($let* ((way ($lambda (truth go) (region-code ($quote join) ($lambda (#ignore) (apply-continuation out ())) ($lambda () (assume! t truth)) go)))
+                                   (a (way #t yes)) (b (way #f no)))
+                             (list a b)))))
+                ($if (null? r) ($sequence (restore! s) (each-way t yes no))
+                  ($let ((y (emit (list $if c (car r) (cadr r)) anything #f)))
+                    ($if (=? before (get noise)) #inert (forget!)) y)))))
+          (#t (emit (list $if (code t) #inert #inert) anything #f))))))
+  ; Do all that follows in this block once in each branch, so nothing has to be joined.
+  ($define! each-way
+    ($lambda (t yes no)
+      ($let/cc rest
+        ($let* ((c (code t)) (s (save)) (end (get ret))
+                (way ($lambda (truth go)
+                       ($let* ((kept (get made))
+                               (a ($let/cc back
+                                    (restore! s) (put! made kept) (put! ret back) (put! block ()) (put! branch (+ 1 (get branch)))
+                                    (assume! t truth)
+                                    (apply-continuation rest (go))))
+                               (kept (get made)))
+                         (restore! s) (put! made kept) a)))
+                (a (way #t yes)) (b (way #f no)))
+          (apply-continuation end (tidy (get block) (list $if c a b)))))))
+  ; (%let1 pattern x . body), the seed's own.
+  ($define! %let1 ($vau #ignore #ignore (stop "only a name for operate")))
+  ; The marker query compares with for a %let1 form; exported so a world built
+  ; from src/kernel/self.vau (examples/self-query.vau) can bind it in its table.
+  ($define! query-let1 %let1)
+  ($define! operate
+    ($lambda (f d e)
+      ($cond
+        ((eq? f $quote) (look (car d)))
+        ((eq? f $if) (choose (ev (car d) e) ($lambda () (ev (cadr d) e)) ($lambda () (ev (caddr d) e))))
+        ((eq? f $cond)
+          ($if (null? d) #inert
+            (choose (ev (part car (car d)) e) ($lambda () (sequence (part cdr (car d)) e)) ($lambda () (operate f (cdr d) e)))))
+        ((eq? f $and?)
+          ($cond ((null? d) #t) ((null? (cdr d)) (ev (car d) e))
+                 (#t (choose (ev (car d) e) ($lambda () (operate f (cdr d) e)) ($lambda () #f)))))
+        ((eq? f $or?)
+          ($cond ((null? d) #f) ((null? (cdr d)) (ev (car d) e))
+                 (#t (choose (ev (car d) e) ($lambda () #t) ($lambda () (operate f (cdr d) e))))))
+        ((eq? f $sequence) (sequence d e))
+        ((eq? f $lambda) (%seal-c (list #t (car d) #ignore (cdr d) e #f (here))))
+        ((eq? f $vau) (%seal-c (list #f (car d) (cadr d) (cddr d) e #f (here))))
+        ((eq? f $let)
+          (enter (%seal-c (list #f (each car (car d)) #ignore (cdr d) e #f (here))) (own-list (each ($lambda (b) (ev (cadr b) e)) (car d))) e))
+        ((eq? f %let1)
+          ($let* ((v (ev (cadr d) e)) (in (extend e ()))) (define-all! (car d) v in) (sequence (cddr d) in)))
+        ((eq? f $let*)
+          ($if (null? (car d)) (sequence (cdr d) (extend e ()))
+            (ev (list $let (list (car (car d))) (list* $let* (cdr (car d)) (cdr d))) e)))
+        ((eq? f $letrec)
+          ($let* ((in (extend e ())) (vs (each ($lambda (b) (ev (cadr b) in)) (car d))))
+            (define-all! (each car (car d)) vs in) (sequence (cdr d) in)))
+        ((eq? f $define!) (define-all! (car d) (ev (cadr d) e) e))
+        (#t (stop "an operative this does not know" f)))))
+  ($define! define-all!
+    ($lambda (tree v e)
+      ($let ((rows (match tree v ())))
+        ($if (eq? rows #f) (emit (list car (list $quote ($quote does-not-fit))) anything #f)
+          ($sequence (for-each ($lambda ((s . x)) (bind! e s x)) rows) #inert)))))
+
+  ; ---- primitives -------------------------------------------------------------
+  ($define! type-tests
+    (list (list null? ($quote null)) (list pair? ($quote pair)) (list symbol? ($quote symbol)) (list boolean? ($quote boolean))
+          (list number? ($quote number)) (list string? ($quote string)) (list applicative? ($quote applicative))
+          (list operative? ($quote operative)) (list combiner? ($quote applicative) ($quote operative))))
+  ($define! paths
+    (list (list cadr car cdr) (list cddr cdr cdr) (list caar car car) (list cdar cdr car) (list caddr car cdr cdr) (list cdddr cdr cdr cdr) (list cadddr car cdr cdr cdr)))
+  ($define! sums (list + - * div mod max min abs))
+  ($define! tests (list =? <? >? <=? >=? zero? positive? negative? odd? even? string=?))
+  ($define! quiet-ones (append sums tests (map car type-tests) (map car paths) (list $if $let cons car cdr list eq? not? wrap unwrap $let-redirect get-current-environment)))
+  ($define! part
+    ($lambda (which v)
+      ($let ((v (look v)))
+        ($cond
+          ((pair? v)
+            ($let ((x (which v)))
+              ($cond
+                ((eq? x stale)
+                  ($let ((y (emit (list which (code v)) anything ($quote read)))) (note! v) (($if (eq? which car) set-car! set-cdr!) v y) y))
+                (($and? (>? (get later) 0) (not? (immutable-pair? v)) (null? (find-eq v (get names))) (pair? (outside v ($quote (later)))))
+                  ((caddr (outside v ($quote (later)))) ($lambda () (code v))))
+                (#t (look x)))))
+          (($and? (unknown? v) (in? ($quote pair) (guard-members (type-of v))))
+            ; If this does not fail, v is a pair.
+            ($let* ((y (emit (list which (code v)) anything ($if (equal? (guard-members (type-of v)) ($quote (pair))) ($quote read) #f))) (p (open-pair! v)))
+              (note! p) (($if (eq? which car) set-car! set-cdr!) p y) y))
+          (#t (emit (list which (code v)) anything #f))))))
+  ($define! strict
+    ($lambda (f args types total?)
+      ($let ((args (each look args)))
+        ($define! later ($lambda () (emit (cons f (each code args)) types total?)))
+        ($if (has-unknown? args) (later)
+          ($let ((r (guard-dynamic-extent () ($lambda () (list (apply f args)))
+                      (list (list error-continuation ($lambda (#ignore out) (apply out ())))))))
+            ($if (pair? r) (car r) (later)))))))
+  ($define! all-of? ($lambda (args t) ($cond ((null? args) #t) ((eq? #t (guard-within? (type-of (look (car args))) t)) (all-of? (cdr args) t)) (#t #f))))
+  ; Not yet out, so nothing unknown can be it.
+  ($define! inside?
+    ($lambda (v)
+      ($cond ((box? v) #t) ((prim? v) #t) ((env? v) (null? (car (caddr (car (%open-n v))))))
+             ((closure? v) ($and? (eq? #f (list-ref (%open-c v) 5)) (null? (find-eq v (get names)))))
+             ((pair? v) ($and? (not? (immutable-pair? v)) (null? (find-eq v (get names))) (null? (find-eq v (get lent))) (not? (eq? #f (outside v ())))))
+             (#t #f))))
+  ($define! from-outside? ($lambda (p) ($or? (in? p (get opened)) (pair? (find-eq p (get lent))))))
+  ($define! copied? ($lambda (b) (=? (length (%open-e b)) 4)))
+  ($define! same
+    ($lambda (a b)
+      ($cond
+        (($and? (unknown? a) (unknown? b))
+          ($cond ((=? (car (%open-u a)) (car (%open-u b))) #t) ((eq? (guard-meet (type-of a) (type-of b)) guard-none) #f)
+                 (#t (make-u (list eq? (code a) (code b)) truth-type ()))))
+        ((unknown? b) (same b a))
+        ((not? (unknown? a))
+          ($cond ((eq? a b) #t)
+                 (($and? (pair? a) (pair? b))
+                   ; One that came from outside may be the other.  One made here is not.
+                   ($if ($or? (from-outside? a) (from-outside? b))
+                     ($if ($or? (inside? a) (inside? b)) #f (make-u (list eq? (code a) (code b)) truth-type ()))
+                     #f))
+                 (($and? (box? a) (box? b) (copied? a) (copied? b)) (stop "are two sealed objects given to a loop the same?"))
+                 (#t #f)))
+        ((guard-empty? (guard-meet (type-of a) (type-of b))) #f)
+        ; A truth value is #t just when it holds.
+        (($and? (boolean? b) (eq? #t (guard-within? (type-of a) truth-type)))
+          ($if b a (make-u (list not? (code a)) truth-type (list ($quote not) a))))
+        ((in? b (cadddr (%open-u a))) #f)
+        ((inside? b) #f)
+        (#t (make-u (list eq? (code a) (code b)) truth-type
+              ($if ($or? (symbol? b) (null? b) (boolean? b)) (list ($quote eq) a b) ()))))))
+  ($define! primitive
+    ($lambda (f args e)
+      ($let* ((test (find-eq f type-tests)) (path (find-eq f paths)) (n (length args)) (one ($lambda () (look (car args)))))
+        ($cond
+          (($or? (in? f sums))
+            ($let ((plain? ($and? (>=? n 2) (not? (eq? f div)) (not? (eq? f mod)) (all-of? args number-type))))
+              (strict f args ($if ($and? plain? (all-of? args t-exact)) t-exact number-type) plain?)))
+          ((in? f tests) (strict f args truth-type ($and? (>=? n 2) (not? (eq? f string=?)) (all-of? args t-exact))))
+          (($and? (=? n 1) (pair? test))
+            ($let* ((v (one)) (t (apply only (cdr test))) (w (guard-within? (type-of v) t)))
+              ($if (boolean? w) w (make-u (list f (code v)) truth-type (list ($quote type) v t)))))
+          (($and? (=? n 1) ($or? (eq? f car) (eq? f cdr))) (part f (one)))
+          (($and? (=? n 1) (pair? path))
+            ($letrec ((go ($lambda (fs) ($if (null? fs) (one) (part (car fs) (go (cdr fs))))))) (go (cdr path))))
+          (($and? (=? n 2) (eq? f cons)) (own! (cons (car args) (cadr args))))
+          ((eq? f list) (own-list args))
+          (($and? (=? n 2) (eq? f eq?)) (same (look (car args)) (look (cadr args))))
+          (($and? (=? n 1) (eq? f not?))
+            ($let ((v (one)))
+              ($cond ((boolean? v) (not? v))
+                     (($and? (unknown? v) (eq? #t (guard-within? (type-of v) truth-type))) (make-u (list not? (code v)) truth-type (list ($quote not) v)))
+                     (#t (strict f args truth-type #f)))))
+          (($and? (=? n 2) (eq? f set-car!)) (write! set-car! car (car args) (look (cadr args))))
+          (($and? (=? n 2) (eq? f set-cdr!)) (write! set-cdr! cdr (car args) (look (cadr args))))
+          (($and? (=? n 2) (eq? f eval) (env? (look (cadr args)))) (ev (car args) (look (cadr args))))
+          (($and? (=? n 1) (eq? f wrap) (closure? (one)) (not? (car (%open-c (one)))))
+            (%seal-c (cons #t (append (list-head5 (cdr (%open-c (one)))) (list #f (here))))))
+          (($and? (=? n 1) (eq? f copy-es-immutable))
+            ($let ((v (one)))
+              ($cond ((not? (pair? v)) ($if (unknown? v) (stop "a copy of something not known") v)) ((has-unknown? v) (stop "a copy of something not known")) (#t (copy-es-immutable v)))))
+          (($and? (=? n 0) (eq? f make-encapsulation-type)) (own-list (make-seal)))
+          ((eq? f get-current-environment) e)
+          (#t (stop "a combiner not known to be pure" f))))))
+  ($define! list-head5 ($lambda ((a b c d . #ignore)) (list a b c d)))
+  ($define! known-combiner ($lambda (f) (%seal-p (list f))))
+  ; No sealed object of ours is ever out, so an unknown is not one.
+  ($define! make-seal
+    ($lambda ()
+      ($let* ((tag (cell ())) (ours? ($lambda (v) ($let ((v (look v))) ($and? (box? v) (eq? tag (car (%open-e v))))))))
+        (list (known-combiner ($lambda ((v) #ignore) (%seal-e (list tag (look v) (here)))))
+              (known-combiner ($lambda (vs #ignore) (and-all ours? vs)))
+              (known-combiner ($lambda ((v) #ignore) ($if (ours? v) (cadr (%open-e (look v))) (emit (list car (list $quote ($quote wrong-seal))) anything #f))))))))
+  ($define! unsealed ($lambda (v) ($let ((v (look v))) ($if (box? v) (cadr (%open-e v)) (stop "looks into something not known")))))
+  ($define! ours? ($lambda (v) ($and? (not? (get making)) (not? (eq? #f (outside (look v) ()))))))
+  ; A failure is a value where it is caught, and code that fails where it is not.
+  ($define! try
+    ($lambda (thunk e)
+      ($let* ((above (get catch)) (depth (get trying)) (open (get calls))
+              (r ($let/cc out
+                   (put! catch out) (put! trying (+ depth 1))
+                   ($let ((v (run-combiner (look thunk) () e))) (list #t v)))))
+        (put! catch above) (put! trying depth) (put! calls open)
+        (own-list r))))
+  ($define! raise ($lambda (p) (apply-continuation error-continuation p)))
+  ($define! throw!
+    ($lambda (p) ($if (null? (get catch)) (emit (list raise (code p)) anything #f) (apply-continuation (get catch) (list #f p)))))
+  ($define! and-all ($lambda (p xs) ($cond ((null? xs) #t) ((p (car xs)) (and-all p (cdr xs))) (#t #f))))
+
+  ; ---- calls: unfold, close a loop, or make it more general -------------------
+  ; A pattern is what a call knew when it was made:
+  ;   (u id types)  (k constant)  (p car cdr pair)  (c closure rows shape base)  (n env rows shape base)
+  ;   (e sealed content)
+  ($define! freeze
+    ($lambda (v)
+      ($let ((v (look v)))
+        (burn!)
+        ($cond ((unknown? v) (list ($quote u) (car (%open-u v)) (type-of v)))
+               ; Fixed text is one of finitely many, so it cannot grow for ever.
+               (($and? (pair? v) (immutable-pair? v) (not? (has-unknown? v))) (list ($quote k) v))
+               ((pair? v)
+                 ($cond (($or? (eq? (car v) stale) (eq? (cdr v) stale)) (list ($quote u) (caddr (find-eq v (get names))) t-pair))
+                        (($and? (not? (immutable-pair? v)) (not? (in? v (get opened))) (eq? #f (outside v ()))) (list ($quote k) v))
+                        (#t ($let ((a (freeze (car v)))) (list ($quote p) a (freeze (cdr v)) v)))))
+               (($and? (closure? v) (eq? #f (list-ref (%open-c v) 5)) (not? (eq? #f (outside v ())))) (list* ($quote c) v (freeze-env (list-ref (%open-c v) 4))))
+               ((env? v) (list* ($quote n) v (freeze-env v)))
+               ((box? v) ($if (eq? #f (outside v ())) (list ($quote k) v) (list ($quote e) v (freeze (cadr (%open-e v))))))
+               (#t (list ($quote k) v))))))
+  ; Our own frames, and the first environment over them that is the world's.
+  ($define! freeze-env
+    ($lambda (e)
+      ($letrec ((go ($lambda (at rows shape)
+                  ($let (((f parent #ignore) (%open-n at)))
+                    ($cond ((eq? #f (frame-outside f ())) (list rows shape at))
+                           (($or? (eq? (state-of f) ($quote out)) (eq? (state-of f) ($quote held))) (stop "a loop over an environment that is out"))
+                           (#t (go parent (append rows (each ($lambda (row) (cons (car row) (freeze (cdr row)))) (frame-rows f))) (append shape (list (length (frame-rows f)))))))))))
+        (go e () ()))))
+  ($define! tag? ($lambda (t a) (eq? (car a) t)))
+  ($define! like?
+    ($lambda (a b)
+      ($cond ((not? (eq? (car a) (car b))) #f)
+             ((tag? ($quote c) a) ($and? (eq? (list-ref (%open-c (cadr a)) 3) (list-ref (%open-c (cadr b)) 3)) (envs-like? a b)))
+             ((tag? ($quote n) a) (envs-like? a b))
+             ((tag? ($quote e) a) (eq? (car (%open-e (cadr a))) (car (%open-e (cadr b)))))
+             (#t #t))))
+  ($define! envs-like? ($lambda (a b) ($and? (eq? (list-ref a 4) (list-ref b 4)) (equal? (cadddr a) (cadddr b)) (rows-like? (caddr a) (caddr b)))))
+  ($define! rows-like? ($lambda (a b) ($cond ((null? a) (null? b)) ((null? b) #f) ((eq? (car (car a)) (car (car b))) (rows-like? (cdr a) (cdr b))) (#t #f))))
+  ; Homeomorphic embedding: b is a with more in it.  Any number is as big as another.
+  ($define! grows?
+    ($lambda (a b)
+      (burn!)
+      ($or? (couples? a b)
+        ($cond ((tag? ($quote e) b) (grows? a (caddr b)))
+               ((tag? ($quote p) b) ($or? (grows? a (cadr b)) (grows? a (caddr b))))
+               (($or? (tag? ($quote c) b) (tag? ($quote n) b)) (any-row? a (caddr b)))
+               (#t #f)))))
+  ($define! any-row? ($lambda (a rows) ($cond ((null? rows) #f) ((grows? a (cdr (car rows))) #t) (#t (any-row? a (cdr rows))))))
+  ($define! couples?
+    ($lambda (a b)
+      ($cond ((not? (like? a b)) #f)
+             ((tag? ($quote u) a) #t)
+             ((tag? ($quote k) a) ($or? ($and? (number? (cadr a)) (number? (cadr b))) (equal? (cadr a) (cadr b))))
+             ((tag? ($quote p) a) ($and? (grows? (cadr a) (cadr b)) (grows? (caddr a) (caddr b))))
+             ((tag? ($quote e) a) (alike? (caddr a) (caddr b)))
+             (#t (all-rows? (caddr a) (caddr b))))))
+  ; The same shape, for what is sealed: it is taken apart or not at all.
+  ($define! alike?
+    ($lambda (a b)
+      ($cond ((like? a b)
+               ($cond ((tag? ($quote u) a) #t) ((tag? ($quote k) a) ($or? ($and? (number? (cadr a)) (number? (cadr b))) (equal? (cadr a) (cadr b))))
+                      ((tag? ($quote p) a) ($and? (alike? (cadr a) (cadr b)) (alike? (caddr a) (caddr b))))
+                      ((tag? ($quote e) a) (alike? (caddr a) (caddr b)))
+                      (#t (all-rows? (caddr a) (caddr b)))))
+             (#t ($and? ($or? (tag? ($quote u) a) (tag? ($quote k) a)) ($or? (tag? ($quote u) b) (tag? ($quote k) b)))))))
+  ($define! all-rows? ($lambda (a b) ($cond ((null? a) #t) ((grows? (cdr (car a)) (cdr (car b))) (all-rows? (cdr a) (cdr b))) (#t #f))))
+  ($define! all-grow? ($lambda (as bs) ($cond ((null? as) (null? bs)) ((null? bs) #f) ((grows? (car as) (car bs)) (all-grow? (cdr as) (cdr bs))) (#t #f))))
+  ($define! pattern-type
+    ($lambda (a) ($cond ((tag? ($quote u) a) (caddr a)) ((tag? ($quote p) a) t-pair) (#t (type-of (cadr a))))))
+  ; What two calls have in common.  The same two unknowns met again are the same one.
+  ($define! common
+    ($lambda (a b pairs)
+      ($define! apart
+        ($lambda ()
+          ($define! seen? ($lambda (rows) ($cond ((null? rows) ()) (($and? (equal? (car (car rows)) (key a)) (equal? (cadr (car rows)) (key b))) (car rows)) (#t (seen? (cdr rows))))))
+          ($let ((row ($if ($and? (tag? ($quote u) a) (tag? ($quote u) b)) (seen? (get pairs)) ())))
+            ($if (pair? row) (caddr row)
+              ($let ((u (list ($quote u) (next) (guard-union (pattern-type a) (pattern-type b)))))
+                ($if ($and? (tag? ($quote u) a) (tag? ($quote u) b)) (put! pairs (cons (list (key a) (key b) u) (get pairs))) #inert)
+                u)))))
+      ($define! key ($lambda (x) (cadr x)))
+      ($define! rows ($lambda (as bs) (each ($lambda (ab) ab) ($if (null? as) () ($let ((x (common (cdr (car as)) (cdr (car bs)) pairs))) (cons (cons (car (car as)) x) (rows (cdr as) (cdr bs))))))))
+      ($cond ((not? (like? a b)) (apart))
+             ((tag? ($quote u) a) (apart))
+             ((tag? ($quote k) a) ($if (equal? (cadr a) (cadr b)) a (apart)))
+             ((tag? ($quote p) a) ($let ((x (common (cadr a) (cadr b) pairs))) (list ($quote p) x (common (caddr a) (caddr b) pairs) (cadddr a))))
+             ((tag? ($quote e) a) (list ($quote e) (cadr a) (common (caddr a) (caddr b) pairs)))
+             (#t (list* (car a) (cadr a) (rows (caddr a) (caddr b)) (cdddr a))))))
+  ($define! common-all ($lambda (as bs pairs) ($if (null? as) () ($let ((x (common (car as) (car bs) pairs))) (cons x (common-all (cdr as) (cdr bs) pairs))))))
+  ($define! settled? ($lambda (a) ($cond ((tag? ($quote u) a) #f) ((tag? ($quote p) a) ($and? (settled? (cadr a)) (settled? (caddr a)))) (#t (tag? ($quote k) a)))))
+  ; A value for a pattern, with new unknowns; params gets (id . unknown).
+  ($define! thaw
+    ($lambda (a params again)
+      ($define! rows ($lambda (as) (each ($lambda (row) (cons (car row) (thaw (cdr row) params again))) as)))
+      ($define! split ($lambda (n xs) ($if (=? n 0) (cons () xs) ($let ((r (split (- n 1) (cdr xs)))) (cons (cons (car xs) (car r)) (cdr r))))))
+      ($define! env
+        ($lambda ((#ignore #ignore as shape base))
+          ($letrec ((go ($lambda (as shape) ($if (null? shape) base
+                      ($let* (((mine . more) (split (car shape) as)) (over (go more (cdr shape))))
+                        (%seal-n (list (new-frame mine ($quote copy)) over #f)))))))
+            (go (rows as) shape))))
+      ($cond
+        ((tag? ($quote u) a)
+          ($let ((row (find-id (cadr a) (get params))))
+            ($if (pair? row) (cdr row) ($let ((u (make-u (fresh "p") (caddr a) ()))) (put! params (cons (cons (cadr a) u) (get params))) u))))
+        ((tag? ($quote k) a) (cadr a))
+        ((tag? ($quote p) a)
+          ($if ($and? (immutable-pair? (cadddr a)) (settled? a)) (cadddr a)
+            ($let* ((x (thaw (cadr a) params again)) (p (own! (cons x (thaw (caddr a) params again)))))
+              (put! lent (cons (list p a again) (get lent))) p)))
+        ((tag? ($quote n) a) (env a))
+        ((tag? ($quote e) a) (%seal-e (list (car (%open-e (cadr a))) (thaw (caddr a) params again) (here) #t)))
+        (#t ($let (((app? formals eformal body #ignore real . #ignore) (%open-c (cadr a)))) (%seal-c (list app? formals eformal body (env a) real (here))))))))
+  ($define! whole ($lambda (node a)
+    ($cond ((eq? a node) (list ($quote u) (next) t-pair)) ((tag? ($quote p) a) (list ($quote p) (whole node (cadr a)) (whole node (caddr a)) (cadddr a)))
+           (($or? (tag? ($quote c) a) (tag? ($quote n) a)) (list* (car a) (cadr a) (each ($lambda (r) (cons (car r) (whole node (cdr r)))) (caddr a)) (cdddr a))) ((tag? ($quote e) a) (list ($quote e) (cadr a) (whole node (caddr a)))) (#t a))))
+  ; Does value v fit pattern a?  out gets (id . value).
+  ($define! fits?
+    ($lambda (a v out same-size?)
+      ($let ((v (look v)))
+        ($cond
+          ((tag? ($quote u) a)
+            ($let ((row (find-id (cadr a) (get out))))
+              ($cond ((pair? row) (eq? (cdr row) v))
+                     (($and? same-size? (not? (unknown? v))) #f)
+                     ((eq? #t (guard-within? (type-of v) (caddr a))) (put! out (cons (cons (cadr a) v) (get out))) #t)
+                     (#t #f))))
+          ((unknown? v) #f)
+          ((tag? ($quote k) a) ($or? (eq? (cadr a) v) ($and? (not? (box? v)) (not? (has-unknown? v)) (equal? (cadr a) v))))
+          ((tag? ($quote p) a) ($and? (pair? v) (not? (eq? (car v) stale)) (not? (eq? (cdr v) stale)) (fits? (cadr a) (car v) out same-size?) (fits? (caddr a) (cdr v) out same-size?)))
+          ((tag? ($quote e) a) ($and? (box? v) (eq? (car (%open-e (cadr a))) (car (%open-e v))) (fits? (caddr a) (cadr (%open-e v)) out same-size?)))
+          (#t ($let ((b (freeze v)))
+                ($and? (like? a b) (rows-fit? (caddr a) (all-rows ($if (env? v) v (list-ref (%open-c v) 4)) (cadddr a)) out same-size?))))))))
+  ($define! all-rows ($lambda (e shape) ($if (null? shape) () ($let (((f parent #ignore) (%open-n e))) (append (frame-rows f) (all-rows parent (cdr shape)))))))
+  ($define! rows-fit? ($lambda (as rows out s?) ($cond ((null? as) #t) ((fits? (cdr (car as)) (cdr (car rows)) out s?) (rows-fit? (cdr as) (cdr rows) out s?)) (#t #f))))
+  ($define! all-fit? ($lambda (as vs out s?) ($cond ((null? as) (null? vs)) ((null? vs) #f) ((fits? (car as) (car vs) out s?) (all-fit? (cdr as) (cdr vs) out s?)) (#t #f))))
+
+  ($define! same-code? ($lambda (f g) (like? (freeze-closure f) (freeze-closure g))))
+  ($define! freeze-closure ($lambda (f) ($if (eq? #f (list-ref (%open-c f) 5)) (freeze f) (list ($quote k) f))))
+  ($define! same-function? ($lambda (f g) ($or? (eq? f g) ($and? (eq? #f (list-ref (%open-c f) 5)) (eq? #f (list-ref (%open-c g) 5)) (same-code? f g)))))
+  ; The function itself is the first part of a call, for what it has closed over.
+  ; Where a loop may be closed: at any function, or only at those named.  This decides
+  ; whether it ends, not what it answers.
+  ($define! watched? ($lambda (f) ($or? (null? (get watch)) (in? (list-ref (%open-c f) 3) (get watch)))))
+  ($define! watch! ($lambda (w . names) (put! watch (map ($lambda (s) (list-ref (%open-c (lookup s w)) 3)) names))))
+  ($define! call
+    ($lambda (f args)
+      ($let* ((vs (cons f args)) (loop (find-loop f vs)))
+        ($cond
+          ((pair? loop) (jump loop vs))
+          (($or? ($and? (get peel) (=? (get branch) 0)) (not? (watched? f))) (enter f (own-list args) ()))
+          (#t
+            ($let* ((ps (each freeze vs)) (before (find-smaller f ps (get calls))))
+              ($cond
+                ((pair? before) ((cadddr before) (common-all (cadr before) ps (cell ()))))
+                (#t
+                  ($let* ((s (save))
+                          (r ($let/cc out
+                               (put! calls (cons (list f ps (get branch) ($lambda (more) (apply-continuation out (list ($quote again) more))) #f) (get calls)))
+                               (list ($quote ok) (enter f (own-list args) ())))))
+                    ($if (eq? (car r) ($quote ok)) ($sequence (put! calls (list-ref s 4)) (cadr r))
+                      ($sequence (restore! s) (jump (make-loop f (cadr r) #f) vs))))))))))))
+  ($define! find-smaller
+    ($lambda (f ps rows)
+      ($cond ((null? rows) ())
+             (($and? (<? (caddr (car rows)) (get branch)) (same-function? f (car (car rows))) (all-grow? (cadr (car rows)) ps)) (car rows))
+             (#t (find-smaller f ps (cdr rows))))))
+  ; A loop is (closure pattern name params code); one being made has no code yet.
+  ($define! find-loop
+    ($lambda (f vs)
+      ($define! open
+        ($lambda (rows)
+          ($cond ((null? rows) ()) (($and? (pair? (list-ref (car rows) 4)) (same-function? f (car (car rows))) (all-fit? (cadr (car rows)) vs (cell ()) #f)) (car rows)) (#t (open (cdr rows))))))
+      ($define! closed
+        ($lambda (rows) ($cond ((null? rows) ()) (($and? (same-function? f (car (car rows))) (all-fit? (cadr (car rows)) vs (cell ()) #t)) (car rows)) (#t (closed (cdr rows))))))
+      ($let ((row (open (get calls))))
+        ($if (pair? row) (list f (cadr row) (car (list-ref row 4)) (cdr (list-ref row 4)) ()) (closed (get made))))))
+  ($define! jump
+    ($lambda ((#ignore pattern name params . #ignore) vs)
+      ($let ((out (cell ())))
+        ($if (all-fit? pattern vs out #f)
+          ($let ((y (emit (cons name (each ($lambda (id) ($let ((row (find-id id (get out)))) ($if (null? row) #inert (code (cdr row))))) params)) anything #f))) ($if (in? name (get loud)) (noise!) #inert) y)
+          (stop "a loop its own call does not fit" name)))))
+  ($define! make-loop
+    ($lambda (f pattern loud?)
+      ($let* ((s (save)) (name (fresh "loop")) (before (get noise)) (#ignore ($if loud? (put! loud (cons name (get loud))) #inert))
+              (r ($let/cc out
+                   ; It is made once, outside, so nothing it was not given may be in it.
+                   (put! regions (cons (list (cell ()) ($quote later) ($lambda (#ignore) (stop "a loop over something made outside it"))) (get regions)))
+                   (put! known ()) (put! names ()) (put! lent ()) (put! later (+ 1 (get later)))
+                   ($if (>? (get trying) 0) (stop "a loop where a failure is caught") #inert)
+                   ($let* ((params (cell ())) (again ($lambda (more) (apply-continuation out (list ($quote again) more))))
+                           (vs (each ($lambda (a) (thaw a params ($lambda (node) (again (each ($lambda (a) (whole node a)) pattern))))) pattern))
+                           ; the pattern again, by the ids of its own parameters
+                           (own (each freeze vs)) (ps (reverse (each cdr (get params)))) (ids (each ($lambda (u) (car (%open-u u))) ps)))
+                     (put! calls (cons (list f own (get branch) again (cons name ids)) (get calls)))
+                     ($let ((c (block-code ($lambda () (put! branch (+ 1 (get branch))) (enter (car vs) (own-list (cdr vs)) ())))))
+                       (list ($quote ok) (list f own name ids (list $lambda (each ($lambda (u) (cadr (%open-u u))) ps) c))))))))
+        ($if (eq? (car r) ($quote ok))
+          ($if ($and? (not? loud?) (not? (=? before (get noise)))) ($sequence (restore! s) (make-loop f pattern #t))
+            ($let ((kept (get made))) (restore! s) (put! made (cons (cadr r) kept)) (cadr r)))
+          ($sequence (restore! s) (make-loop f (cadr r) loud?))))))
+
+  ; ---- the outside ------------------------------------------------------------
+  ($define! ready!
+    ($lambda ()
+      (undo-to! ()) (for-each put! cells (list () () () () () 0 () (list (list (cell ()) ($quote base) ())) 0 0 () () ()))
+      (put! noise 0) (put! pins ()) (put! seen ()) (put! loud ()) (put! fuel (get full))))
+  ($define! private! ($lambda (x) (put! private x)))
+  ($define! peel! ($lambda (x) (put! peel x)))
+  ($define! set-fuel! ($lambda (n) (put! full n)))
+  ($define! evaluations ($lambda () (- (get full) (get fuel))))
+  ; A world: a standard environment with some definitions, whose text is kept.
+  ($define! make-world
+    ($lambda (forms)
+      ($let* ((real (make-kernel-standard-environment)) (rows (cell ())) (w (%seal-n (list (list rows (list ($quote world)) (list ()) (list ())) () real))))
+        (eval (list $define! ($quote $quote) $quote) real)
+        (for-each
+          ($lambda ((#ignore name x))
+            ($let* ((x (copy-es-immutable x)) (#ignore (eval (list $define! name x) real)) (value (eval name real)) (op ($if (pair? x) (eval (car x) real) ())))
+              (put! rows
+                (cons (cons name
+                        ($cond ((eq? op $lambda) (%seal-c (list #t (cadr x) #ignore (cddr x) w value ())))
+                               ((eq? op $vau) (%seal-c (list #f (cadr x) (caddr x) (cdddr x) w value ())))
+                               (#t value)))
+                      (get rows)))))
+          forms)
+        w)))
+  ($define! world ($vau forms #ignore (make-world forms)))
+  ; A world made by this evaluator itself from a file's forms, given some combiners.  Nothing
+  ; of it is bound outside, so code that would need its functions gets their text.
+  ($define! world-from
+    ($lambda (forms rows)
+      ($let* ((real (make-kernel-standard-environment)) (index (make-environment))
+              (w (%seal-n (list (list (list ()) (list ($quote world)) (list ()) (list ()) index) () real))))
+        (for-each ($lambda ((s . x)) (eval (list $define! s (list $quote x)) index)) rows)
+        (add-to! w forms))))
+  ; Run more forms in such a world, and keep what they do.  w, or why not.
+  ($define! add-to!
+    ($lambda (w forms)
+      ($let ((state (cadr (car (%open-n w)))) (peel-was (get peel)))
+        (ready!) (put! fuel 100000000) (put! peel #t) (put! making #t) (set-car! state ($quote build))
+        ($let ((r ($let/cc out
+                    (put! done-with (extend-continuation out ($lambda why (list ($quote stopped) why))))
+                    (for-each ($lambda (x) ($let ((x (copy-es-immutable x))) (ev x w) ($if (null? (get block)) #inert (stop "would leave code" x (map cadr (get block)))))) forms)
+                    (put! trail ())
+                    w)))
+          (set-car! state ($quote world)) (put! peel peel-was) (put! making #f)
+          r))))
+  ; An unknown called name, perhaps of only these types.  pure and no-env are promises about
+  ; a combiner: that it only gives an answer, or that it does not use the caller's names.
+  ($define! some ($lambda (name . types) (make-u name ($if (null? types) anything (apply only types)) ())))
+  ; w, with some names bound to values not known.
+  ($define! with
+    ($lambda (w rows)
+      (%seal-n (list (list (list (each ($lambda (r) ($if (pair? r) (cons (car r) (cadr r)) (cons r (some r)))) rows)) (list ($quote open)) (list ()) (list ())) w #f))))
+  ($define! in-grammar ($lambda (g start) (list g start)))
+  ($define! real-of ($lambda (e) ($let (((#ignore parent real) (%open-n e))) ($if (eq? real #f) (real-of parent) real))))
+  ($define! query
+    ($lambda (w x)
+      (ready!)
+      ($let ((r ($let/cc out
+                  (put! done-with (extend-continuation out ($lambda why (list ($quote stopped) why))))
+                  ($let ((c ($let/cc done
+                              (put! ret done)
+                              ($letrec ((ours ($lambda (e) ($let (((f parent real) (%open-n e))) ($if (eq? real #f) ($sequence (set-car! (cadddr f) (here)) (ours parent)) #inert))))) (ours w))
+                              ($let ((v (look (ev (copy-es-immutable x) w))))
+                                ($if ($and? (eq? done (get ret)) (null? (get block)) (not? (has-unknown? v)))
+                                  (apply-continuation out (list ($quote value) v))
+                                  (finish! v))))))
+                    (list ($quote code)
+                      ($if (null? (get made)) c
+                        (list $letrec (each ($lambda ((#ignore #ignore name #ignore c)) (list name c)) (reverse (get made))) c)))))))
+        ($if (eq? (car r) ($quote value))
+          ; Its own changes to the pairs of the answer stay.
+          ($sequence (put! trail ()) (cadr r))
+          ($sequence (undo-to! ()) (%seal-r (list (car r) (cadr r) (real-of w) (get seen))))))))
+  ($define! : ($lambda (a b) ($if (env? a) (query a b) (rag-parse (car a) (cadr a) b))))
+  ($define! code-of ($lambda (r) (cadr (%open-r r))))
+  ($define! kind-of ($lambda (r) (car (%open-r r))))
+  ($define! code-env ($lambda (w) (real-of w)))
+  ($define! give-up stop)
+  ; The names that the last query read from the world: what its answer rests on.
+  ($define! query-reads ($lambda () (map car (get seen))))
+  ; Do they still mean the same?  Then the answer still holds, whatever else was bound.
+  ($define! query-still?
+    ($lambda (r)
+      ($let (((#ignore #ignore real rows) (%open-r r)))
+        (and-all ($lambda ((s . v)) ($if (eval (list $binds? real s) real) (eq? v (eval s real)) (eq? v stale))) rows))))
+  ; Fill the unknowns, by name, and run.
+  ($define! run-open
+    ($lambda (r rows)
+      (eval (list $let (each ($lambda (row) (list (car row) (list $quote (cadr row)))) rows) (code-of r)) (caddr (%open-r r)))))
+  ($define! called
+    (each ($lambda (n) (cons (eval n (get-current-environment)) n))
+      ($quote ($quote $if $let $lambda $letrec $vau $let-redirect car cdr cons list null? pair? symbol? number? boolean? string? applicative? operative?
+               combiner? $define! $sequence set-car! set-cdr! unwrap eq? not? + - * div mod =? <? >? <=? >=? eval wrap get-current-environment))))
+  ($define! code-text
+    ($lambda (r)
+      ($define! go
+        ($lambda (c)
+          ($cond ((pair? c) (cons (go (car c)) (go (cdr c))))
+                 (($or? (combiner? c) (environment? c))
+                   ($let ((row (find-eq c called))) ($cond ((pair? row) (cdr row)) ((environment? c) ($quote <world>)) (#t (world-name c (caddr (%open-r r)) r)))))
+                 (#t c))))
+      ($if (open-code? r) (go (code-of r)) r)))
+  ($define! world-name ($lambda (c real r) ($quote <world-function>)))
+  ; From a value back: the guard of the choices whose term has that value.
+  ($define! which
+    ($lambda (w choices term value)
+      (apply guard-cases (filter ($lambda (c) ($let ((v (: w (term c)))) ($if (open-code? v) #f (equal? v value)))) choices))))
+)

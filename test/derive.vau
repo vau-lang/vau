@@ -1,0 +1,168 @@
+; derive.vau checks: pure primitives and core-self helpers are derived from
+; their source (never from a Go table), agree with plain evaluation on the
+; arguments in calls.vau, errors included, and run on the seed.
+($let ()
+  ($define! q ($vau (x) #ignore x))
+  ($define! %lambda-op $lambda)
+  ($define! last
+    ($lambda (xs) ($if (null? (cdr xs)) xs (last (cdr xs)))))
+  ($define! ring
+    ($lambda (xs)
+      ($let ((l (last xs))) (set-cdr! l xs) xs)))
+  ($define! cyc (ring (list 1 2 3)))
+  ($define! half (ring (list 1/2 1/2)))
+  ($define! neg (cons 5 (ring (list -2 1))))
+  ($define! zeros (ring (list 0 0)))
+  ($define! ones (cons 4 (ring (list 1 1))))
+  ($define! chars (ring (list #\a #\b)))
+  ($define! env (make-environment))
+  ($define! tools (make-encapsulation-type))
+  ($define! seal (car tools))
+  ($define! sealed? (cadr tools))
+  ($define! open-in (caddr tools))
+  ($define! fr (seal (cons () ())))
+  ($define! sub (seal (cons () (list fr))))
+
+  ($define! pure-names (open-pure-primitives!))
+  ($define! derived-one?
+    ($lambda (x xs)
+      ($if (null? xs) #f ($if (eq? x (car xs)) #t (derived-one? x (cdr xs))))))
+  ($define! pure-ok
+    (and?
+      (> (length pure-names) 90)
+      (derived-one? ($quote car) pure-names)
+      (derived-one? ($quote cdr) pure-names)
+      (derived-one? ($quote pair?) pure-names)
+      (derived-one? ($quote null?) pure-names)
+      (derived-one? ($quote eq?) pure-names)
+      (derived-one? ($quote cons) pure-names)
+      (derived-one? ($quote +) pure-names)
+      (derived-one? ($quote -) pure-names)
+      (derived-one? ($quote <) pure-names)
+      (derived-one? ($quote string=?) pure-names)))
+
+  (open-library! ($quote cadr))
+  (open-library! ($quote caddr))
+  (open-library! ($quote cddr))
+  (open-library! ($quote caar))
+
+  ($define! ops
+    ($quote (car cdr cons eq? pair? null? + - < string=? cadr caddr cddr caar)))
+  ($define! in-ops?
+    ($lambda (x xs)
+      ($if (null? xs) #f
+        ($if (eq? x (car xs)) #t (in-ops? x (cdr xs))))))
+  ($define! arity
+    ($lambda (xs n) ($if (null? xs) n (arity (cdr xs) (+ n 1)))))
+  ($define! unknowns
+    ($lambda (n) ($if (eq? n 0) () (cons unknown-arg (unknowns (- n 1))))))
+  ($define! cache (list ()))
+  ($define! assoc-cell
+    ($lambda (key rows)
+      ($if (null? rows) ()
+        ($if (equal? key (car (car rows))) (car rows)
+          (assoc-cell key (cdr rows))))))
+  ($define! get-fn
+    ($lambda (op n)
+      ($let ((hit (assoc-cell (list op n) (car cache))))
+        ($if (pair? hit) (cdr hit)
+          ($let ((fn (specialize op (unknowns n))))
+            (set-car! cache (cons (cons (list op n) fn) (car cache)))
+            fn)))))
+  ($define! eval-args
+    ($lambda (xs env)
+      ($if (null? xs) (list #t ())
+        ($let ((a (eval-args (cdr xs) env)))
+          ($if (not? (car a)) a
+            ($let ((v (with-error-handler
+                        ($lambda () (list #t (eval (car xs) env)))
+                        ($lambda (e) (list #f)))))
+              ($if (not? (car v)) (list #f)
+                (list #t (cons (cadr v) (cadr a))))))))))
+  ($define! run
+    ($lambda (thunk)
+      (with-error-handler ($lambda () (list #t (thunk))) ($lambda (e) (list #f)))))
+  ($define! same?
+    ($lambda (a b)
+      ($cond
+        ((not? (car a)) (not? (car b)))
+        ((not? (car b)) #f)
+        ((combiner? (cadr a)) (eq? (cadr a) (cadr b)))
+        (#t (equal? (cadr a) (cadr b))))))
+  ($define! body-of
+    ($lambda (form)
+      ($if ($and? (pair? form) (eq? (car form) ($quote %seed-try))
+                  (pair? (cdr form)) (pair? (cadr form))
+                  (eq? (car (cadr form)) ($quote %lambda-op))
+                  (pair? (cdr (cadr form)))
+                  (pair? (cddr (cadr form))))
+        (car (cddr (cadr form)))
+        #f)))
+  ($define! check-loop
+    ($lambda (p total bad)
+      ($let ((form (read p)))
+        ($if (eof-object? form)
+          (list total (reverse bad))
+          ($let ((body (body-of form)))
+            ($if (pair? body)
+              ($if (in-ops? (car body) ops)
+                ($let* ((op (car body)) (n (arity (cdr body) 0))
+                        (av (eval-args (cdr body) (get-current-environment))))
+                  ($if (not? (car av))
+                    (check-loop p total bad)
+                    ($let* ((args (cadr av))
+                            (plain (run ($lambda () (apply op args))))
+                            (derived (run ($lambda () (apply (get-fn op n) args)))))
+                      ($if (same? plain derived)
+                        (check-loop p (+ total 1) bad)
+                        (check-loop p (+ total 1)
+                          (cons (list op n plain derived) bad))))))
+                (check-loop p total bad))
+              (check-loop p total bad)))))))
+  ($define! p (open-input-file "src/seed/testdata/calls.vau"))
+  ($define! checked (check-loop p 0 ()))
+  (close-input-file p)
+
+  ($define! same-call
+    ($lambda (f g x)
+      ($let ((a (run ($lambda () (f x))))
+             (b (run ($lambda () (g x)))))
+        (same? a b))))
+  ($define! samples
+    ($lambda (f g)
+      (and?
+        (same-call f g (list 1 2 3))
+        (same-call f g (list 9 8 7 6))
+        (same-call f g (list 1))
+        (same-call f g 5))))
+  ($define! library-ok
+    (and?
+      (samples (specialize cadr (list unknown-arg)) cadr)
+      (samples (specialize caddr (list unknown-arg)) caddr)
+      (samples (specialize cddr (list unknown-arg)) cddr)
+      (samples (specialize caar (list unknown-arg)) caar)))
+  ($define! seed-ok
+    (and?
+      (equal? (run-on-seed (cadr (specialize-source cadr (list unknown-arg)))
+                (list (list 1 2 3))) (list #t 2))
+      (equal? (run-on-seed (cadr (specialize-source caddr (list unknown-arg)))
+                (list (list 1 2 3))) (list #t 3))
+      (equal? (run-on-seed (cadr (specialize-source car (list unknown-arg)))
+                (list (list 1 2))) (list #t 1))
+      (equal? (run-on-seed (cadr (specialize-source car (list unknown-arg)))
+                (list 5)) (list #f))))
+
+  ($define! audit (seed-audit))
+  (list
+    (list ($quote seed-allowlist)
+      (and? (> (car audit) 90) (null? (cadr audit))))
+    (list ($quote pure-primitives-derived) pure-ok)
+    (list ($quote derived-against-calls)
+      (and? (> (car checked) 300) (null? (cadr checked))))
+    (list ($quote library-from-core-self) library-ok)
+    (list ($quote derived-runs-on-seed) seed-ok)
+    (list ($quote seed-names-stay-out)
+      (and? (equal? (run-on-seed (list ($quote %seed-steps)) ()) (list #f))
+            (equal? (run-on-seed
+                      (list ($quote %seed-file-write) "build/never" "x") ())
+              (list #f))))))
