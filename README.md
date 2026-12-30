@@ -1,8 +1,5 @@
 # vau
-
-vau is a self-hosted implementation of R-1RK Kernel with a Go bootstrap for actor scheduling.
-
-Programming should feel like more like refining a dictionary. In vau, new rules enter under guard: a set that with well defined admission cases. This enables an online partial evaluation scheme vau is attempting to generalize for a fast and general-purpose semantically extensible basis for Lisp.
+Vau is a general-purpose Lisp focused on semantic extensibility in order to harness first-class actors in a better runtime than Unix. Programming and machine learning should feel more like refining a dictionary, and not like fighting your files or reinventing the wheel. In vau, new rules enter under old guards: a set with well defined admission cases. This enables an online partial scheme that can continuously refine our interpreter, allowing actors&operators to adapt and re-derive the language as needed.
 
 ## Explicit evaluation
 As in Kernel, combiners are first-class. Operatives take unevaluated operands and the call environment; applicatives take evaluated operands. Around that are lexical and dynamic environments, continuations and dynamic extents, keyed dynamic variables, encapsulation, `$let`/`$letrec`, and cycle-safe lists. R-1RK conformance is mechanically validated & full, including some optional modules and extensions of my own (my zany pdf submission isn't that pretty yet though, so we remain conformal in spirit).
